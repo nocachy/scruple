@@ -24,6 +24,16 @@ ld.lld: error: undefined symbol: ring_core_0_17_14__LIMBS_less_than
 
 Disabling LTO for this package (`options=('!lto')`) avoids it.
 
+## Cargo git dependency
+
+Since `v0.1.0` the federated eCash support depends on the `scruple-cash-*`
+crates from the `scruple-money/scruple-mint` repository, pinned to a fixed
+revision in `Cargo.lock`. `cargo fetch --locked` in `prepare()` clones that
+repository (the build itself then runs `--frozen`, fully offline), so it needs
+no extra `source=()` entry and the pinned revision keeps the build
+reproducible. `git` itself is not required: cargo fetches git dependencies with
+its bundled libgit2.
+
 ## Building locally
 
 From `packaging/aur/scruple`:
@@ -53,7 +63,7 @@ updpkgsums
 | `/usr/share/icons/hicolor/*/apps/money.scruple.wallet.*` | rendered from `assets/scruple-icon.svg` |
 
 The `.desktop` and `.metainfo.xml` files are taken from the `packaging/flatpak/`
-directory shipped in the `v0.0.7` release tarball, so they track upstream
+directory shipped in the `v0.1.1` release tarball, so they track upstream
 instead of drifting from a vendored copy. The only change is the
 Flatpak-specific `flatpak run --command=scruple money.scruple.wallet` hint in
 the AppStream metadata, which `prepare()` rewords to the native `scruple`

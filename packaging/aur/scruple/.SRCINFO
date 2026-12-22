@@ -1,6 +1,6 @@
 pkgbase = scruple
 	pkgdesc = Minimalist, post-quantum (SQIsign + RandomX) UTXO cryptocurrency node and desktop wallet
-	pkgver = 0.0.7
+	pkgver = 0.1.1
 	pkgrel = 1
 	url = https://scruple.money
 	arch = x86_64
@@ -24,7 +24,7 @@ pkgbase = scruple
 	depends = libxfixes
 	conflicts = scruple-bin
 	options = !lto
-	source = scruple-0.0.7.tar.gz::https://github.com/scruple-money/scruple/archive/refs/tags/v0.0.7.tar.gz
-	sha256sums = 526c76d09f9e6ce2526d2c34ac5cd7c22b0d398980d0ea3419f44dc21206c30a
+	source = scruple-0.1.1.tar.gz::https://github.com/scruple-money/scruple/archive/refs/tags/v0.1.1.tar.gz
+	sha256sums = f19c36a7883d6998174d53bc5fd54db5dca232097d75151f4692b7750099ba43
 
 pkgname = scruple
