@@ -1124,7 +1124,8 @@ fn write_http_json_with_limit(
     resp: &RpcResponse,
     max_bytes: usize,
 ) -> std::io::Result<()> {
-    let (actual_status, actual_extra, body) = match serialize_rpc_response_bounded(resp, max_bytes) {
+    let (actual_status, actual_extra, body) = match serialize_rpc_response_bounded(resp, max_bytes)
+    {
         Ok(buf) => (status, extra_header.unwrap_or(""), buf),
         Err(_) => {
             let err_body = serde_json::to_vec(&RpcResponse {
@@ -1411,9 +1412,7 @@ fn handle_http(
             &RpcResponse {
                 ok: false,
                 result: None,
-                error: Some(
-                    "unsupported media type: Content-Type must be application/json".into(),
-                ),
+                error: Some("unsupported media type: Content-Type must be application/json".into()),
             },
         );
     }
@@ -1915,9 +1914,7 @@ fn build_address_history_with_batch(
                     };
 
                     let amount: i64 = match direction {
-                        "mined" | "received" => {
-                            i64::try_from(wallet_out_sum).unwrap_or(i64::MAX)
-                        }
+                        "mined" | "received" => i64::try_from(wallet_out_sum).unwrap_or(i64::MAX),
                         _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
                             .clamp(i64::MIN as i128, i64::MAX as i128)
                             as i64,
@@ -5898,7 +5895,10 @@ mod tests {
                 "POST / HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: {sfs}\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ));
-            assert!(resp.starts_with("HTTP/1.1 403"), "sfs={sfs} got resp={resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "sfs={sfs} got resp={resp}"
+            );
         }
 
         // Missing Host header on HTTP/1.1 -> 400 Bad Request.
@@ -6098,7 +6098,10 @@ mod tests {
         // Restoring 0600 makes all paths succeed again.
         fs::set_permissions(&cookie_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_rpc_cookie(&dir).unwrap(), tok);
-        assert_eq!(resolve_rpc_client_auth(None, None, &dir).unwrap().token, tok);
+        assert_eq!(
+            resolve_rpc_client_auth(None, None, &dir).unwrap().token,
+            tok
+        );
         assert_eq!(
             resolve_static_rpc_token(Some(cookie_path.to_str().unwrap()), None).unwrap(),
             Some((tok, false))
@@ -6134,7 +6137,12 @@ mod tests {
 
         // 1. Off-lock `submit_tx` accepts valid tx and idempotently accepts duplicate resubmission.
         let tx1 = alice
-            .build_and_sign_tx(std::slice::from_ref(&utxos[0]), bob_hash, 30_000_000, 100_000)
+            .build_and_sign_tx(
+                std::slice::from_ref(&utxos[0]),
+                bob_hash,
+                30_000_000,
+                100_000,
+            )
             .unwrap();
         let tx1_hex = hex::encode(tx1.to_bytes());
         let sub1 = call_rpc(
@@ -6158,7 +6166,12 @@ mod tests {
 
         // 2. Off-lock `submit_tx` rejects tampered signature without panic or mempool mutation.
         let mut bad_tx = alice
-            .build_and_sign_tx(std::slice::from_ref(&utxos[1]), bob_hash, 30_000_000, 100_000)
+            .build_and_sign_tx(
+                std::slice::from_ref(&utxos[1]),
+                bob_hash,
+                30_000_000,
+                100_000,
+            )
             .unwrap();
         if let crate::types::TxAuth::SingleSig { ref mut sig, .. } = bad_tx.auth[0] {
             sig[0] ^= 0xff;
@@ -6196,7 +6209,12 @@ mod tests {
         // 4. Add a second mempool tx so `mempool_address_history_page` has 2 matching entries,
         //    then verify lock-free `address_history` pagination across mempool + 6 confirmed blocks.
         let tx2 = alice
-            .build_and_sign_tx(std::slice::from_ref(&utxos[2]), bob_hash, 25_000_000, 120_000)
+            .build_and_sign_tx(
+                std::slice::from_ref(&utxos[2]),
+                bob_hash,
+                25_000_000,
+                120_000,
+            )
             .unwrap();
         call_rpc(
             &addr_str,

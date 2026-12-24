@@ -2683,9 +2683,7 @@ impl ChainState {
         Ok(encoded_len)
     }
 
-    fn check_tx_structural_details(
-        tx: &Transaction,
-    ) -> Result<TxStructuralDetails, ChainError> {
+    fn check_tx_structural_details(tx: &Transaction) -> Result<TxStructuralDetails, ChainError> {
         if tx.is_coinbase() {
             return Err(ChainError::InvalidTx("unexpected coinbase tx".into()));
         }
@@ -2863,11 +2861,7 @@ impl ChainState {
                 if pv_tip != self.tip_hash() {
                     return Err(ChainError::StalePreverified);
                 }
-                return self.check_tx_without_sigs_against_utxos(
-                    tx,
-                    spend_height,
-                    &pv.spent_utxos,
-                );
+                return self.check_tx_without_sigs_against_utxos(tx, spend_height, &pv.spent_utxos);
             }
             let (fee, spent) = self.check_tx_without_sigs_in_store(tx, spend_height, None)?;
             if spent != pv.spent_utxos {
@@ -3102,10 +3096,11 @@ impl ChainState {
         Self::catch_sig_verify_panic(|| {
             Self::check_auth_sig_hints(a)?;
             match a {
-                TxAuth::SingleSig { pubkey, sig } => verify_signature(pubkey, digest, sig)
-                    .map_err(|e| {
+                TxAuth::SingleSig { pubkey, sig } => {
+                    verify_signature(pubkey, digest, sig).map_err(|e| {
                         ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))
-                    }),
+                    })
+                }
                 TxAuth::Multisig { pubkeys, sigs, .. } => {
                     for (signer_idx, sig) in sigs {
                         let pk = pubkeys.get(*signer_idx as usize).ok_or_else(|| {
@@ -3159,8 +3154,7 @@ impl ChainState {
                 ));
             }
             let next_height = self.height() + 1;
-            let (_fee, spent) =
-                self.check_tx_without_sigs_in_store(tx, next_height, snapshot)?;
+            let (_fee, spent) = self.check_tx_without_sigs_in_store(tx, next_height, snapshot)?;
             Self::check_mempool_sig_hints(tx)?;
             return Ok(MempoolTxPreflight::NeedsVerify {
                 tip_hash: self.tip_hash(),
@@ -3205,8 +3199,7 @@ impl ChainState {
         if size > self.max_mempool_bytes {
             return Err(ChainError::MempoolFull);
         }
-        let (fee, spent_utxos) =
-            self.check_tx_without_sigs_in_store(tx, next_height, snapshot)?;
+        let (fee, spent_utxos) = self.check_tx_without_sigs_in_store(tx, next_height, snapshot)?;
         if self.has_cached_nonstandard_multisig(&spent_utxos) {
             return Err(ChainError::InvalidTx(
                 "non-standard tx: cached invalid multisig cosigner curve".into(),
@@ -3554,18 +3547,18 @@ impl ChainState {
         let mut verified_shrinks = Vec::with_capacity(shrink_checks.len());
         let mut any_shrink_failed = false;
         for (old_txid, auth, digest) in shrink_checks {
-            let res = match Self::catch_sig_verify_panic(|| Self::verify_single_auth(&auth, &digest))
-            {
-                Ok(()) => Ok(()),
-                Err(ChainError::InvalidTx(msg)) => {
-                    any_shrink_failed = true;
-                    Err(msg)
-                }
-                Err(e) => {
-                    any_shrink_failed = true;
-                    Err(e.to_string())
-                }
-            };
+            let res =
+                match Self::catch_sig_verify_panic(|| Self::verify_single_auth(&auth, &digest)) {
+                    Ok(()) => Ok(()),
+                    Err(ChainError::InvalidTx(msg)) => {
+                        any_shrink_failed = true;
+                        Err(msg)
+                    }
+                    Err(e) => {
+                        any_shrink_failed = true;
+                        Err(e.to_string())
+                    }
+                };
             verified_shrinks.push(PreverifiedShrinkProof {
                 old_txid,
                 digest,
@@ -3682,11 +3675,8 @@ impl ChainState {
             return Ok(None);
         }
         let next_height = self.height() + 1;
-        let (_fee, spent) = self.check_tx_without_sigs_in_store(
-            &proof.conflicting_tx,
-            next_height,
-            snap_valid,
-        )?;
+        let (_fee, spent) =
+            self.check_tx_without_sigs_in_store(&proof.conflicting_tx, next_height, snap_valid)?;
         Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
         Ok(Some((self.tip_hash(), spent)))
     }
@@ -3889,12 +3879,8 @@ impl ChainState {
             // the verified alternate `wtxid` (capped at MAX_ALT_AUTH_RECHECKS_PER_TX).
             let existing_fee = existing.fee;
             let next_height = self.height() + 1;
-            let (_fee, spent) = self.resolve_preverified_tx_utxos(
-                &tx,
-                wtxid,
-                next_height,
-                preverified.as_ref(),
-            )?;
+            let (_fee, spent) =
+                self.resolve_preverified_tx_utxos(&tx, wtxid, next_height, preverified.as_ref())?;
             Self::check_mempool_sig_hints(&tx)?;
             if preverified.is_none() {
                 Self::verify_tx_sigs(&tx, &spent)?;
@@ -6715,7 +6701,10 @@ mod tests {
         let tx = alice
             .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
             .unwrap();
-        assert_eq!(ChainState::check_tx_structural(&tx).unwrap(), tx.to_bytes().len());
+        assert_eq!(
+            ChainState::check_tx_structural(&tx).unwrap(),
+            tx.to_bytes().len()
+        );
 
         let handle = chain.utxo_read_handle();
         let snap = handle.resolve_utxos_snapshot(&tx.inputs).unwrap();
@@ -7217,8 +7206,8 @@ mod tests {
             .unwrap()
             .expect("expected Some((tip_hash, spent))");
         assert_eq!(tip_hash, chain.tip_hash());
-        let pv = ChainState::verify_preverified_tx_for_tip(&conflict, tip_hash, spent, false)
-            .unwrap();
+        let pv =
+            ChainState::verify_preverified_tx_for_tip(&conflict, tip_hash, spent, false).unwrap();
 
         let mut wrong_tip = tip_hash;
         wrong_tip[0] ^= 0x55;

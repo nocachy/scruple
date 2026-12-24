@@ -202,8 +202,16 @@ fn canonicalize_url_path(raw_path: &str, full_url: &str) -> Result<String, Ecash
                 normalized_pct.push(decoded as char);
             } else {
                 normalized_pct.push('%');
-                normalized_pct.push(char::from_digit((decoded >> 4) as u32, 16).unwrap().to_ascii_uppercase());
-                normalized_pct.push(char::from_digit((decoded & 0x0F) as u32, 16).unwrap().to_ascii_uppercase());
+                normalized_pct.push(
+                    char::from_digit((decoded >> 4) as u32, 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
+                normalized_pct.push(
+                    char::from_digit((decoded & 0x0F) as u32, 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
             }
             i += 3;
         } else if b < 0x20 || b == 0x7F {
@@ -212,8 +220,16 @@ fn canonicalize_url_path(raw_path: &str, full_url: &str) -> Result<String, Ecash
             )));
         } else if !b.is_ascii() {
             normalized_pct.push('%');
-            normalized_pct.push(char::from_digit((b >> 4) as u32, 16).unwrap().to_ascii_uppercase());
-            normalized_pct.push(char::from_digit((b & 0x0F) as u32, 16).unwrap().to_ascii_uppercase());
+            normalized_pct.push(
+                char::from_digit((b >> 4) as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            normalized_pct.push(
+                char::from_digit((b & 0x0F) as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
             i += 1;
         } else {
             normalized_pct.push(b as char);
@@ -1509,11 +1525,9 @@ impl EcashSession {
                 .map_err(|e| EcashError::Storage(e.to_string()))?;
         }
         let root_journal = ecash_root_dir(wallet_path, &seed_fp).join(REKEY_JOURNAL_FILE);
-        recover_rekey_journal_at(&root_journal)
-            .map_err(|e| EcashError::Storage(e.to_string()))?;
+        recover_rekey_journal_at(&root_journal).map_err(|e| EcashError::Storage(e.to_string()))?;
         let dir_journal = dir.join(REKEY_JOURNAL_FILE);
-        recover_rekey_journal_at(&dir_journal)
-            .map_err(|e| EcashError::Storage(e.to_string()))?;
+        recover_rekey_journal_at(&dir_journal).map_err(|e| EcashError::Storage(e.to_string()))?;
 
         let core_net = to_core_network(network);
         let norm_pass = normalize_passphrase(passphrase);
@@ -3848,8 +3862,8 @@ fn lock_and_decrypt_ecash_dirs(
     }
 
     // Recover any interrupted eCash-only rekey journals before decrypting.
-    let _ = recover_rekey_journal_at(&root_journal)
-        .map_err(|e| EcashError::Storage(e.to_string()))?;
+    let _ =
+        recover_rekey_journal_at(&root_journal).map_err(|e| EcashError::Storage(e.to_string()))?;
     for (_, dir, _) in &locked_dirs {
         let dir_journal = dir.join(REKEY_JOURNAL_FILE);
         let _ = recover_rekey_journal_at(&dir_journal)
@@ -3935,7 +3949,8 @@ fn stage_ecash_dirs_for_journal(
         if let Some(data) = &item.wallet_data {
             let staged_store = WalletStore::new(stage_dir, new_opt.clone());
             staged_store.save(data)?;
-            let _verified = CashWallet::open(stage_dir, to_core_network(item.net), new_opt.clone())?;
+            let _verified =
+                CashWallet::open(stage_dir, to_core_network(item.net), new_opt.clone())?;
             let staged_file = stage_dir.join(WALLET_STATE_FILE);
             let hash =
                 blake3_file_hex(&staged_file).map_err(|e| EcashError::Storage(e.to_string()))?;
@@ -4039,20 +4054,19 @@ pub fn rekey_wallet_and_ecash_passphrase(
         entries: planned_entries,
         staging_dirs: ecash_stage_dirs.clone(),
     };
-    write_rekey_journal(&journal_path, &journal)
-        .map_err(|e| EcashError::Storage(e.to_string()))?;
+    write_rekey_journal(&journal_path, &journal).map_err(|e| EcashError::Storage(e.to_string()))?;
 
     let stage_res: Result<Vec<RekeyJournalEntry>, EcashError> = (|| {
         // 1. Stage & verify all eCash network files.
-        let mut entries =
-            stage_ecash_dirs_for_journal(&staged_ecash, &ecash_stage_dirs, norm_new)?;
+        let mut entries = stage_ecash_dirs_for_journal(&staged_ecash, &ecash_stage_dirs, norm_new)?;
 
         // 2. Stage & verify the L1 wallet file on the same filesystem as canonical_wallet.
         l1_wallet
             .save_with_passphrase(&staged_l1_path, norm_new)
             .map_err(|e| EcashError::Storage(e.to_string()))?;
-        L1Wallet::verify_saved_wallet_readable(&staged_l1_path, norm_new)
-            .map_err(|e| EcashError::Storage(format!("staged L1 wallet verification failed: {e}")))?;
+        L1Wallet::verify_saved_wallet_readable(&staged_l1_path, norm_new).map_err(|e| {
+            EcashError::Storage(format!("staged L1 wallet verification failed: {e}"))
+        })?;
         let l1_hash =
             blake3_file_hex(&staged_l1_path).map_err(|e| EcashError::Storage(e.to_string()))?;
         entries.push(RekeyJournalEntry {
@@ -4126,8 +4140,7 @@ pub fn rekey_ecash_passphrase(
         entries: planned_entries,
         staging_dirs: ecash_stage_dirs.clone(),
     };
-    write_rekey_journal(&journal_path, &journal)
-        .map_err(|e| EcashError::Storage(e.to_string()))?;
+    write_rekey_journal(&journal_path, &journal).map_err(|e| EcashError::Storage(e.to_string()))?;
 
     let committed_entries = match stage_ecash_dirs_for_journal(&staged, &ecash_stage_dirs, norm_new)
     {
@@ -5192,7 +5205,9 @@ mod tests {
         }
 
         // IPv6 literals canonicalize via RFC 5952 `Ipv6Addr::to_string()`.
-        let v6_a = parse_single_gateway_url("https://[2001:0db8:0000:0000:0000:0000:0000:0001]:443/").unwrap();
+        let v6_a =
+            parse_single_gateway_url("https://[2001:0db8:0000:0000:0000:0000:0000:0001]:443/")
+                .unwrap();
         let v6_b = parse_single_gateway_url("HTTPS://[2001:DB8::1]/./").unwrap();
         let v6_c = parse_single_gateway_url("https://[2001:db8:0::0001]/a/..").unwrap();
         assert_eq!(v6_a.normalized, "https://[2001:db8::1]");
@@ -5235,7 +5250,10 @@ mod tests {
             host: "g1.fed.example".into(),
             host_header: "g1.fed.example".into(),
             base_path: String::new(),
-            pinned_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)), 443)],
+            pinned_addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)),
+                443,
+            )],
         };
         let cdn_g2 = PinnedGatewayEndpoint {
             normalized_url: "https://g2.fed.example".into(),
@@ -5243,7 +5261,10 @@ mod tests {
             host: "g2.fed.example".into(),
             host_header: "g2.fed.example".into(),
             base_path: String::new(),
-            pinned_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)), 443)],
+            pinned_addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)),
+                443,
+            )],
         };
         let cdn_g3 = PinnedGatewayEndpoint {
             normalized_url: "https://g3.fed.example".into(),
@@ -5251,9 +5272,15 @@ mod tests {
             host: "g3.fed.example".into(),
             host_header: "g3.fed.example".into(),
             base_path: String::new(),
-            pinned_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)), 443)],
+            pinned_addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)),
+                443,
+            )],
         };
-        assert_eq!(deduplicate_pinned_endpoints(vec![cdn_g1, cdn_g2, cdn_g3]).len(), 3);
+        assert_eq!(
+            deduplicate_pinned_endpoints(vec![cdn_g1, cdn_g2, cdn_g3]).len(),
+            3
+        );
 
         // 3. Distinct canonical base paths on a shared reverse-proxy host remain distinct!
         let mp1 = resolve_pinned_gateway_endpoint("https://1.1.1.1/g1", true).unwrap();
@@ -5382,7 +5409,8 @@ mod tests {
             )
             .expect_err("aliased guardian URLs must be rejected");
         assert!(
-            err.to_string().contains("duplicate or aliased guardian URL"),
+            err.to_string()
+                .contains("duplicate or aliased guardian URL"),
             "unexpected error: {err}"
         );
         srv.join().unwrap();
@@ -5398,7 +5426,10 @@ mod tests {
         ]);
         let alias_votes = vec![
             ("https://fed.example.com/g1".into(), multipath_info.clone()),
-            ("https://fed.example.com/g1/.".into(), multipath_info.clone()),
+            (
+                "https://fed.example.com/g1/.".into(),
+                multipath_info.clone(),
+            ),
             (
                 "https://fed.example.com/x/../g1".into(),
                 multipath_info.clone(),
@@ -5564,13 +5595,9 @@ mod tests {
         }
 
         // 1. Encrypt both L1 and eCash atomically (None -> "pass1").
-        let count = rekey_wallet_and_ecash_passphrase(
-            &wallet_path,
-            &l1_wallet,
-            None,
-            Some("pass1"),
-        )
-        .expect("combined encrypt");
+        let count =
+            rekey_wallet_and_ecash_passphrase(&wallet_path, &l1_wallet, None, Some("pass1"))
+                .expect("combined encrypt");
         assert_eq!(count, 1);
         assert!(!has_pending_rekey(&wallet_path));
         assert!(L1Wallet::is_encrypted_file(&wallet_path).unwrap());
@@ -5586,16 +5613,13 @@ mod tests {
         }
 
         // 2. Rekey "pass1" -> "pass2", verifying old passphrase is rejected afterwards.
-        rekey_wallet_and_ecash_passphrase(
-            &wallet_path,
-            &l1_wallet,
-            Some("pass1"),
-            Some("pass2"),
-        )
-        .expect("rekey pass1 -> pass2");
+        rekey_wallet_and_ecash_passphrase(&wallet_path, &l1_wallet, Some("pass1"), Some("pass2"))
+            .expect("rekey pass1 -> pass2");
         assert!(L1Wallet::load(&wallet_path, Some("pass1")).is_err());
         assert!(L1Wallet::load(&wallet_path, Some("pass2")).is_ok());
-        assert!(EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("pass1")).is_err());
+        assert!(
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("pass1")).is_err()
+        );
 
         // 3. Simulate a mid-commit crash where eCash `wallet.json` already moved to "pass3",
         //    while `outgoing.enc` and L1 `wallet.json` are still staged under a `Committing` journal.

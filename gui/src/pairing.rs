@@ -397,7 +397,8 @@ impl LanPairingServer {
         let stop_bg = Arc::clone(&stop);
         let received_bg = Arc::clone(&received);
         let err_bg = Arc::clone(&last_error);
-        let existing_set: Arc<HashSet<[u8; PK_LEN]>> = Arc::new(existing_pubkeys.into_iter().collect());
+        let existing_set: Arc<HashSet<[u8; PK_LEN]>> =
+            Arc::new(existing_pubkeys.into_iter().collect());
         let conn_slots = ConnSlots::new(MAX_CONCURRENT_PAIR_CONNS, MAX_CONCURRENT_CONNS_PER_IP);
 
         let handle = thread::Builder::new()
@@ -486,9 +487,8 @@ impl LanPairingServer {
                                                     *e = None;
                                                 }
                                                 stop_w.store(true, Ordering::Relaxed);
-                                                let _ = write_http_response(
-                                                    ok_stream, 200, "OK", "OK",
-                                                );
+                                                let _ =
+                                                    write_http_response(ok_stream, 200, "OK", "OK");
                                                 if let Some(ctx) = &repaint_w {
                                                     ctx.request_repaint();
                                                 }
@@ -1001,7 +1001,9 @@ impl LanVaultSyncServer {
                                     ) {
                                         SliceRead::Data(n) => n,
                                         SliceRead::Cancelled => return,
-                                        SliceRead::Eof | SliceRead::TimedOut | SliceRead::Failed(_) => 0,
+                                        SliceRead::Eof
+                                        | SliceRead::TimedOut
+                                        | SliceRead::Failed(_) => 0,
                                     };
                                     if n == 0 {
                                         if let Ok(mut l) = bad_w.lock() {
@@ -1818,7 +1820,10 @@ mod tests {
         // Next requests from the same peer get 429, and the listener stays alive (does not close).
         for _ in 0..3 {
             let r429 = send_raw_http(port, "POST /wrong HTTP/1.1\r\nContent-Length: 1\r\n\r\nx");
-            assert!(r429.starts_with("HTTP/1.1 429"), "expected 429, got: {r429}");
+            assert!(
+                r429.starts_with("HTTP/1.1 429"),
+                "expected 429, got: {r429}"
+            );
         }
         drop(server);
 
@@ -1903,10 +1908,7 @@ mod tests {
         assert!(err.to_lowercase().contains("session mismatch"), "err={err}");
 
         // 2. Non-200 HTTP response with huge body + control chars/newlines is truncated & sanitized.
-        let huge_dirty_body = format!(
-            "\x1b[31mERROR\x07\r\n\t{}\nTAIL",
-            "X".repeat(50_000)
-        );
+        let huge_dirty_body = format!("\x1b[31mERROR\x07\r\n\t{}\nTAIL", "X".repeat(50_000));
         let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr2 = listener2.local_addr().unwrap();
         let srv2 = thread::spawn(move || {
@@ -1918,12 +1920,19 @@ mod tests {
         let err2 = fetch_response_from_addr(addr2, &expected_session, None).unwrap_err();
         srv2.join().unwrap();
         assert!(err2.contains("HTTP 500"), "err2={err2}");
-        assert!(err2.len() < 200, "error reflection not truncated: len={}", err2.len());
+        assert!(
+            err2.len() < 200,
+            "error reflection not truncated: len={}",
+            err2.len()
+        );
         assert!(
             err2.chars().all(|c| c.is_ascii_graphic() || c == ' '),
             "control/non-ASCII chars leaked into error: {err2:?}"
         );
-        assert!(err2.ends_with("..."), "expected ellipsis truncation: {err2}");
+        assert!(
+            err2.ends_with("..."),
+            "expected ellipsis truncation: {err2}"
+        );
 
         // 3. Local LAN subnet validation rejects cross-subnet and public targets.
         assert!(is_same_lan_subnet(

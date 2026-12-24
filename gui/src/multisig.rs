@@ -4448,8 +4448,8 @@ mod tests {
             .submit_pasted_device_code(&downgraded_ks.encode().unwrap(), None)
             .is_err());
 
-        let ks_v1_sig = sign_message(&p3_sk, &key_share_pop_digest(Network::Mainnet, &p3_pk))
-            .unwrap();
+        let ks_v1_sig =
+            sign_message(&p3_sk, &key_share_pop_digest(Network::Mainnet, &p3_pk)).unwrap();
         let ks_v1 = KeySharePayload {
             version: XSLMS_VERSION,
             network: Network::Mainnet,

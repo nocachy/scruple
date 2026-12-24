@@ -586,8 +586,7 @@ fn pruned_node_address_history_and_reorg_safe_wallet_reconciliation() {
     let dir = temp_dir("pruned_hist_reorg");
     let params = NetworkParams::for_network(Network::Devnet);
     let mut pow = RandomXEngine::new();
-    let mut chain =
-        ChainState::open_with_unsafe_small_prune(params, &dir, 2, &mut pow).unwrap();
+    let mut chain = ChainState::open_with_unsafe_small_prune(params, &dir, 2, &mut pow).unwrap();
 
     let (mut alice, _) = Wallet::create_new();
     let alice_hash = alice.keys[0].addr_hash().unwrap();

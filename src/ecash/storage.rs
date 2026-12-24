@@ -182,7 +182,10 @@ pub fn write_file_atomic_0600(path: &Path, contents: &[u8]) -> Result<(), EcashE
     Ok(())
 }
 
-fn read_bounded_bytes_zeroizing(path: &Path, label: &str) -> Result<Zeroizing<Vec<u8>>, EcashError> {
+fn read_bounded_bytes_zeroizing(
+    path: &Path,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, EcashError> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
     if meta.len() > MAX_ECASH_STORAGE_FILE_BYTES {

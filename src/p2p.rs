@@ -611,8 +611,7 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
                     return false;
                 }
                 // ORCHID 2001:10::/28 (RFC 4843) & ORCHIDv2 2001:20::/28 (RFC 7343)
-                if seg[0] == 0x2001
-                    && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020)
+                if seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020)
                 {
                     return false;
                 }
@@ -2480,7 +2479,8 @@ impl P2pState {
                                     }
                                 };
                                 if replace {
-                                    subnet_victim = Some((k.clone(), info.failures, info.last_added));
+                                    subnet_victim =
+                                        Some((k.clone(), info.failures, info.last_added));
                                 }
                             }
                         }
@@ -2764,10 +2764,7 @@ impl NodeContext {
             banned_ips: HashMap::new(),
             ban_duration: DEFAULT_BAN_DURATION,
             dandelion: DandelionState::new(DandelionConfig::default()),
-            recent_tx_rejects: RecentTxRejectCache::new(
-                MAX_RECENT_TX_REJECTS,
-                TX_REJECT_CACHE_TTL,
-            ),
+            recent_tx_rejects: RecentTxRejectCache::new(MAX_RECENT_TX_REJECTS, TX_REJECT_CACHE_TTL),
         };
 
         // Explicit initial peers (`--peer`): bypass `/16` outbound subnet diversity.
@@ -3635,13 +3632,8 @@ impl NodeContext {
             let target_id = dandelion.select_stem_peer(sessions, exclude_sender);
             if let Some(tid) = target_id {
                 let embargo = dandelion.config.sample_embargo_duration();
-                let evicted = dandelion.insert_stem(
-                    txid,
-                    tx.clone(),
-                    payload.len(),
-                    now,
-                    now + embargo,
-                );
+                let evicted =
+                    dandelion.insert_stem(txid, tx.clone(), payload.len(), now, now + embargo);
                 // Fluff-broadcast any oldest entries evicted for count/byte capacity so they
                 // propagate cleanly while preserving stem privacy for the newly originated tx.
                 for (ev_txid, ev_tx) in evicted {
@@ -3665,13 +3657,8 @@ impl NodeContext {
             // queue so they fluff on next peer connect rather than being dropped.
             if exclude_sender.is_none() {
                 let embargo = dandelion.config.sample_embargo_duration();
-                let evicted = dandelion.insert_stem(
-                    txid,
-                    tx.clone(),
-                    payload.len(),
-                    now,
-                    now + embargo,
-                );
+                let evicted =
+                    dandelion.insert_stem(txid, tx.clone(), payload.len(), now, now + embargo);
                 for (ev_txid, ev_tx) in evicted {
                     dandelion.queue_pending_fluff(ev_txid, ev_tx);
                 }
@@ -4690,7 +4677,9 @@ fn resolve_first_addr_timeout(addr: &str, timeout: Duration) -> Result<SocketAdd
         let _ = tx.send(res);
     });
     if let Err(e) = spawned {
-        return Err(format!("failed to start DNS resolver thread for {addr}: {e}"));
+        return Err(format!(
+            "failed to start DNS resolver thread for {addr}: {e}"
+        ));
     }
     match rx.recv_timeout(timeout) {
         Ok(res) => {
@@ -5329,25 +5318,25 @@ fn handle_frame(
                             // nonce from blacklisting `external_sock_addrs`, pruning `known_addrs`,
                             // or dropping an unrelated outbound peer.
                             let canon_remote = canonical_ip(remote_ip);
-                            let self_peer = st
-                                .outbound_ping_nonces
-                                .get(&nonce)
-                                .copied()
-                                .and_then(|other_id| {
-                                    if other_id == session_id {
-                                        return None;
-                                    }
-                                    let s = st.sessions.get(&other_id)?;
-                                    if s.direction == PeerDirection::Outbound
-                                        && s.pending_ping.map(|(expected, _)| expected)
-                                            == Some(nonce)
-                                        && canonical_ip(s.remote_addr.ip()) == canon_remote
-                                    {
-                                        Some((s.id, s.remote_addr, s.dial_addr.clone()))
-                                    } else {
-                                        None
-                                    }
-                                });
+                            let self_peer =
+                                st.outbound_ping_nonces
+                                    .get(&nonce)
+                                    .copied()
+                                    .and_then(|other_id| {
+                                        if other_id == session_id {
+                                            return None;
+                                        }
+                                        let s = st.sessions.get(&other_id)?;
+                                        if s.direction == PeerDirection::Outbound
+                                            && s.pending_ping.map(|(expected, _)| expected)
+                                                == Some(nonce)
+                                            && canonical_ip(s.remote_addr.ip()) == canon_remote
+                                        {
+                                            Some((s.id, s.remote_addr, s.dial_addr.clone()))
+                                        } else {
+                                            None
+                                        }
+                                    });
                             if let Some((other_id, other_remote, other_dial)) = self_peer {
                                 if !st.external_sock_addrs.contains(&other_remote) {
                                     st.external_sock_addrs.push(other_remote);
@@ -5771,11 +5760,7 @@ fn handle_frame(
             // `already_pending`, and enforce `allow_unsolicited_block` BEFORE decoding up to 1 MB
             // of transactions (`Block::from_bytes`) and BEFORE acquiring `ctx.chain.lock()`.
             if payload.len() < BlockHeader::BYTE_LEN {
-                ctx.record_misbehavior(
-                    remote_ip,
-                    SCORE_MALFORMED_PAYLOAD,
-                    "malformed block bytes",
-                );
+                ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed block bytes");
                 return;
             }
             let header =
@@ -6754,7 +6739,7 @@ mod tests {
                         tx,
                         queued_frames: Arc::new(AtomicUsize::new(0)),
                         queued_bytes: Arc::new(AtomicUsize::new(0)),
-                    global_queued_bytes: Arc::new(AtomicUsize::new(0)),
+                        global_queued_bytes: Arc::new(AtomicUsize::new(0)),
                         get_block_window: (Instant::now(), 0),
                         get_block_bytes_window: (Instant::now(), 0),
                         recent_served_blocks: HashMap::new(),
@@ -6763,10 +6748,10 @@ mod tests {
                         get_peers_window: (Instant::now(), 0),
                         headers_window: (Instant::now(), 0),
                         tx_window: (Instant::now(), 0),
-                    peers_window: (Instant::now(), 0),
-                    tx_reject_replay_window: (Instant::now(), 0),
-                    ping_pong_window: (Instant::now(), 0),
-                    pre_hello_ping_pong_count: 0,
+                        peers_window: (Instant::now(), 0),
+                        tx_reject_replay_window: (Instant::now(), 0),
+                        ping_pong_window: (Instant::now(), 0),
+                        pre_hello_ping_pong_count: 0,
                         shutdown_stream: stream,
                         claimed_height: 0,
                         verified_height: 0,
@@ -8113,10 +8098,10 @@ mod tests {
                         get_peers_window: (now, 0),
                         headers_window: (now, 0),
                         tx_window: (now, 0),
-                    peers_window: (now, 0),
-                    tx_reject_replay_window: (now, 0),
-                    ping_pong_window: (now, 0),
-                    pre_hello_ping_pong_count: 0,
+                        peers_window: (now, 0),
+                        tx_reject_replay_window: (now, 0),
+                        ping_pong_window: (now, 0),
+                        pre_hello_ping_pong_count: 0,
                         shutdown_stream: stream,
                         claimed_height: 0,
                         verified_height: 0,
@@ -8235,7 +8220,7 @@ mod tests {
             tx,
             queued_frames: Arc::new(AtomicUsize::new(0)),
             queued_bytes: Arc::new(AtomicUsize::new(0)),
-                    global_queued_bytes: Arc::new(AtomicUsize::new(0)),
+            global_queued_bytes: Arc::new(AtomicUsize::new(0)),
             get_block_window: (now, 0),
             get_block_bytes_window: (now, 0),
             recent_served_blocks: HashMap::new(),
@@ -9410,7 +9395,7 @@ mod tests {
                             tx,
                             queued_frames: Arc::new(AtomicUsize::new(0)),
                             queued_bytes: Arc::new(AtomicUsize::new(0)),
-                    global_queued_bytes: Arc::new(AtomicUsize::new(0)),
+                            global_queued_bytes: Arc::new(AtomicUsize::new(0)),
                             get_block_window: (now, 0),
                             get_block_bytes_window: (now, 0),
                             recent_served_blocks: HashMap::new(),
@@ -9419,10 +9404,10 @@ mod tests {
                             get_peers_window: (now, 0),
                             headers_window: (now, 0),
                             tx_window: (now, 0),
-                    peers_window: (now, 0),
-                    tx_reject_replay_window: (now, 0),
-                    ping_pong_window: (now, 0),
-                    pre_hello_ping_pong_count: 0,
+                            peers_window: (now, 0),
+                            tx_reject_replay_window: (now, 0),
+                            ping_pong_window: (now, 0),
+                            pre_hello_ping_pong_count: 0,
                             shutdown_stream: c,
                             claimed_height: 0,
                             verified_height: 0,
@@ -10067,7 +10052,7 @@ mod tests {
                 tx,
                 queued_frames: Arc::new(AtomicUsize::new(0)),
                 queued_bytes: Arc::new(AtomicUsize::new(0)),
-                    global_queued_bytes: Arc::new(AtomicUsize::new(0)),
+                global_queued_bytes: Arc::new(AtomicUsize::new(0)),
                 get_block_window: (now, 0),
                 get_block_bytes_window: (now, 0),
                 recent_served_blocks: HashMap::new(),
@@ -10278,7 +10263,7 @@ mod tests {
             tx,
             queued_frames: Arc::new(AtomicUsize::new(0)),
             queued_bytes: Arc::new(AtomicUsize::new(0)),
-                    global_queued_bytes: Arc::new(AtomicUsize::new(0)),
+            global_queued_bytes: Arc::new(AtomicUsize::new(0)),
             get_block_window: (now, 0),
             get_block_bytes_window: (now, 0),
             recent_served_blocks: HashMap::new(),
@@ -11824,8 +11809,7 @@ mod tests {
     fn m10_session_cleanup_guard_runs_on_unwind_and_clears_session_state() {
         let ctx = devnet_ctx(None);
         let remote: SocketAddr = "198.51.100.60:18333".parse().unwrap();
-        let (sess, _rx, _l) =
-            make_test_session(&ctx, 60, remote, PeerDirection::Outbound, false);
+        let (sess, _rx, _l) = make_test_session(&ctx, 60, remote, PeerDirection::Outbound, false);
         let ping_nonce = 0x1122_3344_5566_7788u64;
         {
             let mut st = ctx.state.lock().unwrap();
@@ -11872,7 +11856,13 @@ mod tests {
     #[test]
     fn l10_add_peer_rejects_port_zero_and_bounds_dns_resolution_timeout() {
         let ctx = devnet_ctx(None);
-        for bad in ["", "127.0.0.1:0", "[::1]:0", "example.com:0", "no-port-here"] {
+        for bad in [
+            "",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "example.com:0",
+            "no-port-here",
+        ] {
             assert!(
                 ctx.add_peer(bad).is_err(),
                 "add_peer must reject invalid peer address {bad:?}"
@@ -12051,7 +12041,9 @@ mod tests {
             }
             ctx.relay_tx(&tx, true);
             assert!(ctx.dandelion_stem_pool_bytes() <= MAX_STEM_POOL_BYTES);
-            assert!(ctx.state.lock().unwrap().dandelion.pending_fluff_bytes <= MAX_PENDING_FLUFF_BYTES);
+            assert!(
+                ctx.state.lock().unwrap().dandelion.pending_fluff_bytes <= MAX_PENDING_FLUFF_BYTES
+            );
         }
 
         // Offline eviction MUST preserve evicted local txs in `pending_fluff` (not drop them!).
@@ -12112,11 +12104,9 @@ mod tests {
             st.record_timeout(cooled_host.clone(), Instant::now());
         }
         let start = Instant::now();
-        let err = resolve_first_addr_timeout(
-            "pr63-cooldown-host.invalid:18333",
-            Duration::from_secs(5),
-        )
-        .unwrap_err();
+        let err =
+            resolve_first_addr_timeout("pr63-cooldown-host.invalid:18333", Duration::from_secs(5))
+                .unwrap_err();
         assert!(
             err.contains("cooldown"),
             "expected cooldown rejection, got: {err}"
@@ -12137,8 +12127,7 @@ mod tests {
     fn pr63_m10_session_cleanup_guard_survives_poisoned_state_and_chain_locks() {
         let ctx = devnet_ctx(None);
         let remote: SocketAddr = "198.51.100.85:18333".parse().unwrap();
-        let (sess, _rx, _l) =
-            make_test_session(&ctx, 85, remote, PeerDirection::Outbound, true);
+        let (sess, _rx, _l) = make_test_session(&ctx, 85, remote, PeerDirection::Outbound, true);
         let ping_nonce = 0xAABB_CCDD_EEFF_0011u64;
         {
             let mut st = ctx.state.lock().unwrap();

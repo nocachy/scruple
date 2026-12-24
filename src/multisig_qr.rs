@@ -460,8 +460,7 @@ pub fn response_pop_digest_v3(
     }
     let pool_digest = *pool_hasher.finalize().as_bytes();
     let pool_size = (1usize + extra_pubkeys.len()) as u16;
-    let mut data =
-        Vec::with_capacity(1 + 8 + PK_LEN + PK_LEN + 1 + 1 + clean_label.len() + 2 + 32);
+    let mut data = Vec::with_capacity(1 + 8 + PK_LEN + PK_LEN + 1 + 1 + clean_label.len() + 2 + 32);
     data.push(network_to_wire(network));
     data.extend_from_slice(session_id);
     data.extend_from_slice(initiator_pubkey);
@@ -1145,9 +1144,8 @@ impl PairingResponse {
         write_label(&mut body, &self.cosigner_label)?;
         body.extend_from_slice(&self.cosigner_pubkey);
         body.extend_from_slice(&self.pop_sig);
-        let count = u16::try_from(self.extra_pubkeys.len()).map_err(|_| {
-            MultisigQrError::InvalidParams("extra_pubkeys exceeds u16::MAX".into())
-        })?;
+        let count = u16::try_from(self.extra_pubkeys.len())
+            .map_err(|_| MultisigQrError::InvalidParams("extra_pubkeys exceeds u16::MAX".into()))?;
         body.extend_from_slice(&count.to_le_bytes());
         for pk in &self.extra_pubkeys {
             body.extend_from_slice(pk);
@@ -1558,7 +1556,9 @@ impl KeySharePayload {
     pub fn verify_for_network(&self, expected_network: Network) -> Result<(), MultisigQrError> {
         match self.verify_for_network_compat(expected_network)? {
             PopMetadataAuth::Authenticated => Ok(()),
-            PopMetadataAuth::UnauthenticatedLegacy => Err(MultisigQrError::InvalidProofOfPossession),
+            PopMetadataAuth::UnauthenticatedLegacy => {
+                Err(MultisigQrError::InvalidProofOfPossession)
+            }
         }
     }
 

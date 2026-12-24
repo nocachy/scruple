@@ -401,9 +401,7 @@ impl ChainReadHandle {
                         };
                         if let Some(prev_blk) = anc_blk.as_ref() {
                             if let Some(prev_tx) = prev_blk.transactions.get(op.tx_index as usize) {
-                                if let Some(prev_out) =
-                                    prev_tx.outputs.get(op.out_index as usize)
-                                {
+                                if let Some(prev_out) = prev_tx.outputs.get(op.out_index as usize) {
                                     prevouts.insert(*op, prev_out.clone());
                                 }
                             }
@@ -767,8 +765,7 @@ impl ChainStore {
                     let best_guard = hdr_tbl
                         .get(&meta.best_header_hash)?
                         .ok_or_else(|| StorageError::Corrupt("missing best header entry".into()))?;
-                    let cur_best =
-                        decode_header_entry(meta.best_header_hash, best_guard.value())?;
+                    let cur_best = decode_header_entry(meta.best_header_hash, best_guard.value())?;
                     (meta, hdr_count, invalid_count, false, cur_best, Vec::new())
                 } else {
                     let mut invalid_set: HashSet<Hash32> =

@@ -2265,8 +2265,8 @@ mod tests {
         std::fs::write(&journal_path, committing_json.to_string()).unwrap();
         assert!(scruple::ecash::session::has_pending_rekey(&wallet_path));
 
-        let err = encrypt_active_wallet_atomic(&mut aw, Zeroizing::new("pass-three".into()))
-            .unwrap_err();
+        let err =
+            encrypt_active_wallet_atomic(&mut aw, Zeroizing::new("pass-three".into())).unwrap_err();
         assert!(
             err.contains("rolled forward") && err.contains("reopen"),
             "expected clear reopen guidance on RolledForward, got: {err}"

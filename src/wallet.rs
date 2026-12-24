@@ -483,7 +483,9 @@ pub fn has_pending_wallet_rekey(wallet_path: &Path) -> bool {
 /// - If a `committing` journal exists: verifies BLAKE3 hashes and atomically rolls forward any
 ///   remaining staged files to their targets, removes the journal, and returns
 ///   `Ok(RekeyRecoveryStatus::RolledForward)`.
-pub fn recover_pending_wallet_rekey(wallet_path: &Path) -> Result<RekeyRecoveryStatus, WalletError> {
+pub fn recover_pending_wallet_rekey(
+    wallet_path: &Path,
+) -> Result<RekeyRecoveryStatus, WalletError> {
     recover_rekey_journal_at(&wallet_rekey_journal_path(wallet_path))
 }
 
@@ -10141,13 +10143,19 @@ mod tests {
                 ("c1".into(), CosignerRole::Desktop, pks_a.clone(), None),
                 ("c2".into(), CosignerRole::Phone, pks_b.clone(), None),
                 ("c3".into(), CosignerRole::Phone, pks_c.clone(), None),
-                ("c4".into(), CosignerRole::OfflineBackup, pks_d.clone(), None),
+                (
+                    "c4".into(),
+                    CosignerRole::OfflineBackup,
+                    pks_d.clone(),
+                    None,
+                ),
             ],
             0,
         )
         .expect_err("40,000 aggregate pubkeys must exceed MAX_VAULT_TOTAL_PUBKEYS");
         assert!(
-            err.to_string().contains(&format!("{MAX_VAULT_TOTAL_PUBKEYS}")),
+            err.to_string()
+                .contains(&format!("{MAX_VAULT_TOTAL_PUBKEYS}")),
             "unexpected error: {err}"
         );
 
@@ -10193,7 +10201,9 @@ mod tests {
         };
         let err_cfg = overcap_cfg
             .into_validated_vault(Network::Mainnet)
-            .expect_err("VaultBackupConfig::into_validated_vault must reject > MAX_VAULT_TOTAL_PUBKEYS");
+            .expect_err(
+                "VaultBackupConfig::into_validated_vault must reject > MAX_VAULT_TOTAL_PUBKEYS",
+            );
         assert!(
             err_cfg
                 .to_string()
@@ -10332,7 +10342,9 @@ mod tests {
 
         // 2. Crash during Committing: WalletFileLock::acquire automatically rolls forward staged file.
         let staged_commit = dir.join(".wallet.json.rekey-commit");
-        wallet.save_encrypted(&staged_commit, "post-crash-pass").unwrap();
+        wallet
+            .save_encrypted(&staged_commit, "post-crash-pass")
+            .unwrap();
         let commit_hash = blake3_file_hex(&staged_commit).unwrap();
         let commit_journal = RekeyJournal {
             version: REKEY_JOURNAL_VERSION,
