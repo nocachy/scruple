@@ -18,7 +18,7 @@ use scruple::multisig_qr::{
     encode_chunked_qr, generate_session_id, sanitize_label, verify_ephemeral_backup_phrase,
     ChunkedQrAssembler, CosignRequestPayload, CosignerRole, EphemeralBackupKey, FinalVaultPayload,
     KeySharePayload, LanHandoffPointer, MultisigQrMessage, PairingInvite, PairingResponse,
-    VaultCosignerEntry, DEFAULT_QR_CHUNK_CHARS, MAX_SINGLE_QR_CHARS,
+    PopMetadataAuth, VaultCosignerEntry, DEFAULT_QR_CHUNK_CHARS, MAX_SINGLE_QR_CHARS,
 };
 use scruple::p2p::NodeContext;
 use scruple::params::{
@@ -1013,14 +1013,16 @@ impl SetupWizardState {
                     self.accept_verified_response(resp, repaint_ctx)
                 }
                 MultisigQrMessage::KeyShare(ks) => {
-                    ks.verify_for_network(self.network)
+                    let auth = ks
+                        .verify_for_network_compat(self.network)
                         .map_err(|e| format!("Key share verification failed: {e}"))?;
-                    self.accept_verified_device_key(
-                        ks.cosigner_role,
-                        ks.cosigner_label,
-                        ks.cosigner_pubkey,
-                        repaint_ctx,
-                    )
+                    let (role, label) = match auth {
+                        PopMetadataAuth::Authenticated => (ks.cosigner_role, ks.cosigner_label),
+                        PopMetadataAuth::UnauthenticatedLegacy => {
+                            (CosignerRole::Other, "Cosigner (legacy)".to_string())
+                        }
+                    };
+                    self.accept_verified_device_key(role, label, ks.cosigner_pubkey, repaint_ctx)
                 }
                 MultisigQrMessage::Invite(_) => Err(
                     "That is a PC Invite code — paste the Phone Response code from your Android app instead."
@@ -1075,7 +1077,8 @@ impl SetupWizardState {
         repaint_ctx: Option<eframe::egui::Context>,
     ) -> Result<String, String> {
         let pc_pk = self.local_pc_pubkey()?;
-        resp.verify_for_session(self.network, &self.session_id, &pc_pk)
+        let auth = resp
+            .verify_for_session_compat(self.network, &self.session_id, &pc_pk)
             .map_err(|e| format!("Response verification failed: {e}"))?;
         let expected_pool = self.effective_pool_size() as usize;
         let got_pool = resp.pool_size();
@@ -1095,9 +1098,18 @@ impl SetupWizardState {
                 ));
             }
         }
+        // Only trust cosigner_role/cosigner_label when cryptographically bound by v3 PoP.
+        // Legacy v1/v2 responses still pair cleanly, but use a safe unauthenticated default
+        // so a MITM cannot silently spoof `OfflineBackup` or a trusted label.
+        let (role, label) = match auth {
+            PopMetadataAuth::Authenticated => (resp.cosigner_role, resp.cosigner_label),
+            PopMetadataAuth::UnauthenticatedLegacy => {
+                (CosignerRole::Other, "Cosigner (legacy)".to_string())
+            }
+        };
         self.accept_verified_device_key_with_pool(
-            resp.cosigner_role,
-            resp.cosigner_label,
+            role,
+            label,
             resp.cosigner_pubkey,
             resp.extra_pubkeys,
             repaint_ctx,
@@ -1411,7 +1423,7 @@ impl SetupWizardState {
                 .map_err(|e| format!("Invalid key share code: {e}"))?;
             match msg {
                 MultisigQrMessage::KeyShare(ks) => {
-                    ks.verify_for_network(self.network)
+                    ks.verify_for_network_compat(self.network)
                         .map_err(|e| format!("Key share verification failed: {e}"))?;
                     ks.cosigner_pubkey
                 }
@@ -4308,5 +4320,154 @@ mod tests {
         let huge_json = format!("{{{}}}", " ".repeat(MAX_PARTIAL_TX_JSON_BYTES));
         let err_json = parse_partial_tx_input(&huge_json, None).unwrap_err();
         assert!(err_json.contains("exceeds max"), "err_json={err_json}");
+    }
+
+    #[test]
+    fn l3_gui_pairs_legacy_v1_v2_response_and_v1_keyshare_without_role_spoofing() {
+        use scruple::crypto::{derive_multisig_pubkey_pool, sign_message};
+        use scruple::multisig_qr::{
+            key_share_pop_digest, response_pop_digest, response_pop_digest_v2, XSLMS_VERSION,
+        };
+
+        let (mut pc_wallet, _) = Wallet::create_new();
+        let (phone1, _) = Wallet::create_new();
+        let (phone2, _) = Wallet::create_new();
+        let (phone3, _) = Wallet::create_new();
+        let pc_pk = pc_wallet
+            .ensure_primary_cosigner_key()
+            .unwrap()
+            .pubkey_bytes()
+            .unwrap();
+
+        // 1. Legacy v1 PairingResponse with attacker-spoofed OfflineBackup role/label pairs cleanly
+        //    but MUST NOT adopt spoofed metadata (role forced to CosignerRole::Other, safe label).
+        let p1_pk = phone1.keys[0].pubkey_bytes().unwrap();
+        let p1_sk = phone1.keys[0].secret_key_bytes().unwrap();
+        let mut wiz1 = SetupWizardState::default();
+        wiz1.start(Network::Mainnet);
+        wiz1.begin_from_preset(Network::Mainnet, pc_pk, None)
+            .unwrap();
+        let inv1 = match MultisigQrMessage::decode(wiz1.invite_qr.as_deref().unwrap()).unwrap() {
+            MultisigQrMessage::Invite(i) => i,
+            other => panic!("expected Invite, got {other:?}"),
+        };
+        let v1_digest = response_pop_digest(Network::Mainnet, &inv1.session_id, &pc_pk, &p1_pk);
+        let v1_sig = sign_message(&p1_sk, &v1_digest).unwrap();
+        let legacy_v1_resp = PairingResponse {
+            network: Network::Mainnet,
+            session_id: inv1.session_id,
+            cosigner_role: CosignerRole::OfflineBackup,
+            cosigner_label: "Trusted Paper Backup".into(),
+            cosigner_pubkey: p1_pk,
+            pop_sig: v1_sig,
+            extra_pubkeys: Vec::new(),
+        };
+        let paired_lbl1 = wiz1
+            .submit_pasted_device_code(&legacy_v1_resp.encode().unwrap(), None)
+            .expect("legacy v1 PairingResponse pairs cleanly");
+        assert_eq!(paired_lbl1, "Cosigner (legacy)");
+        let slot1 = wiz1
+            .slots
+            .iter()
+            .find(|s| s.pubkey == Some(p1_pk))
+            .expect("paired slot1");
+        assert_eq!(slot1.role, CosignerRole::Other);
+        assert_eq!(slot1.label, "Cosigner (legacy)");
+
+        // 2. Legacy v2 keypool PairingResponse with spoofed OfflineBackup role/label pairs cleanly
+        //    in rotating mode with safe default metadata (no role/label spoofing).
+        let p2_seed = phone2.master_seed_bytes().unwrap().unwrap();
+        let p2_pool = derive_multisig_pubkey_pool(&p2_seed, 0, 0, 3);
+        let p2_sk0 = phone2.keys[0].secret_key_bytes().unwrap();
+        let mut wiz2 = SetupWizardState::default();
+        wiz2.start(Network::Mainnet);
+        wiz2.enable_rotating_addresses = true;
+        wiz2.pool_size = 3;
+        wiz2.begin_from_preset(Network::Mainnet, pc_pk, None)
+            .unwrap();
+        let inv2 = match MultisigQrMessage::decode(wiz2.invite_qr.as_deref().unwrap()).unwrap() {
+            MultisigQrMessage::Invite(i) => i,
+            other => panic!("expected Invite, got {other:?}"),
+        };
+        let v2_digest = response_pop_digest_v2(
+            Network::Mainnet,
+            &inv2.session_id,
+            &pc_pk,
+            &p2_pool[0],
+            &p2_pool[1..],
+        );
+        let v2_sig = sign_message(&p2_sk0, &v2_digest).unwrap();
+        let legacy_v2_resp = PairingResponse {
+            network: Network::Mainnet,
+            session_id: inv2.session_id,
+            cosigner_role: CosignerRole::OfflineBackup,
+            cosigner_label: "Spoofed Backup".into(),
+            cosigner_pubkey: p2_pool[0],
+            pop_sig: v2_sig,
+            extra_pubkeys: p2_pool[1..].to_vec(),
+        };
+        let paired_lbl2 = wiz2
+            .submit_pasted_device_code(&legacy_v2_resp.encode().unwrap(), None)
+            .expect("legacy v2 keypool PairingResponse pairs cleanly");
+        assert_eq!(paired_lbl2, "Cosigner (legacy)");
+        let slot2 = wiz2
+            .slots
+            .iter()
+            .find(|s| s.pubkey == Some(p2_pool[0]))
+            .expect("paired slot2");
+        assert_eq!(slot2.role, CosignerRole::Other);
+        assert_eq!(slot2.label, "Cosigner (legacy)");
+        assert_eq!(slot2.extra_pubkeys.len(), 2);
+
+        // 3. KeySharePayload v2 rejects tampered role/label and downgrade, while genuine legacy v1
+        //    KeySharePayload pairs cleanly without role/label spoofing.
+        let p3_pk = phone3.keys[0].pubkey_bytes().unwrap();
+        let p3_sk = phone3.keys[0].secret_key_bytes().unwrap();
+        let mut wiz3 = SetupWizardState::default();
+        wiz3.start(Network::Mainnet);
+        wiz3.begin_from_preset(Network::Mainnet, pc_pk, None)
+            .unwrap();
+
+        let ks_v2 = KeySharePayload::create_signed(
+            Network::Mainnet,
+            CosignerRole::Phone,
+            "Phone 3".into(),
+            p3_pk,
+            &p3_sk,
+        )
+        .unwrap();
+        let mut tampered_ks = ks_v2.clone();
+        tampered_ks.cosigner_role = CosignerRole::OfflineBackup;
+        assert!(wiz3
+            .submit_pasted_device_code(&tampered_ks.encode().unwrap(), None)
+            .is_err());
+        let mut downgraded_ks = ks_v2;
+        downgraded_ks.version = XSLMS_VERSION;
+        downgraded_ks.cosigner_label = "Spoofed".into();
+        assert!(wiz3
+            .submit_pasted_device_code(&downgraded_ks.encode().unwrap(), None)
+            .is_err());
+
+        let ks_v1_sig = sign_message(&p3_sk, &key_share_pop_digest(Network::Mainnet, &p3_pk))
+            .unwrap();
+        let ks_v1 = KeySharePayload {
+            version: XSLMS_VERSION,
+            network: Network::Mainnet,
+            cosigner_role: CosignerRole::OfflineBackup,
+            cosigner_label: "Spoofed Paper Backup".into(),
+            cosigner_pubkey: p3_pk,
+            pop_sig: ks_v1_sig,
+        };
+        let paired_lbl3 = wiz3
+            .submit_pasted_device_code(&ks_v1.encode().unwrap(), None)
+            .expect("legacy v1 KeyShare pairs cleanly");
+        assert_eq!(paired_lbl3, "Cosigner (legacy)");
+        let slot3 = wiz3
+            .slots
+            .iter()
+            .find(|s| s.pubkey == Some(p3_pk))
+            .expect("paired slot3");
+        assert_eq!(slot3.role, CosignerRole::Other);
+        assert_eq!(slot3.label, "Cosigner (legacy)");
     }
 }

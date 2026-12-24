@@ -8,7 +8,7 @@ use std::net::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -100,6 +100,9 @@ const BROADCAST_BLOCK_MAX_BEHIND: u64 = 16;
 const MAX_STEM_POOL: usize = 1_024;
 /// Maximum total serialized transaction bytes held in the Dandelion++ stem pool.
 pub const MAX_STEM_POOL_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum offline-evicted Dandelion transactions queued for fluffing on next peer connect.
+const MAX_PENDING_FLUFF: usize = MAX_STEM_POOL;
+const MAX_PENDING_FLUFF_BYTES: usize = MAX_STEM_POOL_BYTES;
 const MAX_IP_SCORES: usize = 16_384;
 const MAX_BANNED_IPS: usize = 16_384;
 const MAX_PEERS_RECV_PER_SESSION: usize = MAX_PEERS_PER_MSG * 2;
@@ -128,6 +131,9 @@ const MEMPOOL_MAINT_INTERVAL: Duration = Duration::from_secs(300);
 /// Bounded timeout for DNS hostname resolution in `add_peer` / outbound dialing.
 pub const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
+const MAX_CONCURRENT_DNS_PER_HOST: usize = 1;
+const DNS_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_DNS_TIMEOUT_CACHE: usize = 1_024;
 
 /// In-flight block timeout rotation & staller thresholds.
 const INFLIGHT_FAILED_PEER_TTL: Duration = Duration::from_secs(60);
@@ -1290,6 +1296,9 @@ struct DandelionState {
     per_sender_stem_peers: HashMap<u64, u64>,
     stem_pool: HashMap<Hash32, StemEntry>,
     stem_pool_bytes: usize,
+    pending_fluff: HashMap<Hash32, (Transaction, usize)>,
+    pending_fluff_order: VecDeque<Hash32>,
+    pending_fluff_bytes: usize,
     fluffed_txids: HashSet<Hash32>,
     fluffed_order: VecDeque<Hash32>,
 }
@@ -1303,6 +1312,9 @@ impl DandelionState {
             per_sender_stem_peers: HashMap::new(),
             stem_pool: HashMap::new(),
             stem_pool_bytes: 0,
+            pending_fluff: HashMap::new(),
+            pending_fluff_order: VecDeque::new(),
+            pending_fluff_bytes: 0,
             fluffed_txids: HashSet::new(),
             fluffed_order: VecDeque::new(),
         }
@@ -1312,6 +1324,57 @@ impl DandelionState {
         let removed = self.stem_pool.remove(txid)?;
         self.stem_pool_bytes = self.stem_pool_bytes.saturating_sub(removed.size_bytes);
         Some(removed)
+    }
+
+    fn remove_pending_fluff(&mut self, txid: &Hash32) -> Option<Transaction> {
+        let (tx, size) = self.pending_fluff.remove(txid)?;
+        self.pending_fluff_bytes = self.pending_fluff_bytes.saturating_sub(size);
+        Some(tx)
+    }
+
+    /// Queue a locally originated transaction evicted from `stem_pool` while offline (0 peers)
+    /// so it is fluff-broadcast as soon as a peer connects (`tick_dandelion`). Bounded by both
+    /// `MAX_PENDING_FLUFF` and `MAX_PENDING_FLUFF_BYTES`.
+    fn queue_pending_fluff(&mut self, txid: Hash32, tx: Transaction) {
+        if self.fluffed_txids.contains(&txid) || self.pending_fluff.contains_key(&txid) {
+            return;
+        }
+        let size = tx.to_bytes().len();
+        if size > MAX_PENDING_FLUFF_BYTES {
+            return;
+        }
+        while self.pending_fluff.len() >= MAX_PENDING_FLUFF
+            || self.pending_fluff_bytes.saturating_add(size) > MAX_PENDING_FLUFF_BYTES
+        {
+            let Some(oldest) = self.pending_fluff_order.pop_front() else {
+                break;
+            };
+            let _ = self.remove_pending_fluff(&oldest);
+        }
+        self.pending_fluff.insert(txid, (tx, size));
+        self.pending_fluff_order.push_back(txid);
+        self.pending_fluff_bytes = self.pending_fluff_bytes.saturating_add(size);
+        if self.pending_fluff_order.len() > MAX_PENDING_FLUFF.saturating_mul(2) {
+            self.pending_fluff_order
+                .retain(|id| self.pending_fluff.contains_key(id));
+        }
+    }
+
+    fn drain_pending_fluff(&mut self) -> Vec<(Hash32, Transaction)> {
+        let mut out = Vec::with_capacity(self.pending_fluff.len());
+        while let Some(txid) = self.pending_fluff_order.pop_front() {
+            if let Some(tx) = self.remove_pending_fluff(&txid) {
+                out.push((txid, tx));
+            }
+        }
+        // Defensive cleanup in case any entry existed outside order queue.
+        if !self.pending_fluff.is_empty() {
+            for (txid, (tx, _)) in self.pending_fluff.drain() {
+                out.push((txid, tx));
+            }
+            self.pending_fluff_bytes = 0;
+        }
+        out
     }
 
     /// Insert a transaction into the stem pool while strictly enforcing both `MAX_STEM_POOL`
@@ -1360,6 +1423,7 @@ impl DandelionState {
 
     fn mark_fluffed(&mut self, txid: Hash32) {
         let _ = self.remove_stem(&txid);
+        let _ = self.remove_pending_fluff(&txid);
         if self.fluffed_txids.insert(txid) {
             self.fluffed_order.push_back(txid);
             while self.fluffed_order.len() > 8_192 {
@@ -1379,6 +1443,7 @@ impl DandelionState {
     fn prune_confirmed(&mut self, txids: &[Hash32]) {
         for txid in txids {
             let _ = self.remove_stem(txid);
+            let _ = self.remove_pending_fluff(txid);
         }
     }
 
@@ -1585,9 +1650,12 @@ impl Drop for SessionCleanupGuard {
         if !self.ctx.is_shutdown()
             && !std::thread::panicking()
             && !self.ctx.chain.is_poisoned()
+            && !self.ctx.state.is_poisoned()
         {
             if let Some(other_sid) = next_peer {
-                self.ctx.request_missing_blocks_from_session(other_sid);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.ctx.request_missing_blocks_from_session(other_sid);
+                }));
             }
         }
     }
@@ -3410,6 +3478,10 @@ impl NodeContext {
         self.state.lock().unwrap().dandelion.stem_pool_bytes
     }
 
+    pub fn dandelion_pending_fluff_len(&self) -> usize {
+        self.state.lock().unwrap().dandelion.pending_fluff.len()
+    }
+
     pub fn dandelion_is_fluffed(&self, txid: &Hash32) -> bool {
         self.state
             .lock()
@@ -3454,10 +3526,20 @@ impl NodeContext {
             .collect();
 
         let mut fluffed = 0usize;
-        // Never discard expired stem transactions while isolated (0 peers); defer until at least
-        // one peer connects so offline-submitted transactions are not permanently black-holed.
+        // Never discard expired stem or pending-fluff transactions while isolated (0 peers);
+        // defer until at least one peer connects so offline-submitted txs are never black-holed.
         if sessions.is_empty() {
             return 0;
+        }
+        for (txid, tx) in dandelion.drain_pending_fluff() {
+            dandelion.mark_fluffed(txid);
+            let payload = tx.to_bytes();
+            for sess in sessions.values() {
+                if sess.has_send_capacity_for(payload.len()) {
+                    let _ = sess.send(MSG_TX_FLUFF, payload.clone());
+                }
+            }
+            fluffed += 1;
         }
         for txid in expired_ids {
             if let Some(entry) = dandelion.remove_stem(&txid) {
@@ -3578,16 +3660,21 @@ impl NodeContext {
                 }
                 return;
             }
-            // No connected peers yet during local origination: keep in stem pool so embargo fluffs once connected.
+            // No connected peers yet during local origination: keep in stem pool so embargo fluffs
+            // once connected, and preserve any oldest evicted txs in the bounded `pending_fluff`
+            // queue so they fluff on next peer connect rather than being dropped.
             if exclude_sender.is_none() {
                 let embargo = dandelion.config.sample_embargo_duration();
-                let _evicted = dandelion.insert_stem(
+                let evicted = dandelion.insert_stem(
                     txid,
                     tx.clone(),
                     payload.len(),
                     now,
                     now + embargo,
                 );
+                for (ev_txid, ev_tx) in evicted {
+                    dandelion.queue_pending_fluff(ev_txid, ev_tx);
+                }
                 return;
             }
         }
@@ -4485,33 +4572,101 @@ fn probe_peer_reachability(ctx: &Arc<NodeContext>, candidate: SocketAddr) -> boo
     ok
 }
 
-static ACTIVE_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+struct DnsLimiterState {
+    total_in_flight: usize,
+    in_flight_per_host: HashMap<String, usize>,
+    timeout_cooldowns: HashMap<String, Instant>,
+}
 
-struct DnsLookupSlot;
+impl DnsLimiterState {
+    fn new() -> Self {
+        Self {
+            total_in_flight: 0,
+            in_flight_per_host: HashMap::new(),
+            timeout_cooldowns: HashMap::new(),
+        }
+    }
 
-impl DnsLookupSlot {
-    fn try_acquire() -> Option<Self> {
-        let mut cur = ACTIVE_DNS_LOOKUPS.load(Ordering::Acquire);
-        loop {
-            if cur >= MAX_CONCURRENT_DNS_LOOKUPS {
-                return None;
-            }
-            match ACTIVE_DNS_LOOKUPS.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(actual) => cur = actual,
+    fn prune_expired_cooldowns(&mut self, now: Instant) {
+        self.timeout_cooldowns.retain(|_, expiry| now < *expiry);
+    }
+
+    fn record_timeout(&mut self, host: String, now: Instant) {
+        if self.timeout_cooldowns.len() >= MAX_DNS_TIMEOUT_CACHE
+            && !self.timeout_cooldowns.contains_key(&host)
+        {
+            self.prune_expired_cooldowns(now);
+            if self.timeout_cooldowns.len() >= MAX_DNS_TIMEOUT_CACHE {
+                if let Some(oldest) = self
+                    .timeout_cooldowns
+                    .iter()
+                    .min_by_key(|(_, exp)| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.timeout_cooldowns.remove(&oldest);
+                }
             }
         }
+        self.timeout_cooldowns
+            .insert(host, now + DNS_TIMEOUT_COOLDOWN);
+    }
+}
+
+fn dns_limiter() -> &'static Mutex<DnsLimiterState> {
+    static LIMITER: OnceLock<Mutex<DnsLimiterState>> = OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(DnsLimiterState::new()))
+}
+
+fn canonical_dns_host_key(addr: &str) -> String {
+    addr.rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(addr)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+struct DnsLookupSlot {
+    host: String,
+}
+
+impl DnsLookupSlot {
+    fn try_acquire(host: String) -> Result<Self, String> {
+        let now = Instant::now();
+        let mut st = dns_limiter().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&expiry) = st.timeout_cooldowns.get(&host) {
+            if now < expiry {
+                return Err(format!(
+                    "DNS resolution for {host} is in cooldown after recent timeout"
+                ));
+            }
+            st.timeout_cooldowns.remove(&host);
+        }
+        let host_cur = st.in_flight_per_host.get(&host).copied().unwrap_or(0);
+        if host_cur >= MAX_CONCURRENT_DNS_PER_HOST {
+            return Err(format!("DNS resolution already in progress for {host}"));
+        }
+        if st.total_in_flight >= MAX_CONCURRENT_DNS_LOOKUPS {
+            return Err(format!(
+                "too many concurrent DNS lookups while resolving {host}"
+            ));
+        }
+        st.total_in_flight += 1;
+        *st.in_flight_per_host.entry(host.clone()).or_insert(0) += 1;
+        Ok(Self { host })
     }
 }
 
 impl Drop for DnsLookupSlot {
     fn drop(&mut self) {
-        ACTIVE_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+        let mut st = dns_limiter().lock().unwrap_or_else(|e| e.into_inner());
+        st.total_in_flight = st.total_in_flight.saturating_sub(1);
+        if let Some(count) = st.in_flight_per_host.get_mut(&self.host) {
+            if *count <= 1 {
+                st.in_flight_per_host.remove(&self.host);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
@@ -4519,9 +4674,8 @@ fn resolve_first_addr_timeout(addr: &str, timeout: Duration) -> Result<SocketAdd
     if let Ok(sock) = addr.parse::<SocketAddr>() {
         return Ok(sock);
     }
-    let Some(slot) = DnsLookupSlot::try_acquire() else {
-        return Err(format!("too many concurrent DNS lookups while resolving {addr}"));
-    };
+    let host_key = canonical_dns_host_key(addr);
+    let slot = DnsLookupSlot::try_acquire(host_key.clone())?;
     let addr_owned = addr.to_string();
     let (tx, rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
     let spawned = thread::Builder::new().spawn(move || {
@@ -4539,8 +4693,16 @@ fn resolve_first_addr_timeout(addr: &str, timeout: Duration) -> Result<SocketAdd
         return Err(format!("failed to start DNS resolver thread for {addr}: {e}"));
     }
     match rx.recv_timeout(timeout) {
-        Ok(res) => res,
+        Ok(res) => {
+            if res.is_ok() {
+                let mut st = dns_limiter().lock().unwrap_or_else(|e| e.into_inner());
+                st.timeout_cooldowns.remove(&host_key);
+            }
+            res
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            let mut st = dns_limiter().lock().unwrap_or_else(|e| e.into_inner());
+            st.record_timeout(host_key, Instant::now());
             Err(format!("DNS resolution timed out for {addr}"))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -5138,11 +5300,11 @@ fn handle_frame(
         }
 
         MSG_PING => {
-            if payload.len() != 8 {
+            let Ok(nonce_bytes): Result<[u8; 8], _> = payload.as_slice().try_into() else {
                 ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed PING");
                 return;
-            }
-            let nonce = u64::from_le_bytes(payload.as_slice().try_into().unwrap());
+            };
+            let nonce = u64::from_le_bytes(nonce_bytes);
             let pre_hello_abuse = {
                 let mut st = ctx.state.lock().unwrap();
                 let gate = st
@@ -5220,11 +5382,11 @@ fn handle_frame(
         }
 
         MSG_PONG => {
-            if payload.len() != 8 {
+            let Ok(nonce_bytes): Result<[u8; 8], _> = payload.try_into() else {
                 ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed PONG");
                 return;
-            }
-            let nonce = u64::from_le_bytes(payload.try_into().unwrap());
+            };
+            let nonce = u64::from_le_bytes(nonce_bytes);
             let pre_hello_abuse = {
                 let mut st = ctx.state.lock().unwrap();
                 let gate = st
@@ -5538,11 +5700,10 @@ fn handle_frame(
         }
 
         MSG_GET_BLOCK => {
-            if payload.len() != 32 {
+            let Ok(hash): Result<Hash32, _> = payload.try_into() else {
                 ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed GET_BLOCK");
                 return;
-            }
-            let hash: Hash32 = payload.try_into().unwrap();
+            };
             // Check per-peer request rate limit, rolling byte budget, duplicate hash throttle,
             // and send-queue backpressure BEFORE acquiring the global chain lock.
             let max_serve_bytes = {
@@ -5863,54 +6024,70 @@ fn handle_frame(
             let txid = tx.txid();
             let is_fluff = kind == MSG_TX_FLUFF;
 
-            // Phase 0 (NO lock): stateless structural check + single-read-txn UTXO snapshot
-            // completely outside `ctx.chain.lock()` so cold-disk UTXO lookups never stall the
-            // global chain mutex.
-            let preflight = match ChainState::check_tx_structural(&tx) {
-                Err(e) => Err(e),
-                Ok(_) => {
-                    let snapshot = ctx.utxo_reader.resolve_utxos_snapshot(&tx.inputs).ok();
-                    // Phase 1 (brief lock): zero-disk-I/O preflight against the UTXO snapshot.
-                    ctx.chain
-                        .lock()
-                        .unwrap()
-                        .preflight_mempool_tx_with_snapshot(&tx, snapshot.as_ref())
-                }
-            };
-            let (already_in_mempool, res, dsproofs) = match preflight {
-                Ok(MempoolTxPreflight::AlreadyKnown { txid: id, fee }) => {
-                    (true, Ok((id, fee)), Vec::new())
-                }
-                Err(e) => (false, Err(e), Vec::new()),
-                Ok(MempoolTxPreflight::NeedsVerify {
-                    spent_utxos,
-                    check_multisig_curves,
-                }) => {
-                    // Phase 2 (NO lock): run expensive SQIsign verification off the chain mutex.
-                    match ChainState::verify_preverified_tx(&tx, spent_utxos, check_multisig_curves)
-                    {
-                        Err(e) => {
-                            if let ChainError::InvalidTx(ref msg) = e {
-                                if msg.starts_with("non-standard tx:") {
-                                    ctx.chain
-                                        .lock()
-                                        .unwrap()
-                                        .record_rejected_nonstandard(wtxid, msg);
+            // 3-phase off-lock pipeline with at most 1 retry if a block connects mid-flight
+            // (`ChainError::StalePreverified`).
+            let mut attempt = 0u8;
+            let (already_in_mempool, res, dsproofs) = loop {
+                // Phase 0 (NO lock): stateless structural check + single-read-txn UTXO snapshot
+                // completely outside `ctx.chain.lock()` so cold-disk UTXO lookups never stall the
+                // global chain mutex.
+                let preflight = match ChainState::check_tx_structural(&tx) {
+                    Err(e) => Err(e),
+                    Ok(_) => {
+                        let snapshot = ctx.utxo_reader.resolve_utxos_snapshot(&tx.inputs).ok();
+                        // Phase 1 (brief lock): zero-disk-I/O preflight against the UTXO snapshot.
+                        ctx.chain
+                            .lock()
+                            .unwrap()
+                            .preflight_mempool_tx_with_snapshot(&tx, snapshot.as_ref())
+                    }
+                };
+                let outcome = match preflight {
+                    Ok(MempoolTxPreflight::AlreadyKnown { txid: id, fee }) => {
+                        (true, Ok((id, fee)), Vec::new())
+                    }
+                    Err(e) => (false, Err(e), Vec::new()),
+                    Ok(MempoolTxPreflight::NeedsVerify {
+                        tip_hash,
+                        spent_utxos,
+                        check_multisig_curves,
+                    }) => {
+                        // Phase 2 (NO lock): run expensive SQIsign verification off the chain mutex.
+                        match ChainState::verify_preverified_tx_for_tip(
+                            &tx,
+                            tip_hash,
+                            spent_utxos,
+                            check_multisig_curves,
+                        ) {
+                            Err(e) => {
+                                if let ChainError::InvalidTx(ref msg) = e {
+                                    if msg.starts_with("non-standard tx:") {
+                                        ctx.chain
+                                            .lock()
+                                            .unwrap()
+                                            .record_rejected_nonstandard(wtxid, msg);
+                                    }
                                 }
+                                (false, Err(e), Vec::new())
                             }
-                            (false, Err(e), Vec::new())
-                        }
-                        Ok(preverified) => {
-                            // Phase 3 (brief lock): commit preverified tx (or record DSProof).
-                            let mut chain = ctx.chain.lock().unwrap();
-                            let existed = chain.mempool_contains(&txid);
-                            let res =
-                                chain.add_to_mempool_preverified(tx.clone(), Some(preverified));
-                            let dsproofs = chain.take_pending_dsproofs();
-                            (existed, res, dsproofs)
+                            Ok(preverified) => {
+                                // Phase 3 (brief lock): commit preverified tx (zero redb I/O &
+                                // zero SQIsign under `ChainState` lock).
+                                let mut chain = ctx.chain.lock().unwrap();
+                                let existed = chain.mempool_contains(&txid);
+                                let res =
+                                    chain.add_to_mempool_preverified(tx.clone(), Some(preverified));
+                                let dsproofs = chain.take_pending_dsproofs();
+                                (existed, res, dsproofs)
+                            }
                         }
                     }
+                };
+                if matches!(outcome.1, Err(ChainError::StalePreverified)) && attempt == 0 {
+                    attempt += 1;
+                    continue;
                 }
+                break outcome;
             };
             for proof in dsproofs {
                 eprintln!(
@@ -5997,65 +6174,77 @@ fn handle_frame(
                 return;
             }
             let new_txid = bump.tx.txid();
-            // Phase 0 (NO lock): structural check + single-read-txn UTXO snapshot off-mutex.
-            let preflight = if bump.shrink_proofs.len() > MAX_RBF_SHRINK_PROOFS {
-                Err(ChainError::InvalidTx(format!(
-                    "too many RBF shrink proofs ({} > {})",
-                    bump.shrink_proofs.len(),
-                    MAX_RBF_SHRINK_PROOFS
-                )))
-            } else {
-                match ChainState::check_tx_structural(&bump.tx) {
-                    Err(e) => Err(e),
-                    Ok(_) => {
-                        let snapshot = ctx.utxo_reader.resolve_utxos_snapshot(&bump.tx.inputs).ok();
-                        // Phase 1 (brief lock): zero-disk-I/O RBF preflight against snapshot.
-                        ctx.chain
-                            .lock()
-                            .unwrap()
-                            .preflight_rbf_bump_with_snapshot(&bump, snapshot.as_ref())
+            let mut attempt = 0u8;
+            let (already_in_mempool, res, dsproofs) = loop {
+                // Phase 0 (NO lock): structural check + single-read-txn UTXO snapshot off-mutex.
+                let preflight = if bump.shrink_proofs.len() > MAX_RBF_SHRINK_PROOFS {
+                    Err(ChainError::InvalidTx(format!(
+                        "too many RBF shrink proofs ({} > {})",
+                        bump.shrink_proofs.len(),
+                        MAX_RBF_SHRINK_PROOFS
+                    )))
+                } else {
+                    match ChainState::check_tx_structural(&bump.tx) {
+                        Err(e) => Err(e),
+                        Ok(_) => {
+                            let snapshot =
+                                ctx.utxo_reader.resolve_utxos_snapshot(&bump.tx.inputs).ok();
+                            // Phase 1 (brief lock): zero-disk-I/O RBF preflight against snapshot.
+                            ctx.chain
+                                .lock()
+                                .unwrap()
+                                .preflight_rbf_bump_with_snapshot(&bump, snapshot.as_ref())
+                        }
                     }
-                }
-            };
-            let (already_in_mempool, res, dsproofs) = match preflight {
-                Ok(RbfBumpPreflight::AlreadyKnown { txid: id, fee }) => {
-                    (true, Ok((id, fee, Vec::new())), Vec::new())
-                }
-                Err(e) => (false, Err(e), Vec::new()),
-                Ok(RbfBumpPreflight::NeedsVerify {
-                    spent_utxos,
-                    check_multisig_curves,
-                    shrink_checks,
-                }) => {
-                    // Phase 2 (NO lock): run expensive SQIsign verification off the chain mutex.
-                    match ChainState::verify_preverified_rbf_bump(
-                        &bump,
+                };
+                let outcome = match preflight {
+                    Ok(RbfBumpPreflight::AlreadyKnown { txid: id, fee }) => {
+                        (true, Ok((id, fee, Vec::new())), Vec::new())
+                    }
+                    Err(e) => (false, Err(e), Vec::new()),
+                    Ok(RbfBumpPreflight::NeedsVerify {
+                        tip_hash,
                         spent_utxos,
                         check_multisig_curves,
                         shrink_checks,
-                    ) {
-                        Err(e) => {
-                            if let ChainError::InvalidTx(ref msg) = e {
-                                if msg.starts_with("non-standard tx:") {
-                                    ctx.chain
-                                        .lock()
-                                        .unwrap()
-                                        .record_rejected_nonstandard(bump.tx.wtxid(), msg);
+                    }) => {
+                        // Phase 2 (NO lock): run expensive SQIsign verification off the chain mutex.
+                        match ChainState::verify_preverified_rbf_bump_for_tip(
+                            &bump,
+                            tip_hash,
+                            spent_utxos,
+                            check_multisig_curves,
+                            shrink_checks,
+                        ) {
+                            Err(e) => {
+                                if let ChainError::InvalidTx(ref msg) = e {
+                                    if msg.starts_with("non-standard tx:") {
+                                        ctx.chain
+                                            .lock()
+                                            .unwrap()
+                                            .record_rejected_nonstandard(bump.tx.wtxid(), msg);
+                                    }
                                 }
+                                (false, Err(e), Vec::new())
                             }
-                            (false, Err(e), Vec::new())
-                        }
-                        Ok(preverified) => {
-                            // Phase 3 (brief lock): commit preverified bump (or record DSProof).
-                            let mut chain = ctx.chain.lock().unwrap();
-                            let existed = chain.mempool_contains(&new_txid);
-                            let res =
-                                chain.add_rbf_bump_preverified(bump.clone(), Some(preverified));
-                            let dsproofs = chain.take_pending_dsproofs();
-                            (existed, res, dsproofs)
+                            Ok(preverified) => {
+                                // Phase 3 (brief lock): commit preverified bump (zero redb I/O &
+                                // zero SQIsign under `ChainState` lock).
+                                let mut chain = ctx.chain.lock().unwrap();
+                                let existed = chain.mempool_contains(&new_txid);
+                                let res =
+                                    chain.add_rbf_bump_preverified(bump.clone(), Some(preverified));
+                                let dsproofs = chain.take_pending_dsproofs();
+                                (existed, res, dsproofs)
+                            }
                         }
                     }
+                };
+                if matches!(outcome.1, Err(ChainError::StalePreverified)) && attempt == 0 {
+                    attempt += 1;
+                    continue;
                 }
+                break outcome;
             };
             for proof in dsproofs {
                 eprintln!(
@@ -6114,39 +6303,48 @@ fn handle_frame(
             if !allow_tx_ingress(ctx, session_id, remote_ip, &reject_key) {
                 return;
             }
-            // Phase 0 (NO lock): structural check + single-read-txn UTXO snapshot off-mutex.
-            let preflight = match ChainState::check_tx_structural(&proof.conflicting_tx) {
-                Err(e) => Err(e),
-                Ok(_) => {
-                    let snapshot = ctx
-                        .utxo_reader
-                        .resolve_utxos_snapshot(&proof.conflicting_tx.inputs)
-                        .ok();
-                    // Phase 1 (brief lock): zero-disk-I/O DSProof preflight against snapshot.
-                    ctx.chain
-                        .lock()
-                        .unwrap()
-                        .preflight_dsproof_with_snapshot(&proof, snapshot.as_ref())
-                }
-            };
-            let res = match preflight {
-                Ok(None) => Ok(false),
-                Err(e) => Err(e),
-                Ok(Some(spent_utxos)) => {
-                    // Phase 2 (NO lock): verify conflicting tx SQIsign signatures off the mutex.
-                    match ChainState::verify_preverified_tx(
-                        &proof.conflicting_tx,
-                        spent_utxos,
-                        false,
-                    ) {
-                        Err(e) => Err(e),
-                        Ok(preverified) => ctx
-                            .chain
+            let mut attempt = 0u8;
+            let res = loop {
+                // Phase 0 (NO lock): structural check + single-read-txn UTXO snapshot off-mutex.
+                let preflight = match ChainState::check_tx_structural(&proof.conflicting_tx) {
+                    Err(e) => Err(e),
+                    Ok(_) => {
+                        let snapshot = ctx
+                            .utxo_reader
+                            .resolve_utxos_snapshot(&proof.conflicting_tx.inputs)
+                            .ok();
+                        // Phase 1 (brief lock): zero-disk-I/O DSProof preflight against snapshot.
+                        ctx.chain
                             .lock()
                             .unwrap()
-                            .add_dsproof_preverified(proof.clone(), Some(preverified)),
+                            .preflight_dsproof_with_tip(&proof, snapshot.as_ref())
                     }
+                };
+                let outcome = match preflight {
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(e),
+                    Ok(Some((tip_hash, spent_utxos))) => {
+                        // Phase 2 (NO lock): verify conflicting tx SQIsign signatures off the mutex.
+                        match ChainState::verify_preverified_tx_for_tip(
+                            &proof.conflicting_tx,
+                            tip_hash,
+                            spent_utxos,
+                            false,
+                        ) {
+                            Err(e) => Err(e),
+                            Ok(preverified) => ctx
+                                .chain
+                                .lock()
+                                .unwrap()
+                                .add_dsproof_preverified(proof.clone(), Some(preverified)),
+                        }
+                    }
+                };
+                if matches!(outcome, Err(ChainError::StalePreverified)) && attempt == 0 {
+                    attempt += 1;
+                    continue;
                 }
+                break outcome;
             };
             match res {
                 Ok(true) => {
@@ -11811,5 +12009,194 @@ mod tests {
             assert!(!st.outbound_ping_nonces.contains_key(&nonce));
             assert!(st.sessions.get(&72).unwrap().pending_ping.is_none());
         }
+    }
+
+    #[test]
+    fn pr63_m3_offline_stem_eviction_queues_pending_fluff_and_flushes_on_connect() {
+        let ctx = devnet_ctx(None);
+        ctx.set_dandelion_config(DandelionConfig {
+            epoch_duration: Duration::from_secs(600),
+            embargo_duration: Duration::from_secs(60),
+            stem_probability: 1.0,
+        });
+
+        // Build ~70 KB transactions so ~120 of them exceed MAX_STEM_POOL_BYTES while offline (0 peers).
+        let make_big_tx = |idx: u64| -> Transaction {
+            let mut outputs = Vec::with_capacity(2_000);
+            for j in 0u32..2_000 {
+                let mut h = [0u8; 32];
+                h[0..8].copy_from_slice(&idx.to_le_bytes());
+                h[8..12].copy_from_slice(&j.to_le_bytes());
+                outputs.push(crate::types::Output {
+                    amount: 5_000,
+                    addr_version: crate::params::ADDR_VERSION_SQISIGN_L1,
+                    addr_hash: h,
+                });
+            }
+            Transaction {
+                coinbase_height: Some(idx + 10_000),
+                inputs: vec![],
+                outputs,
+                auth: vec![],
+            }
+        };
+        let sample_size = make_big_tx(0).to_bytes().len();
+        let count = (MAX_STEM_POOL_BYTES / sample_size) + 3;
+
+        let mut first_txid = [0u8; 32];
+        for i in 0..(count as u64) {
+            let tx = make_big_tx(i);
+            if i == 0 {
+                first_txid = tx.txid();
+            }
+            ctx.relay_tx(&tx, true);
+            assert!(ctx.dandelion_stem_pool_bytes() <= MAX_STEM_POOL_BYTES);
+            assert!(ctx.state.lock().unwrap().dandelion.pending_fluff_bytes <= MAX_PENDING_FLUFF_BYTES);
+        }
+
+        // Offline eviction MUST preserve evicted local txs in `pending_fluff` (not drop them!).
+        assert!(
+            ctx.dandelion_pending_fluff_len() >= 3,
+            "expected offline evicted stem txs in pending_fluff, got {}",
+            ctx.dandelion_pending_fluff_len()
+        );
+        assert!(!ctx.dandelion_is_fluffed(&first_txid));
+        // While still offline, tick_dandelion defers without discarding.
+        assert_eq!(ctx.tick_dandelion(), 0);
+        assert!(ctx.dandelion_pending_fluff_len() >= 3);
+
+        // Once a peer connects, tick_dandelion immediately fluffs the queued evicted txs!
+        let (s1, rx1, _l1) = make_test_session(
+            &ctx,
+            80,
+            "127.0.0.1:28580".parse().unwrap(),
+            PeerDirection::Outbound,
+            true,
+        );
+        ctx.state.lock().unwrap().sessions.insert(80, s1);
+        let fluffed = ctx.tick_dandelion();
+        assert!(fluffed >= 3);
+        assert_eq!(ctx.dandelion_pending_fluff_len(), 0);
+        assert_eq!(ctx.state.lock().unwrap().dandelion.pending_fluff_bytes, 0);
+        assert!(ctx.dandelion_is_fluffed(&first_txid));
+
+        let mut sent_fluffs = 0usize;
+        while let Ok(frame) = rx1.try_recv() {
+            assert_eq!(frame.0, MSG_TX_FLUFF);
+            sent_fluffs += 1;
+        }
+        assert!(sent_fluffs >= 3);
+    }
+
+    #[test]
+    fn pr63_l10_dns_limiter_per_host_cap_and_timeout_cooldown_prevent_starvation() {
+        // 1. Single-flight per-host cap: same host (case-insensitive) cannot occupy > 1 slot,
+        //    while an unrelated host can still acquire a slot concurrently.
+        let host_a = "pr63-stall-a.invalid".to_string();
+        let host_b = "pr63-other-b.invalid".to_string();
+        let slot_a = DnsLookupSlot::try_acquire(host_a.clone()).unwrap();
+        let dup = DnsLookupSlot::try_acquire(canonical_dns_host_key("PR63-STALL-A.INVALID:18333"));
+        assert!(
+            dup.is_err(),
+            "duplicate concurrent lookup for same hostname must be rejected"
+        );
+        let slot_b = DnsLookupSlot::try_acquire(host_b).unwrap();
+        drop(slot_b);
+        drop(slot_a);
+
+        // 2. Timeout cooldown: once a host times out, repeated calls fail instantaneously
+        //    without consuming any DNS permit or spawning a resolver thread.
+        let cooled_host = "pr63-cooldown-host.invalid".to_string();
+        {
+            let mut st = dns_limiter().lock().unwrap_or_else(|e| e.into_inner());
+            st.record_timeout(cooled_host.clone(), Instant::now());
+        }
+        let start = Instant::now();
+        let err = resolve_first_addr_timeout(
+            "pr63-cooldown-host.invalid:18333",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cooldown"),
+            "expected cooldown rejection, got: {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "cooldown rejection must be instantaneous"
+        );
+        // Clean up test entry from global limiter.
+        dns_limiter()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timeout_cooldowns
+            .remove(&cooled_host);
+    }
+
+    #[test]
+    fn pr63_m10_session_cleanup_guard_survives_poisoned_state_and_chain_locks() {
+        let ctx = devnet_ctx(None);
+        let remote: SocketAddr = "198.51.100.85:18333".parse().unwrap();
+        let (sess, _rx, _l) =
+            make_test_session(&ctx, 85, remote, PeerDirection::Outbound, true);
+        let ping_nonce = 0xAABB_CCDD_EEFF_0011u64;
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.sessions.insert(85, sess);
+            st.set_session_pending_ping(85, ping_nonce, Instant::now());
+            st.session_readers
+                .insert(85, (PeerDirection::Outbound, remote.ip()));
+        }
+
+        // Intentionally poison BOTH `ctx.state` and `ctx.chain`.
+        let c1 = Arc::clone(&ctx);
+        let _ = thread::spawn(move || {
+            let _g = c1.state.lock().unwrap();
+            panic!("poison state");
+        })
+        .join();
+        let c2 = Arc::clone(&ctx);
+        let _ = thread::spawn(move || {
+            let _g = c2.chain.lock().unwrap();
+            panic!("poison chain");
+        })
+        .join();
+        assert!(ctx.state.is_poisoned());
+        assert!(ctx.chain.is_poisoned());
+
+        // Dropping `SessionCleanupGuard` + `ReaderSlot` during unwind must recover from
+        // poisoning and clean up session state without double-panicking / aborting!
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reader_slot = ReaderSlot {
+                ctx: Arc::clone(&ctx),
+                session_id: 85,
+            };
+            let _cleanup_guard = SessionCleanupGuard {
+                ctx: Arc::clone(&ctx),
+                session_id: 85,
+            };
+            panic!("reader unwind with poisoned locks");
+        }));
+        assert!(res.is_err());
+
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!st.sessions.contains_key(&85));
+        assert!(!st.session_readers.contains_key(&85));
+        assert!(!st.outbound_ping_nonces.contains_key(&ping_nonce));
+    }
+
+    #[test]
+    fn pr63_h2_stale_preverified_is_not_cached_in_reject_cache() {
+        let ctx = devnet_ctx(None);
+        let key = [0x99u8; 32];
+        record_tx_rejection(&ctx, key, &ChainError::StalePreverified);
+        assert!(
+            !ctx.state
+                .lock()
+                .unwrap()
+                .recent_tx_rejects
+                .contains(&key, Instant::now()),
+            "retryable StalePreverified must never be inserted into recent_tx_rejects"
+        );
     }
 }

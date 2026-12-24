@@ -1525,7 +1525,7 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
         let mut s = TcpStream::connect(rpc_addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let req = format!(
-            "POST / HTTP/1.1\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 100\r\n\r\n{{\"m\":"
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 100\r\n\r\n{{\"m\":"
         );
         s.write_all(req.as_bytes()).unwrap();
         s.shutdown(Shutdown::Write).unwrap();
@@ -1586,7 +1586,7 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
 
     // 10. Invalid JSON body, non-object params, and unknown RPC method -> ok:false.
     let bad_json_req = format!(
-        "POST / HTTP/1.1\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 5\r\n\r\n{{bad!"
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 5\r\n\r\n{{bad!"
     );
     let bad_json_resp = send_raw_http(rpc_addr, bad_json_req.as_bytes());
     assert!(bad_json_resp.contains("\"ok\":false") && bad_json_resp.contains("invalid RPC JSON"));

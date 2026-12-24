@@ -38,6 +38,8 @@ use crate::wallet::{
 pub const XSLMS_VERSION: u8 = 1;
 /// Protocol wire version for rotating HD keypool vaults (v2).
 pub const XSLMS_VERSION_POOL: u8 = 2;
+/// Protocol wire version for metadata-bound standalone Key Share payloads (v2).
+pub const XSLMS_VERSION_KEY_SHARE_V2: u8 = 2;
 /// Protocol wire version for metadata-bound Proof-of-Possession pairing responses (v3).
 pub const XSLMS_VERSION_POP_V3: u8 = 3;
 /// Protocol URI prefix.
@@ -83,6 +85,7 @@ const POP_RESPONSE_DOMAIN: &[u8] = b"scruple-ms-pop-v1";
 const POP_RESPONSE_V2_DOMAIN: &[u8] = b"scruple-ms-pop-v2";
 const POP_RESPONSE_V3_DOMAIN: &[u8] = b"scruple-ms-pop-v3";
 const POP_KEY_DOMAIN: &[u8] = b"scruple-ms-key-v1";
+const POP_KEY_V2_DOMAIN: &[u8] = b"scruple-ms-key-v2";
 const FINGERPRINT_DOMAIN: &[u8] = b"scruple-ms-fingerprint-v1";
 const CHUNK_ID_DOMAIN: &[u8] = b"scruple-ms-chunk-v1";
 
@@ -471,12 +474,43 @@ pub fn response_pop_digest_v3(
     blake3_domain(POP_RESPONSE_V3_DOMAIN, &data)
 }
 
-/// Compute the 32-byte Proof-of-Possession digest signed by a cosigner in Standalone Key Share (`k`).
+/// Indicates whether a verified pairing Proof-of-Possession cryptographically authenticated
+/// `cosigner_role` and `cosigner_label` (v3 `PairingResponse` / v2 `KeySharePayload`) or
+/// verified via a legacy wire version whose PoP excluded display metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopMetadataAuth {
+    /// Metadata (`cosigner_role`, sanitized `cosigner_label`) is cryptographically bound into the PoP.
+    Authenticated,
+    /// Legacy v1/v2 `PairingResponse` or v1 `KeySharePayload`: key possession is proven, but
+    /// `cosigner_role` and `cosigner_label` are unauthenticated and MUST NOT be trusted.
+    UnauthenticatedLegacy,
+}
+
+/// Compute the 32-byte legacy Proof-of-Possession digest signed by a cosigner in Standalone Key
+/// Share (`k`) v1 (does not bind `cosigner_role` or `cosigner_label`).
 pub fn key_share_pop_digest(network: Network, cosigner_pubkey: &[u8; PK_LEN]) -> Hash32 {
     let mut data = Vec::with_capacity(1 + PK_LEN);
     data.push(network_to_wire(network));
     data.extend_from_slice(cosigner_pubkey);
     blake3_domain(POP_KEY_DOMAIN, &data)
+}
+
+/// Compute the 32-byte Proof-of-Possession digest signed by a cosigner in Standalone Key Share (`k`)
+/// v2, cryptographically binding `(network, cosigner_pubkey, cosigner_role, sanitized cosigner_label)`.
+pub fn key_share_pop_digest_v2(
+    network: Network,
+    cosigner_pubkey: &[u8; PK_LEN],
+    cosigner_role: CosignerRole,
+    cosigner_label: &str,
+) -> Hash32 {
+    let clean_label = sanitize_label(cosigner_label);
+    let mut data = Vec::with_capacity(1 + PK_LEN + 1 + 1 + clean_label.len());
+    data.push(network_to_wire(network));
+    data.extend_from_slice(cosigner_pubkey);
+    data.push(cosigner_role.to_wire());
+    data.push(clean_label.len() as u8);
+    data.extend_from_slice(clean_label.as_bytes());
+    blake3_domain(POP_KEY_V2_DOMAIN, &data)
 }
 
 /// Compute the 8-digit human-verifiable Vault Security Code (`XXXX-XXXX`) from canonical
@@ -594,6 +628,8 @@ pub struct FinalVaultPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySharePayload {
+    /// Wire version (`1` = legacy v1 PoP without role/label; `2` = v2 metadata-bound PoP).
+    pub version: u8,
     pub network: Network,
     pub cosigner_role: CosignerRole,
     pub cosigner_label: String,
@@ -1035,6 +1071,70 @@ impl PairingResponse {
         Ok(())
     }
 
+    /// Verify a `PairingResponse` supporting both modern v3 (metadata-bound) and legacy v1/v2
+    /// phone builds, returning [`PopMetadataAuth`] so callers know whether `cosigner_role` and
+    /// `cosigner_label` were cryptographically signed.
+    ///
+    /// Because v3 uses a distinct BLAKE3 domain (`scruple-ms-pop-v3`), a v3 response with tampered
+    /// `cosigner_role` or `cosigner_label` can NEVER verify under legacy v1/v2 (no downgrade).
+    pub fn verify_for_session_compat(
+        &self,
+        expected_network: Network,
+        expected_session_id: &[u8; 8],
+        initiator_pubkey: &[u8; PK_LEN],
+    ) -> Result<PopMetadataAuth, MultisigQrError> {
+        self.validate_structure()?;
+        if self.network != expected_network {
+            return Err(MultisigQrError::NetworkMismatch {
+                expected: expected_network,
+                got: self.network,
+            });
+        }
+        if &self.session_id != expected_session_id {
+            return Err(MultisigQrError::SessionMismatch);
+        }
+        validate_public_key_curve(&self.cosigner_pubkey)
+            .map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
+
+        let v3_digest = response_pop_digest_v3(
+            self.network,
+            &self.session_id,
+            initiator_pubkey,
+            &self.cosigner_pubkey,
+            self.cosigner_role,
+            &self.cosigner_label,
+            &self.extra_pubkeys,
+        );
+        let auth = if verify_signature(&self.cosigner_pubkey, &v3_digest, &self.pop_sig).is_ok() {
+            PopMetadataAuth::Authenticated
+        } else {
+            let legacy_digest = if self.extra_pubkeys.is_empty() {
+                response_pop_digest(
+                    self.network,
+                    &self.session_id,
+                    initiator_pubkey,
+                    &self.cosigner_pubkey,
+                )
+            } else {
+                response_pop_digest_v2(
+                    self.network,
+                    &self.session_id,
+                    initiator_pubkey,
+                    &self.cosigner_pubkey,
+                    &self.extra_pubkeys,
+                )
+            };
+            verify_signature(&self.cosigner_pubkey, &legacy_digest, &self.pop_sig)
+                .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
+            PopMetadataAuth::UnauthenticatedLegacy
+        };
+
+        for pk in &self.extra_pubkeys {
+            validate_public_key_curve(pk).map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
+        }
+        Ok(auth)
+    }
+
     pub fn encode(&self) -> Result<String, MultisigQrError> {
         self.validate_structure()?;
         let mut body = Vec::with_capacity(302 + self.extra_pubkeys.len() * PK_LEN);
@@ -1428,7 +1528,8 @@ impl FinalVaultPayload {
 }
 
 impl KeySharePayload {
-    /// Construct and sign a standalone `KeySharePayload` (`k`) bound to `(network, cosigner_pubkey)`.
+    /// Construct and sign a v2 metadata-bound standalone `KeySharePayload` (`k`) covering
+    /// `(network, cosigner_pubkey, cosigner_role, sanitized cosigner_label)`.
     pub fn create_signed(
         network: Network,
         cosigner_role: CosignerRole,
@@ -1437,10 +1538,13 @@ impl KeySharePayload {
         cosigner_sk: &[u8],
     ) -> Result<Self, MultisigQrError> {
         validate_label(&cosigner_label)?;
-        let digest = key_share_pop_digest(network, &cosigner_pubkey);
+        let cosigner_label = sanitize_label(&cosigner_label);
+        let digest =
+            key_share_pop_digest_v2(network, &cosigner_pubkey, cosigner_role, &cosigner_label);
         let pop_sig = sign_message(cosigner_sk, &digest)
             .map_err(|e| MultisigQrError::SigningFailed(e.to_string()))?;
         Ok(Self {
+            version: XSLMS_VERSION_KEY_SHARE_V2,
             network,
             cosigner_role,
             cosigner_label,
@@ -1449,7 +1553,26 @@ impl KeySharePayload {
         })
     }
 
+    /// Strictly verify a v2 metadata-bound `KeySharePayload` (`version == 2`), rejecting
+    /// legacy v1 payloads and any tampered `cosigner_role`/`cosigner_label`.
     pub fn verify_for_network(&self, expected_network: Network) -> Result<(), MultisigQrError> {
+        match self.verify_for_network_compat(expected_network)? {
+            PopMetadataAuth::Authenticated => Ok(()),
+            PopMetadataAuth::UnauthenticatedLegacy => Err(MultisigQrError::InvalidProofOfPossession),
+        }
+    }
+
+    /// Verify a `KeySharePayload` supporting both v2 (metadata-bound) and legacy v1 payloads.
+    ///
+    /// - When `version == 2`, strictly verifies `key_share_pop_digest_v2` (ZERO fallback to v1).
+    /// - When `version == 1`, verifies legacy `key_share_pop_digest` and returns
+    ///   [`PopMetadataAuth::UnauthenticatedLegacy`] so callers do not trust `cosigner_role`/`cosigner_label`.
+    ///   Because v2 uses a distinct BLAKE3 domain (`scruple-ms-key-v2`), downgrading a v2 payload's
+    ///   version byte to `1` fails PoP verification.
+    pub fn verify_for_network_compat(
+        &self,
+        expected_network: Network,
+    ) -> Result<PopMetadataAuth, MultisigQrError> {
         validate_label(&self.cosigner_label)?;
         if self.network != expected_network {
             return Err(MultisigQrError::NetworkMismatch {
@@ -1459,16 +1582,35 @@ impl KeySharePayload {
         }
         validate_public_key_curve(&self.cosigner_pubkey)
             .map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
-        let digest = key_share_pop_digest(self.network, &self.cosigner_pubkey);
-        verify_signature(&self.cosigner_pubkey, &digest, &self.pop_sig)
-            .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
-        Ok(())
+        match self.version {
+            XSLMS_VERSION_KEY_SHARE_V2 => {
+                let digest = key_share_pop_digest_v2(
+                    self.network,
+                    &self.cosigner_pubkey,
+                    self.cosigner_role,
+                    &self.cosigner_label,
+                );
+                verify_signature(&self.cosigner_pubkey, &digest, &self.pop_sig)
+                    .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
+                Ok(PopMetadataAuth::Authenticated)
+            }
+            XSLMS_VERSION => {
+                let digest = key_share_pop_digest(self.network, &self.cosigner_pubkey);
+                verify_signature(&self.cosigner_pubkey, &digest, &self.pop_sig)
+                    .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
+                Ok(PopMetadataAuth::UnauthenticatedLegacy)
+            }
+            other => Err(MultisigQrError::UnsupportedVersion(other)),
+        }
     }
 
     pub fn encode(&self) -> Result<String, MultisigQrError> {
+        if self.version != XSLMS_VERSION && self.version != XSLMS_VERSION_KEY_SHARE_V2 {
+            return Err(MultisigQrError::UnsupportedVersion(self.version));
+        }
         validate_label(&self.cosigner_label)?;
         let mut body = Vec::with_capacity(290);
-        body.push(XSLMS_VERSION);
+        body.push(self.version);
         body.push(network_to_wire(self.network));
         body.push(self.cosigner_role.to_wire());
         write_label(&mut body, &self.cosigner_label)?;
@@ -1480,7 +1622,7 @@ impl KeySharePayload {
     fn decode_body(body: &[u8]) -> Result<Self, MultisigQrError> {
         let mut r = Reader::new(body);
         let ver = r.read_u8()?;
-        if ver != XSLMS_VERSION {
+        if ver != XSLMS_VERSION && ver != XSLMS_VERSION_KEY_SHARE_V2 {
             return Err(MultisigQrError::UnsupportedVersion(ver));
         }
         let network = network_from_wire(r.read_u8()?)?;
@@ -1490,6 +1632,7 @@ impl KeySharePayload {
         let pop_sig = r.read_array::<SIG_LEN>()?;
         r.ensure_eof()?;
         Ok(Self {
+            version: ver,
             network,
             cosigner_role,
             cosigner_label,
@@ -3189,6 +3332,10 @@ mod tests {
                 decoded_role.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
                 Err(MultisigQrError::InvalidProofOfPossession)
             ));
+            assert!(matches!(
+                decoded_role.verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk),
+                Err(MultisigQrError::InvalidProofOfPossession)
+            ));
 
             // Tampering cosigner_label (even with recomputed BLAKE3 tag via encode()) MUST fail PoP!
             let mut tampered_label = decoded.clone();
@@ -3202,10 +3349,21 @@ mod tests {
                 decoded_label.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
                 Err(MultisigQrError::InvalidProofOfPossession)
             ));
+            assert!(matches!(
+                decoded_label.verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk),
+                Err(MultisigQrError::InvalidProofOfPossession)
+            ));
+            assert_eq!(
+                decoded
+                    .verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk)
+                    .unwrap(),
+                PopMetadataAuth::Authenticated
+            );
         }
 
         // Legacy v1 response (signed without role/label) MUST be rejected by default verify_for_session
-        // (preventing downgrade attacks), while verify_for_session_legacy accepts it explicitly.
+        // (preventing downgrade attacks), while verify_for_session_legacy / compat accept it explicitly
+        // and flag metadata as unauthenticated.
         let legacy_digest = response_pop_digest(Network::Mainnet, &session_id, &pc_pk, &phone_pk);
         let legacy_sig = sign_message(&phone_sk, &legacy_digest).unwrap();
         let legacy_resp = PairingResponse {
@@ -3224,6 +3382,141 @@ mod tests {
         legacy_resp
             .verify_for_session_legacy(Network::Mainnet, &session_id, &pc_pk)
             .expect("explicit legacy verifier accepts v1");
+        assert_eq!(
+            legacy_resp
+                .verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk)
+                .unwrap(),
+            PopMetadataAuth::UnauthenticatedLegacy
+        );
+
+        // Legacy v2 keypool response similarly reports UnauthenticatedLegacy on compat path.
+        let legacy_v2_digest = response_pop_digest_v2(
+            Network::Mainnet,
+            &session_id,
+            &pc_pk,
+            &phone_pk,
+            &[extra_pk],
+        );
+        let legacy_v2_sig = sign_message(&phone_sk, &legacy_v2_digest).unwrap();
+        let legacy_v2_resp = PairingResponse {
+            network: Network::Mainnet,
+            session_id,
+            cosigner_role: CosignerRole::OfflineBackup,
+            cosigner_label: "Spoofed".into(),
+            cosigner_pubkey: phone_pk,
+            pop_sig: legacy_v2_sig,
+            extra_pubkeys: vec![extra_pk],
+        };
+        assert!(matches!(
+            legacy_v2_resp.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+        assert_eq!(
+            legacy_v2_resp
+                .verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk)
+                .unwrap(),
+            PopMetadataAuth::UnauthenticatedLegacy
+        );
+    }
+
+    #[test]
+    fn l3_key_share_v2_binds_role_label_rejects_downgrade_and_compat_marks_legacy_v1() {
+        let (phone_pk, phone_sk) = generate_keypair_from_seed([0x29; 32]);
+
+        let ks_v2 = KeySharePayload::create_signed(
+            Network::Mainnet,
+            CosignerRole::Phone,
+            "Alice Phone".into(),
+            phone_pk,
+            &phone_sk,
+        )
+        .unwrap();
+        assert_eq!(ks_v2.version, XSLMS_VERSION_KEY_SHARE_V2);
+        let enc_v2 = ks_v2.encode().unwrap();
+        let dec_v2 = match MultisigQrMessage::decode(&enc_v2).unwrap() {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert_eq!(dec_v2, ks_v2);
+        dec_v2.verify_for_network(Network::Mainnet).unwrap();
+        assert_eq!(
+            dec_v2.verify_for_network_compat(Network::Mainnet).unwrap(),
+            PopMetadataAuth::Authenticated
+        );
+
+        // Tampering role or label on v2 MUST fail both strict and compat verifiers.
+        let mut tampered_role = dec_v2.clone();
+        tampered_role.cosigner_role = CosignerRole::OfflineBackup;
+        let dec_role = match MultisigQrMessage::decode(&tampered_role.encode().unwrap()).unwrap() {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert!(matches!(
+            dec_role.verify_for_network(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+        assert!(matches!(
+            dec_role.verify_for_network_compat(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+
+        let mut tampered_label = dec_v2.clone();
+        tampered_label.cosigner_label = "Spoofed Backup".into();
+        let dec_label = match MultisigQrMessage::decode(&tampered_label.encode().unwrap()).unwrap()
+        {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert!(matches!(
+            dec_label.verify_for_network_compat(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+
+        // Downgrading v2 -> version 1 with tampered metadata MUST fail (domain separation).
+        let mut downgraded = dec_v2.clone();
+        downgraded.version = XSLMS_VERSION;
+        downgraded.cosigner_role = CosignerRole::OfflineBackup;
+        let dec_down = match MultisigQrMessage::decode(&downgraded.encode().unwrap()).unwrap() {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert!(matches!(
+            dec_down.verify_for_network_compat(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+
+        // Genuine legacy v1 KeyShare fails strict verify_for_network, passes compat as UnauthenticatedLegacy.
+        let v1_digest = key_share_pop_digest(Network::Mainnet, &phone_pk);
+        let v1_sig = sign_message(&phone_sk, &v1_digest).unwrap();
+        let ks_v1 = KeySharePayload {
+            version: XSLMS_VERSION,
+            network: Network::Mainnet,
+            cosigner_role: CosignerRole::OfflineBackup,
+            cosigner_label: "Legacy Spoof".into(),
+            cosigner_pubkey: phone_pk,
+            pop_sig: v1_sig,
+        };
+        let dec_v1 = match MultisigQrMessage::decode(&ks_v1.encode().unwrap()).unwrap() {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert_eq!(dec_v1.version, XSLMS_VERSION);
+        assert!(matches!(
+            dec_v1.verify_for_network(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+        assert_eq!(
+            dec_v1.verify_for_network_compat(Network::Mainnet).unwrap(),
+            PopMetadataAuth::UnauthenticatedLegacy
+        );
+
+        // Claiming version == 2 with a v1 signature MUST fail (no fallback to v1 when version == 2).
+        let mut fake_v2 = ks_v1;
+        fake_v2.version = XSLMS_VERSION_KEY_SHARE_V2;
+        assert!(matches!(
+            fake_v2.verify_for_network_compat(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
     }
 
     #[test]

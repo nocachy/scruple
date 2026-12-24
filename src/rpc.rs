@@ -12,7 +12,9 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::chain::{ResolvedInput, MAX_HEADERS_RANGE};
+use crate::chain::{
+    ChainError, ChainState, MempoolTxPreflight, RbfBumpPreflight, ResolvedInput, MAX_HEADERS_RANGE,
+};
 use crate::crypto::{
     format_address, format_address_bech32m, parse_address, parse_address_for_network,
     parse_address_with_network, Hash32,
@@ -90,8 +92,8 @@ pub const MAX_ADDRESS_HISTORY_OFFSET: usize = 100_000;
 pub const DEFAULT_MEMPOOL_RPC_LIMIT: usize = 1_000;
 /// Maximum page size allowed by `mempool`.
 pub const MAX_MEMPOOL_RPC_LIMIT: usize = 10_000;
-/// Number of blocks fetched per `chain` mutex acquisition during `address_history`.
-const ADDRESS_HISTORY_LOCK_BATCH: u64 = 128;
+/// Number of blocks fetched per lock-free `ChainReadHandle` read transaction during `address_history`.
+const ADDRESS_HISTORY_READ_BATCH: u64 = 32;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -1215,6 +1217,25 @@ fn is_json_content_type(val: &str) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
+fn is_valid_dns_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 fn is_valid_host_header(host: &str, local_addr: SocketAddr) -> bool {
     let trimmed = host.trim();
     if trimmed.is_empty()
@@ -1271,6 +1292,7 @@ fn is_valid_host_header(host: &str, local_addr: SocketAddr) -> bool {
 
     let bound_ip = local_addr.ip().to_canonical();
     if bound_ip.is_loopback() {
+        // Strict DNS-rebinding defense on loopback binds: only localhost or loopback IPs.
         if host_part.eq_ignore_ascii_case("localhost") {
             return true;
         }
@@ -1278,14 +1300,17 @@ fn is_valid_host_header(host: &str, local_addr: SocketAddr) -> bool {
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.to_canonical().is_loopback())
     } else if bound_ip.is_unspecified() {
-        if host_part.eq_ignore_ascii_case("localhost") {
-            return true;
-        }
-        host_part.parse::<IpAddr>().is_ok()
+        // Non-loopback wildcard bind (0.0.0.0 / ::): allow any IP literal or valid DNS hostname
+        // matching the bound port.
+        host_part.parse::<IpAddr>().is_ok() || is_valid_dns_hostname(host_part)
     } else {
-        host_part
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.to_canonical() == bound_ip)
+        // Specific non-loopback bind IP: allow matching bound IP or valid DNS hostname matching
+        // the bound port (so hostname-based LAN/VPS RPC clients work cleanly).
+        if let Ok(ip) = host_part.parse::<IpAddr>() {
+            ip.to_canonical() == bound_ip
+        } else {
+            is_valid_dns_hostname(host_part)
+        }
     }
 }
 
@@ -1589,6 +1614,12 @@ fn parse_http_headers<R: BufRead>(
         }
     }
 
+    if version == "HTTP/1.1" && host.is_none() {
+        return Err(HttpParseError::BadRequest(
+            "missing Host header (required by HTTP/1.1)",
+        ));
+    }
+
     Ok(ParsedHttpHeaders {
         header_cookie,
         auth_header,
@@ -1640,6 +1671,27 @@ fn build_address_history(
     offset: usize,
     deadline: Instant,
 ) -> Result<Vec<AddressHistoryEntry>, String> {
+    build_address_history_with_batch(
+        ctx,
+        addr_hashes,
+        include_mempool,
+        limit,
+        offset,
+        deadline,
+        ADDRESS_HISTORY_READ_BATCH,
+    )
+}
+
+fn build_address_history_with_batch(
+    ctx: &Arc<NodeContext>,
+    addr_hashes: &[Hash32],
+    include_mempool: bool,
+    limit: usize,
+    offset: usize,
+    deadline: Instant,
+    batch_size: u64,
+) -> Result<Vec<AddressHistoryEntry>, String> {
+    let batch_size = batch_size.max(1);
     if addr_hashes.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
@@ -1652,17 +1704,19 @@ fn build_address_history(
     let mut mempool_match_count: usize = 0;
 
     // 1. Collect matching unconfirmed mempool entries first (always sorted to the top by txid).
-    //    Only matching entries are cloned from `ChainState`, and only `[offset, offset + limit)`
-    //    are expanded into full `AddressHistoryEntry` structs.
+    //    `mempool_address_history_page` clones at most `limit` matching entries under the chain
+    //    lock and returns the total matching count so confirmed pagination stays exact.
     if include_mempool {
-        let mut mem_snapshot = ctx.chain.lock().unwrap().mempool_entries_matching(&wanted);
+        let (mem_total, mem_page) = {
+            let c = ctx.chain.lock().unwrap();
+            c.mempool_address_history_page(&wanted, offset, limit)
+        };
         if Instant::now() > deadline {
             return Err("address_history request timed out".into());
         }
-        mem_snapshot.sort_by_key(|m| m.tx.txid());
-        mempool_match_count = mem_snapshot.len();
+        mempool_match_count = mem_total;
 
-        for mem in mem_snapshot.into_iter().skip(offset).take(limit) {
+        for mem in mem_page {
             let tx = &mem.tx;
             let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
             let mut input_total: u64 = 0;
@@ -1752,9 +1806,11 @@ fn build_address_history(
     let remaining_needed = limit - page.len();
     let confirmed_offset = offset.saturating_sub(mempool_match_count);
 
-    // 2. Scan confirmed blocks newest-to-oldest using BlockUndo prevouts, verifying tip_hash
-    // consistency across lock batches (retry up to 2 times if a reorg occurred mid-scan).
-    // Entries below `confirmed_offset` are counted and skipped without allocating structs.
+    // 2. Scan confirmed blocks newest-to-oldest using lock-free `ChainReadHandle` snapshots
+    //    (ZERO `ctx.chain.lock()` during block/prevout reads), verifying `tip_hash` consistency
+    //    across batches (retry up to 2 times if a reorg occurred mid-scan).
+    //    Entries below `confirmed_offset` are counted and skipped without allocating structs.
+    let read_handle = ctx.chain.lock().unwrap().read_handle();
     let mut confirmed_page: Vec<AddressHistoryEntry> = Vec::with_capacity(remaining_needed.min(64));
     for _attempt in 0..3 {
         if Instant::now() > deadline {
@@ -1763,10 +1819,10 @@ fn build_address_history(
         confirmed_page.clear();
         let mut skipped: usize = 0;
 
-        let (tip, tip_hash, min_h) = {
-            let c = ctx.chain.lock().unwrap();
-            (c.height(), c.tip_hash(), c.pruned_below_height())
-        };
+        let snap = read_handle
+            .tip_snapshot()
+            .map_err(|e| format!("failed to read chain tip snapshot: {e}"))?;
+        let (tip, tip_hash, min_h) = (snap.tip_height, snap.tip_hash, snap.pruned_below_height);
 
         let mut cur_high = tip;
         let mut tip_changed = false;
@@ -1777,35 +1833,15 @@ fn build_address_history(
             if Instant::now() > deadline {
                 return Err("address_history request timed out".into());
             }
-            let cur_low = cur_high
-                .saturating_sub(ADDRESS_HISTORY_LOCK_BATCH - 1)
-                .max(min_h);
+            let cur_low = cur_high.saturating_sub(batch_size - 1).max(min_h);
 
-            type HistoryBlockBatch = Vec<(u64, Block, HashMap<OutPoint, Output>)>;
-            let batch: Option<HistoryBlockBatch> = {
-                let c = ctx.chain.lock().unwrap();
-                if c.tip_hash() != tip_hash {
-                    None
-                } else {
-                    let mut blocks = Vec::with_capacity((cur_high - cur_low + 1) as usize);
-                    for height in (cur_low..=cur_high).rev() {
-                        if let Some(block) = c.get_block_by_height(height) {
-                            let prevouts = if block.transactions.len() > 1 {
-                                c.resolve_block_prevouts(&block)
-                            } else {
-                                HashMap::new()
-                            };
-                            blocks.push((height, block, prevouts));
-                        }
-                    }
-                    Some(blocks)
-                }
-            };
-
-            let Some(batch) = batch else {
+            let (batch_tip_hash, batch) = read_handle
+                .read_blocks_with_prevouts_batch(cur_low, cur_high)
+                .map_err(|e| format!("failed to read address history batch: {e}"))?;
+            if batch_tip_hash != tip_hash {
                 tip_changed = true;
                 break;
-            };
+            }
 
             for (height, block, prevouts) in batch {
                 for tx in block.transactions.iter().rev() {
@@ -2193,6 +2229,139 @@ fn validate_rpc_peer_addr(raw: &str) -> Result<&str, String> {
         }
     }
     Ok(trimmed)
+}
+
+/// Run the 3-phase off-lock mempool submission pipeline for RPC `submit_tx`:
+/// 1. Lock-free structural validation + `ChainReadHandle::resolve_utxos_snapshot`
+/// 2. Brief `ctx.chain.lock()` preflight -> off-lock SQIsign verification
+/// 3. Brief `ctx.chain.lock()` preverified commit (retrying off-lock at most once on `StalePreverified`).
+fn submit_tx_off_lock(
+    ctx: &Arc<NodeContext>,
+    tx: &Transaction,
+) -> (
+    Result<(Hash32, u64), ChainError>,
+    Vec<crate::types::DoubleSpendProof>,
+) {
+    if let Err(e) = ChainState::check_tx_structural(tx) {
+        return (Err(e), Vec::new());
+    }
+    let wtxid = tx.wtxid();
+    let read_handle = ctx.chain.lock().unwrap().read_handle();
+    for attempt in 0..2 {
+        let snapshot = read_handle.resolve_utxos_snapshot(&tx.inputs).ok();
+        let preflight = {
+            let c = ctx.chain.lock().unwrap();
+            c.preflight_mempool_tx_with_snapshot(tx, snapshot.as_ref())
+        };
+        match preflight {
+            Ok(MempoolTxPreflight::AlreadyKnown { txid, fee }) => {
+                return (Ok((txid, fee)), Vec::new());
+            }
+            Err(e) => return (Err(e), Vec::new()),
+            Ok(MempoolTxPreflight::NeedsVerify {
+                tip_hash,
+                spent_utxos,
+                check_multisig_curves,
+            }) => {
+                let preverified = match ChainState::verify_preverified_tx_for_tip(
+                    tx,
+                    tip_hash,
+                    spent_utxos,
+                    check_multisig_curves,
+                ) {
+                    Ok(pv) => pv,
+                    Err(e) => {
+                        if let ChainError::InvalidTx(ref msg) = e {
+                            if msg.starts_with("non-standard tx:") {
+                                ctx.chain
+                                    .lock()
+                                    .unwrap()
+                                    .record_rejected_nonstandard(wtxid, msg);
+                            }
+                        }
+                        return (Err(e), Vec::new());
+                    }
+                };
+                let (res, dsproofs) = {
+                    let mut c = ctx.chain.lock().unwrap();
+                    let res = c.add_to_mempool_preverified(tx.clone(), Some(preverified));
+                    let dsproofs = c.take_pending_dsproofs();
+                    (res, dsproofs)
+                };
+                if matches!(res, Err(ChainError::StalePreverified)) && attempt == 0 {
+                    continue;
+                }
+                return (res, dsproofs);
+            }
+        }
+    }
+    (Err(ChainError::StalePreverified), Vec::new())
+}
+
+type RbfBumpSubmitResult = (
+    Result<(Hash32, u64, Vec<Hash32>), ChainError>,
+    Vec<crate::types::DoubleSpendProof>,
+);
+
+/// Run the 3-phase off-lock RBF bump pipeline for RPC `bump_tx`, holding `ctx.chain.lock()`
+/// for zero redb UTXO lookups and zero SQIsign verification.
+fn submit_rbf_bump_off_lock(ctx: &Arc<NodeContext>, bump: &TxBump) -> RbfBumpSubmitResult {
+    if let Err(e) = ChainState::check_tx_structural(&bump.tx) {
+        return (Err(e), Vec::new());
+    }
+    let wtxid = bump.tx.wtxid();
+    let read_handle = ctx.chain.lock().unwrap().read_handle();
+    for attempt in 0..2 {
+        let snapshot = read_handle.resolve_utxos_snapshot(&bump.tx.inputs).ok();
+        let preflight = {
+            let c = ctx.chain.lock().unwrap();
+            c.preflight_rbf_bump_with_snapshot(bump, snapshot.as_ref())
+        };
+        match preflight {
+            Ok(RbfBumpPreflight::AlreadyKnown { txid, fee }) => {
+                return (Ok((txid, fee, Vec::new())), Vec::new());
+            }
+            Err(e) => return (Err(e), Vec::new()),
+            Ok(RbfBumpPreflight::NeedsVerify {
+                tip_hash,
+                spent_utxos,
+                check_multisig_curves,
+                shrink_checks,
+            }) => {
+                let preverified = match ChainState::verify_preverified_rbf_bump_for_tip(
+                    bump,
+                    tip_hash,
+                    spent_utxos,
+                    check_multisig_curves,
+                    shrink_checks,
+                ) {
+                    Ok(pv) => pv,
+                    Err(e) => {
+                        if let ChainError::InvalidTx(ref msg) = e {
+                            if msg.starts_with("non-standard tx:") {
+                                ctx.chain
+                                    .lock()
+                                    .unwrap()
+                                    .record_rejected_nonstandard(wtxid, msg);
+                            }
+                        }
+                        return (Err(e), Vec::new());
+                    }
+                };
+                let (res, dsproofs) = {
+                    let mut c = ctx.chain.lock().unwrap();
+                    let res = c.add_rbf_bump_preverified(bump.clone(), Some(preverified));
+                    let dsproofs = c.take_pending_dsproofs();
+                    (res, dsproofs)
+                };
+                if matches!(res, Err(ChainError::StalePreverified)) && attempt == 0 {
+                    continue;
+                }
+                return (res, dsproofs);
+            }
+        }
+    }
+    (Err(ChainError::StalePreverified), Vec::new())
 }
 
 fn dispatch_rpc(
@@ -2674,12 +2843,7 @@ fn dispatch_rpc(
                 Ok(t) => t,
                 Err(e) => return err_resp(format!("decode tx failed: {e}")),
             };
-            let (res, dsproofs) = {
-                let mut c = ctx.chain.lock().unwrap();
-                let res = c.add_to_mempool(tx.clone());
-                let dsproofs = c.take_pending_dsproofs();
-                (res, dsproofs)
-            };
+            let (res, dsproofs) = submit_tx_off_lock(ctx, &tx);
             for proof in dsproofs {
                 ctx.broadcast_dsproof(&proof, None);
             }
@@ -2723,12 +2887,7 @@ fn dispatch_rpc(
                 Err(e) => return err_resp(format!("decode TxBump failed: {e}")),
             };
             let tx_bytes = bump.tx.to_bytes().len();
-            let (res, dsproofs) = {
-                let mut c = ctx.chain.lock().unwrap();
-                let res = c.add_rbf_bump(bump.clone());
-                let dsproofs = c.take_pending_dsproofs();
-                (res, dsproofs)
-            };
+            let (res, dsproofs) = submit_rbf_bump_off_lock(ctx, &bump);
             for proof in dsproofs {
                 ctx.broadcast_dsproof(&proof, None);
             }
@@ -5659,13 +5818,19 @@ mod tests {
         let unspec_v4: SocketAddr = "0.0.0.0:28332".parse().unwrap();
         assert!(is_valid_host_header("192.168.1.10:28332", unspec_v4));
         assert!(is_valid_host_header("localhost:28332", unspec_v4));
-        assert!(!is_valid_host_header("evil.example:28332", unspec_v4));
+        assert!(is_valid_host_header("rpc.node.lan:28332", unspec_v4));
+        assert!(is_valid_host_header("rpc.example.com", unspec_v4));
+        assert!(!is_valid_host_header("rpc.example.com:9999", unspec_v4));
+        assert!(!is_valid_host_header("-bad.example:28332", unspec_v4));
+        assert!(!is_valid_host_header("999.999.999.999:28332", unspec_v4));
 
         let lan_v4: SocketAddr = "192.168.1.10:28332".parse().unwrap();
         assert!(is_valid_host_header("192.168.1.10:28332", lan_v4));
         assert!(is_valid_host_header("192.168.1.10", lan_v4));
+        assert!(is_valid_host_header("node1.lan:28332", lan_v4));
+        assert!(is_valid_host_header("node1.lan", lan_v4));
         assert!(!is_valid_host_header("192.168.1.11:28332", lan_v4));
-        assert!(!is_valid_host_header("evil.example:28332", lan_v4));
+        assert!(!is_valid_host_header("node1.lan:9999", lan_v4));
 
         // Live RPC server HTTP header checks.
         let dir = temp_dir("audit_l8_csrf");
@@ -5735,6 +5900,16 @@ mod tests {
             ));
             assert!(resp.starts_with("HTTP/1.1 403"), "sfs={sfs} got resp={resp}");
         }
+
+        // Missing Host header on HTTP/1.1 -> 400 Bad Request.
+        let resp_no_host = send(format!(
+            "POST / HTTP/1.1\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(
+            resp_no_host.starts_with("HTTP/1.1 400"),
+            "missing Host expected 400, got resp={resp_no_host}"
+        );
 
         // DNS-rebinding Host header -> 403 Forbidden.
         for bad_host in ["evil.attacker.com", "127.0.0.1:1", "x"] {
@@ -5929,6 +6104,148 @@ mod tests {
             Some((tok, false))
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr63_off_lock_submit_tx_bump_tx_and_lock_free_address_history() {
+        let dir = temp_dir("pr63_off_lock_rpc");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = crate::pow::RandomXEngine::new();
+
+        let mut alice = crate::wallet::Wallet::default();
+        let alice_rec = alice.new_address();
+        let alice_hash = alice_rec.addr_hash().unwrap();
+        let alice_hex = hex::encode(alice_hash);
+        let bob_hash = [0x66u8; 32];
+
+        // Mine 6 blocks (fast under Devnet LWMA difficulty) and test both live RPC and
+        // multi-batch lock-free `ChainReadHandle::read_blocks_with_prevouts_batch` (`batch_size = 2`).
+        for _ in 0..6 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+
+        // 1. Off-lock `submit_tx` accepts valid tx and idempotently accepts duplicate resubmission.
+        let tx1 = alice
+            .build_and_sign_tx(std::slice::from_ref(&utxos[0]), bob_hash, 30_000_000, 100_000)
+            .unwrap();
+        let tx1_hex = hex::encode(tx1.to_bytes());
+        let sub1 = call_rpc(
+            &addr_str,
+            "submit_tx",
+            serde_json::json!({ "tx_hex": &tx1_hex }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(sub1["txid"], hex::encode(tx1.txid()));
+        assert_eq!(sub1["fee"], 100_000);
+
+        let sub1_dup = call_rpc(
+            &addr_str,
+            "submit_tx",
+            serde_json::json!({ "tx_hex": &tx1_hex }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(sub1_dup["txid"], hex::encode(tx1.txid()));
+
+        // 2. Off-lock `submit_tx` rejects tampered signature without panic or mempool mutation.
+        let mut bad_tx = alice
+            .build_and_sign_tx(std::slice::from_ref(&utxos[1]), bob_hash, 30_000_000, 100_000)
+            .unwrap();
+        if let crate::types::TxAuth::SingleSig { ref mut sig, .. } = bad_tx.auth[0] {
+            sig[0] ^= 0xff;
+        }
+        assert!(call_rpc(
+            &addr_str,
+            "submit_tx",
+            serde_json::json!({ "tx_hex": hex::encode(bad_tx.to_bytes()) }),
+            Some(&cookie),
+        )
+        .is_err());
+
+        // 3. Off-lock `bump_tx` replaces tx1 with a higher-fee bump + SQIsign shrink proof.
+        let (bump, preview) = alice
+            .build_fee_bump_tx(&tx1, &utxos, 500, |_| false)
+            .unwrap();
+        assert!(
+            !bump.shrink_proofs.is_empty(),
+            "expected Strategy 1 RBF shrink proof to exercise off-lock shrink verification"
+        );
+        let bump_res = call_rpc(
+            &addr_str,
+            "bump_tx",
+            serde_json::json!({ "bump_hex": hex::encode(bump.to_bytes()) }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(bump_res["txid"], hex::encode(bump.tx.txid()));
+        assert_eq!(bump_res["fee"], preview.fee);
+        assert_eq!(
+            bump_res["replaced_txids"],
+            serde_json::json!([hex::encode(tx1.txid())])
+        );
+
+        // 4. Add a second mempool tx so `mempool_address_history_page` has 2 matching entries,
+        //    then verify lock-free `address_history` pagination across mempool + 6 confirmed blocks.
+        let tx2 = alice
+            .build_and_sign_tx(std::slice::from_ref(&utxos[2]), bob_hash, 25_000_000, 120_000)
+            .unwrap();
+        call_rpc(
+            &addr_str,
+            "submit_tx",
+            serde_json::json!({ "tx_hex": hex::encode(tx2.to_bytes()) }),
+            Some(&cookie),
+        )
+        .unwrap();
+
+        let page_mem: Vec<AddressHistoryEntry> = serde_json::from_value(
+            call_rpc(
+                &addr_str,
+                "address_history",
+                serde_json::json!({ "addr_hashes": [&alice_hex], "offset": 1, "limit": 2 }),
+                Some(&cookie),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page_mem.len(), 2);
+        assert_eq!(page_mem[0].block_height, None);
+        assert_eq!(page_mem[1].block_height, Some(6));
+
+        // Multi-batch lock-free scan (`batch_size = 2` -> 3 batches across heights 6..=1).
+        let page_deep = build_address_history_with_batch(
+            &ctx,
+            &[alice_hash],
+            true,
+            5,
+            5,
+            Instant::now() + Duration::from_secs(5),
+            2,
+        )
+        .unwrap();
+        assert_eq!(page_deep.len(), 3);
+        assert_eq!(page_deep[0].block_height, Some(3));
+        assert_eq!(page_deep[1].block_height, Some(2));
+        assert_eq!(page_deep[2].block_height, Some(1));
+
+        // Prove `ChainReadHandle::read_blocks_with_prevouts_batch` succeeds while `ctx.chain` is locked!
+        let handle = ctx.chain.lock().unwrap().read_handle();
+        let _chain_guard = ctx.chain.lock().unwrap();
+        let (_tip, batch) = handle.read_blocks_with_prevouts_batch(1, 6).unwrap();
+        assert_eq!(batch.len(), 6);
+        assert_eq!(batch[0].0, 6);
+        assert_eq!(batch[5].0, 1);
+        drop(_chain_guard);
+
+        ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

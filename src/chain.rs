@@ -28,7 +28,7 @@ use crate::storage::{
     ActiveChainUpdate, BlockCommit, BlockUndo, ChainStore, StorageError, StoredHeaderEntry,
     UtxoReadHandle, UtxoSnapshot, FLAG_BODY_VALIDATED, FLAG_HAS_BODY,
 };
-pub use crate::storage::MIN_PRUNE_KEEP;
+pub use crate::storage::{BlockWithPrevouts, ChainReadHandle, ChainTipSnapshot, MIN_PRUNE_KEEP};
 use crate::types::{
     rbf_shrink_sighash, Block, BlockHeader, DoubleSpendProof, OutPoint, Output, RbfShrinkProof,
     Transaction, TxAuth, TxBump, Utxo, MAX_RBF_SHRINK_PROOFS,
@@ -135,6 +135,8 @@ pub enum ChainError {
     FeeTooLow { fee: u64, min_fee: u64, size: usize },
     #[error("mempool full: transaction fee rate too low to displace existing entries")]
     MempoolFull,
+    #[error("preverified transaction snapshot is stale (active tip or mempool state changed)")]
+    StalePreverified,
     #[error("cannot reorg to height {fork_height} below pruned height {pruned_below}")]
     PrunedReorg { fork_height: u64, pruned_below: u64 },
     #[error("low-work side-branch block deferred (fork depth {fork_depth})")]
@@ -209,8 +211,23 @@ pub struct MempoolEntry {
 #[derive(Debug, Clone)]
 pub struct PreverifiedTx {
     wtxid: Hash32,
+    tip_hash: Option<Hash32>,
     spent_utxos: Vec<Utxo>,
     multisig_curves_checked: bool,
+}
+
+impl PreverifiedTx {
+    /// Bind this preverified proof to the exact active `tip_hash` from which `spent_utxos` were
+    /// resolved so commit validates in memory with zero redb I/O and returns
+    /// [`ChainError::StalePreverified`] if the active tip changed mid-flight.
+    pub fn with_tip_hash(mut self, tip_hash: Hash32) -> Self {
+        self.tip_hash = Some(tip_hash);
+        self
+    }
+
+    pub fn tip_hash(&self) -> Option<Hash32> {
+        self.tip_hash
+    }
 }
 
 /// Cached off-lock verification outcome for a single `RbfShrinkProof`.
@@ -225,29 +242,49 @@ struct PreverifiedShrinkProof {
 /// Proof bundle produced outside `ChainState` lock for `MSG_TX_BUMP`.
 #[derive(Debug, Clone)]
 pub struct PreverifiedRbfBump {
+    tip_hash: Option<Hash32>,
     tx: Option<PreverifiedTx>,
     shrink_proofs: Vec<PreverifiedShrinkProof>,
 }
 
-/// Cheap pre-lock-release classification of an inbound mempool transaction for P2P.
+impl PreverifiedRbfBump {
+    /// Bind this preverified RBF bundle to the exact active `tip_hash` from which `spent_utxos`
+    /// were resolved so commit validates in memory with zero redb I/O and returns
+    /// [`ChainError::StalePreverified`] if the active tip changed mid-flight.
+    pub fn with_tip_hash(mut self, tip_hash: Hash32) -> Self {
+        self.tip_hash = Some(tip_hash);
+        if let Some(ref mut tx) = self.tx {
+            tx.tip_hash = Some(tip_hash);
+        }
+        self
+    }
+
+    pub fn tip_hash(&self) -> Option<Hash32> {
+        self.tip_hash
+    }
+}
+
+/// Cheap pre-lock-release classification of an inbound mempool transaction for P2P/RPC.
 #[derive(Debug, Clone)]
 pub enum MempoolTxPreflight {
     /// Identical tx or already-verified alternate `wtxid` is already in mempool.
     AlreadyKnown { txid: Hash32, fee: u64 },
     /// Needs off-lock SQIsign verification before committing to `ChainState`.
     NeedsVerify {
+        tip_hash: Hash32,
         spent_utxos: Vec<Utxo>,
         check_multisig_curves: bool,
     },
 }
 
-/// Cheap pre-lock-release classification of an inbound `TxBump` for P2P.
+/// Cheap pre-lock-release classification of an inbound `TxBump` for P2P/RPC.
 #[derive(Debug, Clone)]
 pub enum RbfBumpPreflight {
     /// Identical tx or already-verified alternate `wtxid` is already in mempool.
     AlreadyKnown { txid: Hash32, fee: u64 },
     /// Needs off-lock SQIsign verification of `bump.tx` (and any matched shrink proofs).
     NeedsVerify {
+        tip_hash: Hash32,
         spent_utxos: Vec<Utxo>,
         check_multisig_curves: bool,
         shrink_checks: Vec<(Hash32, TxAuth, Hash32)>,
@@ -939,10 +976,15 @@ impl ChainState {
         self.seen_addrs_pruned_below > 0
     }
 
-    /// Clone a lightweight read-only `redb` handle for lock-free MVCC UTXO snapshot lookups
-    /// outside the `ChainState` mutex.
+    /// Clone a lightweight read-only `redb` handle for lock-free MVCC snapshot reads
+    /// (UTXOs, tip metadata, and blocks + undo prevouts) outside the `ChainState` mutex.
+    pub fn read_handle(&self) -> ChainReadHandle {
+        self.store.read_handle()
+    }
+
+    /// Backwards-compatible alias for [`Self::read_handle`].
     pub fn utxo_read_handle(&self) -> UtxoReadHandle {
-        self.store.utxo_read_handle()
+        self.store.read_handle()
     }
 
     pub fn txindex_enabled(&self) -> bool {
@@ -1469,6 +1511,52 @@ impl ChainState {
             })
             .cloned()
             .collect()
+    }
+
+    /// Paginated address-filtered snapshot of mempool entries whose outputs OR resolved
+    /// `spent_utxos` touch any address hash in `wanted`, sorted deterministically by `txid`
+    /// ascending.
+    ///
+    /// Returns `(total_matching_count, page)` while cloning AT MOST `limit` matching
+    /// `MempoolEntry` values under lock (zero cloning of skipped or unrelated transactions).
+    pub fn mempool_address_history_page(
+        &self,
+        wanted: &HashSet<Hash32>,
+        skip: usize,
+        limit: usize,
+    ) -> (usize, Vec<MempoolEntry>) {
+        if wanted.is_empty() || self.mempool.is_empty() {
+            return (0, Vec::new());
+        }
+        let mut matched_txids: Vec<Hash32> = self
+            .mempool
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .tx
+                    .outputs
+                    .iter()
+                    .any(|o| wanted.contains(&o.addr_hash))
+                    || entry
+                        .spent_utxos
+                        .iter()
+                        .any(|u| wanted.contains(&u.output.addr_hash))
+            })
+            .map(|(&txid, _)| txid)
+            .collect();
+        let total = matched_txids.len();
+        if limit == 0 || skip >= total {
+            return (total, Vec::new());
+        }
+        matched_txids.sort_unstable();
+        let end = skip.saturating_add(limit).min(total);
+        let mut page = Vec::with_capacity(end - skip);
+        for txid in &matched_txids[skip..end] {
+            if let Some(entry) = self.mempool.get(txid) {
+                page.push(entry.clone());
+            }
+        }
+        (total, page)
     }
 
     pub fn mempool_len(&self) -> usize {
@@ -2732,6 +2820,64 @@ impl ChainState {
         Ok((total_in - total_out, spent_utxos))
     }
 
+    /// Run `check_tx_without_sigs` purely in memory against a pre-resolved `spent_utxos` slice
+    /// (zero `redb` I/O under lock when `PreverifiedTx.tip_hash == Some(self.tip_hash())`).
+    fn check_tx_without_sigs_against_utxos(
+        &self,
+        tx: &Transaction,
+        spend_height: u64,
+        spent_utxos: &[Utxo],
+    ) -> Result<(u64, Vec<Utxo>), ChainError> {
+        if spent_utxos.len() != tx.inputs.len() {
+            return Err(ChainError::StalePreverified);
+        }
+        let mut idx = 0usize;
+        Self::check_tx_without_sigs(&self.params, tx, spend_height, |_op| {
+            let u = spent_utxos.get(idx).cloned();
+            idx += 1;
+            Ok(u)
+        })
+    }
+
+    /// Resolve UTXOs for `tx` inside a `*_preverified` commit path:
+    /// - When `preverified` is `Some(pv)` with `pv.tip_hash == Some(self.tip_hash())`: validates
+    ///   strictly in memory against `pv.spent_utxos` (ZERO `redb` I/O under lock!).
+    /// - When `preverified` is `Some(pv)` with a mismatched `tip_hash` (or mismatched `wtxid`/len):
+    ///   returns `Err(ChainError::StalePreverified)` immediately so the caller retries off-lock.
+    /// - When `preverified` is `Some(pv)` with `tip_hash == None` (legacy 3-arg caller): checks
+    ///   against `self.store` and returns `Err(ChainError::StalePreverified)` if UTXOs diverged.
+    /// - When `preverified` is `None` (direct in-lock `add_to_mempool` / `add_rbf_bump` / `add_dsproof`):
+    ///   resolves against `self.store` in a single read transaction.
+    fn resolve_preverified_tx_utxos(
+        &self,
+        tx: &Transaction,
+        wtxid: Hash32,
+        spend_height: u64,
+        preverified: Option<&PreverifiedTx>,
+    ) -> Result<(u64, Vec<Utxo>), ChainError> {
+        if let Some(pv) = preverified {
+            if pv.wtxid != wtxid || pv.spent_utxos.len() != tx.inputs.len() {
+                return Err(ChainError::StalePreverified);
+            }
+            if let Some(pv_tip) = pv.tip_hash {
+                if pv_tip != self.tip_hash() {
+                    return Err(ChainError::StalePreverified);
+                }
+                return self.check_tx_without_sigs_against_utxos(
+                    tx,
+                    spend_height,
+                    &pv.spent_utxos,
+                );
+            }
+            let (fee, spent) = self.check_tx_without_sigs_in_store(tx, spend_height, None)?;
+            if spent != pv.spent_utxos {
+                return Err(ChainError::StalePreverified);
+            }
+            return Ok((fee, spent));
+        }
+        self.check_tx_without_sigs_in_store(tx, spend_height, None)
+    }
+
     /// Run `check_tx_without_sigs` against either a matching off-lock [`UtxoSnapshot`] (zero redb
     /// I/O under lock) or a single batched `redb` read transaction (short-circuiting on first miss),
     /// always running cheap structural checks before touching storage.
@@ -3017,6 +3163,7 @@ impl ChainState {
                 self.check_tx_without_sigs_in_store(tx, next_height, snapshot)?;
             Self::check_mempool_sig_hints(tx)?;
             return Ok(MempoolTxPreflight::NeedsVerify {
+                tip_hash: self.tip_hash(),
                 spent_utxos: spent,
                 check_multisig_curves: false,
             });
@@ -3044,6 +3191,7 @@ impl ChainState {
             {
                 Self::check_mempool_sig_hints(tx)?;
                 return Ok(MempoolTxPreflight::NeedsVerify {
+                    tip_hash: self.tip_hash(),
                     spent_utxos: spent,
                     check_multisig_curves: false,
                 });
@@ -3073,6 +3221,7 @@ impl ChainState {
         let _ = self.plan_mempool_evictions(size, fee, self.mempool_bytes, &empty_excl)?;
         Self::check_mempool_sig_hints(tx)?;
         Ok(MempoolTxPreflight::NeedsVerify {
+            tip_hash: self.tip_hash(),
             spent_utxos,
             check_multisig_curves: true,
         })
@@ -3103,9 +3252,24 @@ impl ChainState {
         })?;
         Ok(PreverifiedTx {
             wtxid: tx.wtxid(),
+            tip_hash: None,
             spent_utxos,
             multisig_curves_checked: check_multisig_curves,
         })
+    }
+
+    /// Tip-bound variant of [`Self::verify_preverified_tx`] binding `tip_hash` into the returned
+    /// [`PreverifiedTx`] so [`Self::add_to_mempool_preverified`] and [`Self::add_dsproof_preverified`]
+    /// run with zero `redb` I/O and zero SQIsign work under lock (returning
+    /// [`ChainError::StalePreverified`] if the active tip changed mid-flight).
+    pub fn verify_preverified_tx_for_tip(
+        tx: &Transaction,
+        tip_hash: Hash32,
+        spent_utxos: Vec<Utxo>,
+        check_multisig_curves: bool,
+    ) -> Result<PreverifiedTx, ChainError> {
+        Self::verify_preverified_tx(tx, spent_utxos, check_multisig_curves)
+            .map(|pv| pv.with_tip_hash(tip_hash))
     }
 
     /// Single source of truth for non-signature RBF bump validation shared by
@@ -3116,8 +3280,10 @@ impl ChainState {
         &self,
         bump: &'a TxBump,
         new_txid: Hash32,
+        new_wtxid: Hash32,
         conflicted_ids: &[Hash32],
         snapshot: Option<&UtxoSnapshot>,
+        preverified_tx: Option<&PreverifiedTx>,
     ) -> Result<RbfBumpPlan<'a>, ChainError> {
         let size = Self::tx_encoded_len(&bump.tx);
         if size > self.max_mempool_bytes {
@@ -3125,8 +3291,11 @@ impl ChainState {
         }
 
         let next_height = self.height() + 1;
-        let (fee, spent_utxos) =
-            self.check_tx_without_sigs_in_store(&bump.tx, next_height, snapshot)?;
+        let (fee, spent_utxos) = if preverified_tx.is_some() {
+            self.resolve_preverified_tx_utxos(&bump.tx, new_wtxid, next_height, preverified_tx)?
+        } else {
+            self.check_tx_without_sigs_in_store(&bump.tx, next_height, snapshot)?
+        };
         Self::check_mempool_policy(&bump.tx)?;
 
         let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
@@ -3287,6 +3456,7 @@ impl ChainState {
                 self.check_tx_without_sigs_in_store(&bump.tx, next_height, snapshot)?;
             Self::check_mempool_sig_hints(&bump.tx)?;
             return Ok(RbfBumpPreflight::NeedsVerify {
+                tip_hash: self.tip_hash(),
                 spent_utxos: spent,
                 check_multisig_curves: false,
                 shrink_checks: Vec::new(),
@@ -3310,9 +3480,11 @@ impl ChainState {
                     Ok(RbfBumpPreflight::AlreadyKnown { txid, fee })
                 }
                 MempoolTxPreflight::NeedsVerify {
+                    tip_hash,
                     spent_utxos,
                     check_multisig_curves,
                 } => Ok(RbfBumpPreflight::NeedsVerify {
+                    tip_hash,
                     spent_utxos,
                     check_multisig_curves,
                     shrink_checks: Vec::new(),
@@ -3320,8 +3492,14 @@ impl ChainState {
             };
         }
 
-        let plan =
-            self.evaluate_rbf_bump_policy(bump, new_txid, &conflicted_ids, snapshot)?;
+        let plan = self.evaluate_rbf_bump_policy(
+            bump,
+            new_txid,
+            new_wtxid,
+            &conflicted_ids,
+            snapshot,
+            None,
+        )?;
         let missing_or_bad_shrink = plan.first_shrink_err.is_some();
         if missing_or_bad_shrink {
             // Mirror `preflight_mempool_tx`: when this unauthorized bump was already superseded
@@ -3358,6 +3536,7 @@ impl ChainState {
                 .collect()
         };
         Ok(RbfBumpPreflight::NeedsVerify {
+            tip_hash: self.tip_hash(),
             spent_utxos: plan.spent_utxos,
             check_multisig_curves: !missing_or_bad_shrink,
             shrink_checks,
@@ -3403,9 +3582,25 @@ impl ChainState {
             check_multisig_curves && !any_shrink_failed,
         )?;
         Ok(PreverifiedRbfBump {
+            tip_hash: None,
             tx: Some(pv_tx),
             shrink_proofs: verified_shrinks,
         })
+    }
+
+    /// Tip-bound variant of [`Self::verify_preverified_rbf_bump`] binding `tip_hash` into the
+    /// returned [`PreverifiedRbfBump`] so [`Self::add_rbf_bump_preverified`] runs with zero `redb`
+    /// I/O and zero SQIsign work under lock (returning [`ChainError::StalePreverified`] if the
+    /// active tip or mempool conflict set changed mid-flight).
+    pub fn verify_preverified_rbf_bump_for_tip(
+        bump: &TxBump,
+        tip_hash: Hash32,
+        spent_utxos: Vec<Utxo>,
+        check_multisig_curves: bool,
+        shrink_checks: Vec<(Hash32, TxAuth, Hash32)>,
+    ) -> Result<PreverifiedRbfBump, ChainError> {
+        Self::verify_preverified_rbf_bump(bump, spent_utxos, check_multisig_curves, shrink_checks)
+            .map(|pv| pv.with_tip_hash(tip_hash))
     }
 
     /// Cheap, read-only preflight for `MSG_DSPROOF` so SQIsign verification runs outside the lock.
@@ -3425,6 +3620,19 @@ impl ChainState {
         proof: &DoubleSpendProof,
         snapshot: Option<&UtxoSnapshot>,
     ) -> Result<Option<Vec<Utxo>>, ChainError> {
+        Ok(self
+            .preflight_dsproof_with_tip(proof, snapshot)?
+            .map(|(_tip, utxos)| utxos))
+    }
+
+    /// Snapshot-aware preflight for `MSG_DSPROOF` also returning the exact active `tip_hash`
+    /// against which `spent_utxos` were resolved so callers can bind [`PreverifiedTx`] via
+    /// [`Self::verify_preverified_tx_for_tip`] for zero-I/O commit.
+    pub fn preflight_dsproof_with_tip(
+        &self,
+        proof: &DoubleSpendProof,
+        snapshot: Option<&UtxoSnapshot>,
+    ) -> Result<Option<(Hash32, Vec<Utxo>)>, ChainError> {
         if self.has_active_dsproof_for(&proof.outpoint, &proof.original_txid) {
             return Ok(None);
         }
@@ -3480,7 +3688,7 @@ impl ChainState {
             snap_valid,
         )?;
         Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
-        Ok(Some(spent))
+        Ok(Some((self.tip_hash(), spent)))
     }
 
     /// Collect evictable lowest-fee-rate mempool entries (excluding `exclude_txids`) needed to make
@@ -3551,28 +3759,35 @@ impl ChainState {
         if Self::tx_encoded_len(conflicting_tx) > MAX_TX_SIZE {
             return Ok(());
         }
-        if let Ok((_fee, spent)) =
-            self.check_tx_without_sigs_in_store(conflicting_tx, next_height, None)
-        {
-            Self::check_mempool_sig_hints(conflicting_tx)?;
-            let wtxid = conflicting_tx.wtxid();
-            let already_ok = preverified.is_some_and(|pv| {
-                pv.wtxid == wtxid && pv.spent_utxos.as_slice() == spent.as_slice()
-            });
-            if !already_ok {
-                Self::verify_tx_sigs(conflicting_tx, &spent)?;
+        let wtxid = conflicting_tx.wtxid();
+        let spent = if let Some(pv) = preverified {
+            // Preverified path: never perform redb I/O or SQIsign verification under lock.
+            match self.resolve_preverified_tx_utxos(conflicting_tx, wtxid, next_height, Some(pv)) {
+                Ok((_fee, spent)) => spent,
+                Err(ChainError::StalePreverified) => return Err(ChainError::StalePreverified),
+                Err(_) => return Ok(()),
             }
-            for (conflict_op, original_txid) in missing {
-                self.record_dsproof(
-                    DoubleSpendProof {
-                        outpoint: conflict_op,
-                        original_txid,
-                        conflicting_tx: conflicting_tx.clone(),
-                    },
-                    spent.clone(),
-                    true,
-                );
+        } else {
+            match self.check_tx_without_sigs_in_store(conflicting_tx, next_height, None) {
+                Ok((_fee, spent)) => {
+                    Self::check_mempool_sig_hints(conflicting_tx)?;
+                    Self::verify_tx_sigs(conflicting_tx, &spent)?;
+                    spent
+                }
+                Err(_) => return Ok(()),
             }
+        };
+        Self::check_mempool_sig_hints(conflicting_tx)?;
+        for (conflict_op, original_txid) in missing {
+            self.record_dsproof(
+                DoubleSpendProof {
+                    outpoint: conflict_op,
+                    original_txid,
+                    conflicting_tx: conflicting_tx.clone(),
+                },
+                spent.clone(),
+                true,
+            );
         }
         Ok(())
     }
@@ -3582,7 +3797,8 @@ impl ChainState {
     /// carries valid spend signatures.
     ///
     /// Propagates signature / hint-policy failures so forged `TxBump` spend signatures are penalized
-    /// rather than silently swallowed behind a benign shrink-proof error.
+    /// rather than silently swallowed behind a benign shrink-proof error. When `preverified` is
+    /// `Some`, never runs SQIsign verification under lock (returning `StalePreverified` on mismatch).
     fn maybe_record_checked_conflict_dsproofs(
         &mut self,
         conflicts: &[(OutPoint, Hash32)],
@@ -3600,9 +3816,11 @@ impl ChainState {
         }
         Self::check_mempool_sig_hints(conflicting_tx)?;
         let wtxid = conflicting_tx.wtxid();
-        let already_ok = preverified
-            .is_some_and(|pv| pv.wtxid == wtxid && pv.spent_utxos.as_slice() == spent_utxos);
-        if !already_ok {
+        if let Some(pv) = preverified {
+            if pv.wtxid != wtxid || pv.spent_utxos.as_slice() != spent_utxos {
+                return Err(ChainError::StalePreverified);
+            }
+        } else {
             Self::verify_tx_sigs(conflicting_tx, spent_utxos)?;
         }
         for (conflict_op, original_txid) in missing {
@@ -3634,8 +3852,12 @@ impl ChainState {
         self.add_to_mempool_preverified(tx, None)
     }
 
-    /// Submit a transaction to the local mempool, reusing an optional off-lock [`PreverifiedTx`]
-    /// when `wtxid` and resolved `spent_utxos` still match the active UTXO set.
+    /// Submit a transaction to the local mempool, reusing an optional off-lock [`PreverifiedTx`].
+    ///
+    /// When `preverified` is `Some(pv)` with `pv.tip_hash == Some(self.tip_hash())`, validates
+    /// entirely in memory with ZERO `redb` I/O and ZERO SQIsign verification under lock.
+    /// Returns `Err(ChainError::StalePreverified)` if the active tip or mempool state changed
+    /// since off-lock verification so the caller can retry off-lock.
     pub fn add_to_mempool_preverified(
         &mut self,
         tx: Transaction,
@@ -3643,6 +3865,16 @@ impl ChainState {
     ) -> Result<(Hash32, u64), ChainError> {
         let txid = tx.txid();
         let wtxid = tx.wtxid();
+        if let Some(ref pv) = preverified {
+            if let Some(pv_tip) = pv.tip_hash {
+                if pv_tip != self.tip_hash() {
+                    return Err(ChainError::StalePreverified);
+                }
+            }
+            if pv.wtxid != wtxid || pv.spent_utxos.len() != tx.inputs.len() {
+                return Err(ChainError::StalePreverified);
+            }
+        }
         if let Some(existing) = self.mempool.get(&txid) {
             if existing.tx == tx || existing.verified_alt_wtxids.contains(&wtxid) {
                 return Ok((txid, existing.fee));
@@ -3657,12 +3889,14 @@ impl ChainState {
             // the verified alternate `wtxid` (capped at MAX_ALT_AUTH_RECHECKS_PER_TX).
             let existing_fee = existing.fee;
             let next_height = self.height() + 1;
-            let (_fee, spent) = self.check_tx_without_sigs_in_store(&tx, next_height, None)?;
+            let (_fee, spent) = self.resolve_preverified_tx_utxos(
+                &tx,
+                wtxid,
+                next_height,
+                preverified.as_ref(),
+            )?;
             Self::check_mempool_sig_hints(&tx)?;
-            let already_ok = preverified
-                .as_ref()
-                .is_some_and(|pv| pv.wtxid == wtxid && pv.spent_utxos == spent);
-            if !already_ok {
+            if preverified.is_none() {
                 Self::verify_tx_sigs(&tx, &spent)?;
             }
             if let Some(entry) = self.mempool.get_mut(&txid) {
@@ -3703,7 +3937,8 @@ impl ChainState {
         // Cheap consensus structural/UTXO checks first (so consensus-invalid 0-grain/malformed
         // txs report consensus errors rather than benign dust-floor policy errors), then relay
         // dust & fee checks; expensive SQIsign verification runs only after the tx fits in mempool.
-        let (fee, spent_utxos) = self.check_tx_without_sigs_in_store(&tx, next_height, None)?;
+        let (fee, spent_utxos) =
+            self.resolve_preverified_tx_utxos(&tx, wtxid, next_height, preverified.as_ref())?;
         Self::check_mempool_policy(&tx)?;
 
         // Enforce minimum relay fee rate (anti-spam / mempool DoS protection).
@@ -3716,18 +3951,20 @@ impl ChainState {
         let to_evict = self.plan_mempool_evictions(size, fee, self.mempool_bytes, &empty_excl)?;
 
         Self::check_mempool_sig_hints(&tx)?;
-        let pv_matches = preverified
-            .as_ref()
-            .filter(|pv| pv.wtxid == wtxid && pv.spent_utxos == spent_utxos);
-        if !pv_matches.is_some_and(|pv| pv.multisig_curves_checked) {
+        if let Some(ref pv) = preverified {
+            // Never run SQIsign multisig curve checks or signature verification under lock on the
+            // preverified path; if conflicts vanished between preflight and commit leaving curves
+            // unchecked, ask caller to retry off-lock.
+            if !pv.multisig_curves_checked {
+                return Err(ChainError::StalePreverified);
+            }
+        } else {
             if let Err(e) = Self::check_mempool_multisig_pubkeys(&tx) {
                 if let ChainError::InvalidTx(ref msg) = e {
                     self.record_rejected_nonstandard(wtxid, msg);
                 }
                 return Err(e);
             }
-        }
-        if pv_matches.is_none() {
             Self::verify_tx_sigs(&tx, &spent_utxos)?;
         }
 
@@ -3783,7 +4020,12 @@ impl ChainState {
     }
 
     /// Submit an Ownership-Proven FSS-RBF fee bump, reusing optional off-lock SQIsign
-    /// verification results from [`Self::verify_preverified_rbf_bump`].
+    /// verification results from [`Self::verify_preverified_rbf_bump_for_tip`] (or
+    /// [`Self::verify_preverified_rbf_bump`]).
+    ///
+    /// When `preverified` is `Some(pv)` with `pv.tip_hash == Some(self.tip_hash())`, validates
+    /// entirely in memory with ZERO `redb` I/O and ZERO SQIsign verification under lock, returning
+    /// `Err(ChainError::StalePreverified)` if the active tip or conflicted mempool set changed.
     pub fn add_rbf_bump_preverified(
         &mut self,
         bump: TxBump,
@@ -3798,6 +4040,24 @@ impl ChainState {
 
         let new_txid = bump.tx.txid();
         let new_wtxid = bump.tx.wtxid();
+        if let Some(ref pv) = preverified {
+            if let Some(pv_tip) = pv.tip_hash {
+                if pv_tip != self.tip_hash() {
+                    return Err(ChainError::StalePreverified);
+                }
+            }
+            let Some(ref pv_tx) = pv.tx else {
+                return Err(ChainError::StalePreverified);
+            };
+            if let Some(tx_tip) = pv_tx.tip_hash {
+                if tx_tip != self.tip_hash() {
+                    return Err(ChainError::StalePreverified);
+                }
+            }
+            if pv_tx.wtxid != new_wtxid || pv_tx.spent_utxos.len() != bump.tx.inputs.len() {
+                return Err(ChainError::StalePreverified);
+            }
+        }
         let preverified_tx = preverified.as_ref().and_then(|p| p.tx.as_ref());
         if let Some(existing) = self.mempool.get(&new_txid) {
             if existing.tx == bump.tx || existing.verified_alt_wtxids.contains(&new_wtxid) {
@@ -3810,12 +4070,14 @@ impl ChainState {
             }
             let existing_fee = existing.fee;
             let next_height = self.height() + 1;
-            let (_fee, spent) =
-                self.check_tx_without_sigs_in_store(&bump.tx, next_height, None)?;
+            let (_fee, spent) = self.resolve_preverified_tx_utxos(
+                &bump.tx,
+                new_wtxid,
+                next_height,
+                preverified_tx,
+            )?;
             Self::check_mempool_sig_hints(&bump.tx)?;
-            let already_ok =
-                preverified_tx.is_some_and(|pv| pv.wtxid == new_wtxid && pv.spent_utxos == spent);
-            if !already_ok {
+            if preverified_tx.is_none() {
                 Self::verify_tx_sigs(&bump.tx, &spent)?;
             }
             if let Some(entry) = self.mempool.get_mut(&new_txid) {
@@ -3855,7 +4117,14 @@ impl ChainState {
             proofs_to_verify,
             first_shrink_err,
             unauthorized_old_ids,
-        } = self.evaluate_rbf_bump_policy(&bump, new_txid, &conflicted_ids, None)?;
+        } = self.evaluate_rbf_bump_policy(
+            &bump,
+            new_txid,
+            new_wtxid,
+            &conflicted_ids,
+            None,
+            preverified_tx,
+        )?;
         if let Some(err) = first_shrink_err {
             // Unauthorized output modification attempt: record 0-conf DSProofs for ALL affected
             // conflicted outpoints if the spend signatures on `bump.tx` are actually valid!
@@ -3882,21 +4151,23 @@ impl ChainState {
             self.plan_mempool_evictions(size, fee, bytes_after_conflicts, &conflicted_set)?;
 
         // 4. Run expensive SQIsign verifications (shrink proofs + replacement tx spend auth),
-        //    reusing off-lock preverified outcomes when available.
+        //    reusing off-lock preverified outcomes when available and never running SQIsign under
+        //    lock when `preverified` was supplied.
         let mut first_sig_err: Option<ChainError> = None;
         let mut failed_sig_old_ids: HashSet<Hash32> = HashSet::new();
         for (proof, digest) in proofs_to_verify {
-            let cached = preverified.as_ref().and_then(|pv| {
-                pv.shrink_proofs.iter().find(|sp| {
+            let verify_res = if let Some(ref pv) = preverified {
+                match pv.shrink_proofs.iter().find(|sp| {
                     sp.old_txid == proof.old_txid && sp.digest == digest && sp.auth == proof.auth
-                })
-            });
-            let verify_res = match cached {
-                Some(sp) => match &sp.result {
-                    Ok(()) => Ok(()),
-                    Err(msg) => Err(ChainError::InvalidTx(msg.clone())),
-                },
-                None => Self::verify_single_auth(&proof.auth, &digest),
+                }) {
+                    Some(sp) => match &sp.result {
+                        Ok(()) => Ok(()),
+                        Err(msg) => Err(ChainError::InvalidTx(msg.clone())),
+                    },
+                    None => return Err(ChainError::StalePreverified),
+                }
+            } else {
+                Self::verify_single_auth(&proof.auth, &digest)
             };
             if let Err(e) = verify_res {
                 failed_sig_old_ids.insert(proof.old_txid);
@@ -3924,17 +4195,17 @@ impl ChainState {
             return Err(err);
         }
         Self::check_mempool_sig_hints(&bump.tx)?;
-        let pv_tx_matches =
-            preverified_tx.filter(|pv| pv.wtxid == new_wtxid && pv.spent_utxos == spent_utxos);
-        if !pv_tx_matches.is_some_and(|pv| pv.multisig_curves_checked) {
+        if let Some(pv_tx) = preverified_tx {
+            if !pv_tx.multisig_curves_checked {
+                return Err(ChainError::StalePreverified);
+            }
+        } else {
             if let Err(e) = Self::check_mempool_multisig_pubkeys(&bump.tx) {
                 if let ChainError::InvalidTx(ref msg) = e {
                     self.record_rejected_nonstandard(new_wtxid, msg);
                 }
                 return Err(e);
             }
-        }
-        if pv_tx_matches.is_none() {
             Self::verify_tx_sigs(&bump.tx, &spent_utxos)?;
         }
 
@@ -3985,7 +4256,9 @@ impl ChainState {
     }
 
     /// Validate and store an incoming P2P 0-conf `DoubleSpendProof`, reusing an optional off-lock
-    /// [`PreverifiedTx`] when `wtxid` and resolved `spent_utxos` still match.
+    /// [`PreverifiedTx`]. When `preverified` is `Some(pv)` with `pv.tip_hash == Some(self.tip_hash())`,
+    /// performs ZERO `redb` I/O and ZERO SQIsign verification under lock (returning
+    /// `Err(ChainError::StalePreverified)` if the active tip changed mid-flight).
     pub fn add_dsproof_preverified(
         &mut self,
         proof: DoubleSpendProof,
@@ -4021,21 +4294,31 @@ impl ChainState {
         if self.rbf_superseded.contains(&conflicting_txid) {
             return Ok(false);
         }
-        // Outpoint must still be live in the active UTXO set (otherwise already confirmed/resolved).
-        if self.store.get_utxo(&proof.outpoint)?.is_none() {
-            return Ok(false);
-        }
-        let next_height = self.height() + 1;
-        let (_fee, spent) =
-            self.check_tx_without_sigs_in_store(&proof.conflicting_tx, next_height, None)?;
-        Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
         let wtxid = proof.conflicting_tx.wtxid();
-        let already_ok = preverified
-            .as_ref()
-            .is_some_and(|pv| pv.wtxid == wtxid && pv.spent_utxos == spent);
-        if !already_ok {
+        let next_height = self.height() + 1;
+        let spent = if let Some(ref pv) = preverified {
+            // Preverified path: verify tip match and check in memory with ZERO redb I/O and ZERO
+            // SQIsign under lock. Because `proof.outpoint` is in `conflicting_tx.inputs` and `pv`
+            // was resolved at `self.tip_hash()`, `pv.spent_utxos` proves `proof.outpoint` is live.
+            let (_fee, spent) = self.resolve_preverified_tx_utxos(
+                &proof.conflicting_tx,
+                wtxid,
+                next_height,
+                Some(pv),
+            )?;
+            Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
+            spent
+        } else {
+            // Outpoint must still be live in the active UTXO set (otherwise already confirmed/resolved).
+            if self.store.get_utxo(&proof.outpoint)?.is_none() {
+                return Ok(false);
+            }
+            let (_fee, spent) =
+                self.check_tx_without_sigs_in_store(&proof.conflicting_tx, next_height, None)?;
+            Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
             Self::verify_tx_sigs(&proof.conflicting_tx, &spent)?;
-        }
+            spent
+        };
         Ok(self.record_dsproof(proof, spent, false))
     }
 
@@ -6441,15 +6724,42 @@ mod tests {
             .preflight_mempool_tx_with_snapshot(&tx, Some(&snap))
             .unwrap();
         let MempoolTxPreflight::NeedsVerify {
+            tip_hash: pre_tip,
             spent_utxos,
             check_multisig_curves,
         } = pre
         else {
             panic!("expected NeedsVerify");
         };
+        assert_eq!(pre_tip, chain.tip_hash());
         assert_eq!(spent_utxos.len(), 1);
-        let pv = ChainState::verify_preverified_tx(&tx, spent_utxos, check_multisig_curves)
-            .unwrap();
+        let pv = ChainState::verify_preverified_tx_for_tip(
+            &tx,
+            pre_tip,
+            spent_utxos.clone(),
+            check_multisig_curves,
+        )
+        .unwrap();
+        assert_eq!(pv.tip_hash(), Some(pre_tip));
+
+        // Stale PreverifiedTx (wrong tip_hash) MUST fail with StalePreverified instead of doing
+        // redb I/O or SQIsign under lock.
+        let mut bad_tip = pre_tip;
+        bad_tip[0] ^= 0xff;
+        let stale_pv = pv.clone().with_tip_hash(bad_tip);
+        assert!(matches!(
+            chain.add_to_mempool_preverified(tx.clone(), Some(stale_pv)),
+            Err(ChainError::StalePreverified)
+        ));
+
+        // PreverifiedTx with multisig_curves_checked=false on a non-conflict admission MUST
+        // return StalePreverified rather than running multisig curve checks under lock.
+        let unchecked_curves_pv =
+            ChainState::verify_preverified_tx_for_tip(&tx, pre_tip, spent_utxos, false).unwrap();
+        assert!(matches!(
+            chain.add_to_mempool_preverified(tx.clone(), Some(unchecked_curves_pv)),
+            Err(ChainError::StalePreverified)
+        ));
 
         // Stale snapshot (mismatched tip_hash) still succeeds via fallback.
         let mut stale_snap = snap;
@@ -6580,6 +6890,7 @@ mod tests {
         };
         let rbf_pre = chain.preflight_rbf_bump(&bump).unwrap();
         let RbfBumpPreflight::NeedsVerify {
+            tip_hash: rbf_tip,
             spent_utxos: rbf_spent,
             check_multisig_curves: rbf_check_ms,
             shrink_checks,
@@ -6587,13 +6898,25 @@ mod tests {
         else {
             panic!("expected NeedsVerify for RBF bump");
         };
-        let pv_rbf = ChainState::verify_preverified_rbf_bump(
+        assert_eq!(rbf_tip, chain.tip_hash());
+        let pv_rbf = ChainState::verify_preverified_rbf_bump_for_tip(
             &bump,
+            rbf_tip,
             rbf_spent,
             rbf_check_ms,
             shrink_checks,
         )
         .unwrap();
+        // Stale PreverifiedRbfBump (wrong tip_hash) MUST fail with StalePreverified.
+        let mut wrong_rbf_tip = rbf_tip;
+        wrong_rbf_tip[0] ^= 0xAA;
+        assert!(matches!(
+            chain.add_rbf_bump_preverified(
+                bump.clone(),
+                Some(pv_rbf.clone().with_tip_hash(wrong_rbf_tip))
+            ),
+            Err(ChainError::StalePreverified)
+        ));
         let (accepted_id, _, replaced) =
             chain.add_rbf_bump_preverified(bump, Some(pv_rbf)).unwrap();
         assert_eq!(accepted_id, bump_id);
@@ -6854,5 +7177,176 @@ mod tests {
             chain.has_cached_nonstandard_multisig(&hot_utxo),
             "frequently replayed invalid multisig addr must not be cycled out by FIFO flooding"
         );
+    }
+
+    #[test]
+    fn h2_preverified_dsproof_and_conflict_paths_reject_stale_tip() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x44; 32];
+        let carol_hash = [0x55; 32];
+
+        for _ in 0..4 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+
+        let orig = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        let orig_id = orig.txid();
+        let conflict = alice
+            .build_and_sign_tx(&[utxos[0].clone()], carol_hash, 40_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(orig).unwrap();
+
+        // 1. Preverified DSProof submission: stale tip -> StalePreverified; matching tip -> Ok(true).
+        let proof = DoubleSpendProof {
+            outpoint: utxos[0].0,
+            original_txid: orig_id,
+            conflicting_tx: conflict.clone(),
+        };
+        let handle = chain.read_handle();
+        let snap = handle.resolve_utxos_snapshot(&conflict.inputs).unwrap();
+        let (tip_hash, spent) = chain
+            .preflight_dsproof_with_tip(&proof, Some(&snap))
+            .unwrap()
+            .expect("expected Some((tip_hash, spent))");
+        assert_eq!(tip_hash, chain.tip_hash());
+        let pv = ChainState::verify_preverified_tx_for_tip(&conflict, tip_hash, spent, false)
+            .unwrap();
+
+        let mut wrong_tip = tip_hash;
+        wrong_tip[0] ^= 0x55;
+        assert!(matches!(
+            chain.add_dsproof_preverified(proof.clone(), Some(pv.clone().with_tip_hash(wrong_tip))),
+            Err(ChainError::StalePreverified)
+        ));
+        assert!(chain.dsproofs().is_empty());
+
+        assert!(chain.add_dsproof_preverified(proof, Some(pv)).unwrap());
+        assert!(chain.has_dsproof_for_tx(&orig_id));
+
+        // 2. Conflict path on add_to_mempool_preverified: stale tip -> StalePreverified.
+        let orig2 = alice
+            .build_and_sign_tx(&[utxos[1].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        let orig2_id = orig2.txid();
+        let conflict2 = alice
+            .build_and_sign_tx(&[utxos[1].clone()], carol_hash, 40_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(orig2).unwrap();
+
+        let snap2 = handle.resolve_utxos_snapshot(&conflict2.inputs).unwrap();
+        let MempoolTxPreflight::NeedsVerify {
+            tip_hash: tip2,
+            spent_utxos: spent2,
+            check_multisig_curves: ms2,
+        } = chain
+            .preflight_mempool_tx_with_snapshot(&conflict2, Some(&snap2))
+            .unwrap()
+        else {
+            panic!("expected NeedsVerify for conflict2");
+        };
+        let pv2 = ChainState::verify_preverified_tx_for_tip(&conflict2, tip2, spent2, ms2).unwrap();
+        assert!(matches!(
+            chain.add_to_mempool_preverified(
+                conflict2.clone(),
+                Some(pv2.clone().with_tip_hash(wrong_tip))
+            ),
+            Err(ChainError::StalePreverified)
+        ));
+        assert!(!chain.has_dsproof_for_tx(&orig2_id));
+
+        let res = chain.add_to_mempool_preverified(conflict2, Some(pv2));
+        assert!(matches!(res, Err(ChainError::InvalidTx(ref m)) if m.contains("double-spend")));
+        assert!(chain.has_dsproof_for_tx(&orig2_id));
+    }
+
+    #[test]
+    fn m6_chain_read_handle_blocks_prevouts_and_paged_mempool_history() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x44; 32];
+        let carol_hash = [0x55; 32];
+        let dave_hash = [0x66; 32];
+
+        for _ in 0..5 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+
+        // Confirm a spend tx in block 6 so block 6 has BlockUndo prevouts.
+        let confirmed_tx = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(confirmed_tx).unwrap();
+        let (b6, h6, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        assert_eq!(h6, 6);
+
+        // Lock-free ChainReadHandle resolves tip metadata and blocks + prevouts without locking ChainState.
+        let handle = chain.read_handle();
+        let tip_snap = handle.tip_snapshot().unwrap();
+        assert_eq!(tip_snap.tip_height, 6);
+        assert_eq!(tip_snap.tip_hash, chain.tip_hash());
+        assert_eq!(tip_snap.pruned_below_height, 0);
+        assert_eq!(handle.tip_hash().unwrap(), chain.tip_hash());
+        assert_eq!(handle.pruned_below_height().unwrap(), 0);
+
+        let (batch_tip, batch) = handle.read_blocks_with_prevouts_batch(4, 6).unwrap();
+        assert_eq!(batch_tip, chain.tip_hash());
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].0, 6);
+        assert_eq!(batch[1].0, 5);
+        assert_eq!(batch[2].0, 4);
+        assert_eq!(batch[0].1, b6);
+        assert_eq!(batch[0].2, chain.resolve_block_prevouts(&b6));
+        assert!(batch[1].2.is_empty());
+
+        // Add 3 mempool txs touching alice_hash and verify mempool_address_history_page pagination.
+        let tx_a = alice
+            .build_and_sign_tx(&[utxos[1].clone()], bob_hash, 30_000_000, 100_000)
+            .unwrap();
+        let tx_b = alice
+            .build_and_sign_tx(&[utxos[2].clone()], carol_hash, 30_000_000, 150_000)
+            .unwrap();
+        let tx_c = alice
+            .build_and_sign_tx(&[utxos[3].clone()], dave_hash, 30_000_000, 200_000)
+            .unwrap();
+        let mut expected_ids = [tx_a.txid(), tx_b.txid(), tx_c.txid()];
+        expected_ids.sort_unstable();
+        chain.add_to_mempool(tx_a).unwrap();
+        chain.add_to_mempool(tx_b).unwrap();
+        chain.add_to_mempool(tx_c).unwrap();
+
+        let mut wanted = HashSet::new();
+        wanted.insert(alice_hash);
+
+        let (total1, page1) = chain.mempool_address_history_page(&wanted, 0, 2);
+        assert_eq!(total1, 3);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].tx.txid(), expected_ids[0]);
+        assert_eq!(page1[1].tx.txid(), expected_ids[1]);
+
+        let (total2, page2) = chain.mempool_address_history_page(&wanted, 2, 2);
+        assert_eq!(total2, 3);
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].tx.txid(), expected_ids[2]);
+
+        let (total3, page3) = chain.mempool_address_history_page(&wanted, 5, 2);
+        assert_eq!(total3, 3);
+        assert!(page3.is_empty());
+
+        let (total4, page4) = chain.mempool_address_history_page(&wanted, 0, 0);
+        assert_eq!(total4, 3);
+        assert!(page4.is_empty());
     }
 }

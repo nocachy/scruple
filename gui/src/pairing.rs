@@ -28,8 +28,9 @@ use scruple::multisig_qr::{
 use scruple::params::Network;
 
 const MAX_HEADER_BYTES: usize = 2048;
-/// Bounded body cap for `POST /pair` (supports v2/v3 rotating keypool responses up to ~15,000 keys).
-const MAX_BODY_BYTES: usize = 2_000_000;
+/// Bounded body cap for `POST /pair` (exceeds `MAX_XSLMS_RESPONSE_CHARS` = 2,400,000 so
+/// valid max-pool ~20k-key rotating responses are accepted cleanly without 413 rejections).
+const MAX_BODY_BYTES: usize = 2_500_000;
 /// Cap on non-200 HTTP error body reads from a remote peer.
 const MAX_ERROR_BODY_BYTES: usize = 1024;
 /// Maximum sanitized printable-ASCII characters reflected in UI error messages from remote HTTP peers.
@@ -873,7 +874,8 @@ fn handle_pair_connection_with_timeout(
         }
     };
 
-    if let Err(e) = resp.verify_for_session(expected_network, expected_session_id, initiator_pubkey)
+    if let Err(e) =
+        resp.verify_for_session_compat(expected_network, expected_session_id, initiator_pubkey)
     {
         let _ = write_http_response(stream, 400, "Bad Request", "verification failed");
         return Err(format!("phone pairing verification failed: {e}"));
@@ -1769,6 +1771,9 @@ mod tests {
 
     #[test]
     fn l4_per_ip_rate_limiter_isolates_abusive_peer_and_concurrent_stalled_peer_does_not_block() {
+        // 0. Ensure LAN POST /pair body cap covers the maximum encoded xslms1:r: response size.
+        const _: () = assert!(MAX_BODY_BYTES >= scruple::multisig_qr::MAX_XSLMS_RESPONSE_CHARS);
+
         // 1. Unit-test PerIpRateLimiter isolation: abusive peer A gets PeerLimited without
         //    burning global budget or blocking legitimate peer B.
         let mut limiter = PerIpRateLimiter::new(4, 10, 64, None);

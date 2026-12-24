@@ -191,11 +191,26 @@ pub struct ChainStore {
 }
 
 /// Lightweight, cloneable read-only handle into the underlying `redb::Database` so callers
-/// (such as P2P workers) can resolve transaction input UTXOs in a single MVCC read transaction
-/// completely outside the global `ChainState` lock.
+/// (such as P2P and RPC workers) can perform consistent MVCC read-only snapshots (UTXOs, tip
+/// metadata, and blocks + undo prevouts) completely outside the global `ChainState` lock.
 #[derive(Clone)]
-pub struct UtxoReadHandle {
+pub struct ChainReadHandle {
     db: Arc<Database>,
+}
+
+/// Backwards-compatible alias for [`ChainReadHandle`].
+pub type UtxoReadHandle = ChainReadHandle;
+
+/// Single active-chain block paired with its resolved spent prevouts, returned by
+/// [`ChainReadHandle::read_blocks_with_prevouts_batch`].
+pub type BlockWithPrevouts = (u64, Block, HashMap<OutPoint, Output>);
+
+/// Consistent tip & pruning metadata captured inside a single lock-free `redb` read transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainTipSnapshot {
+    pub tip_height: u64,
+    pub tip_hash: Hash32,
+    pub pruned_below_height: u64,
 }
 
 /// Consistent MVCC UTXO snapshot captured outside the `ChainState` lock alongside the active
@@ -207,7 +222,59 @@ pub struct UtxoSnapshot {
     pub utxos: Vec<Option<Utxo>>,
 }
 
-impl UtxoReadHandle {
+impl ChainReadHandle {
+    /// Read `(tip_height, tip_hash, pruned_below_height)` in a single lock-free `redb` read txn.
+    pub fn tip_snapshot(&self) -> Result<ChainTipSnapshot, StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        let tip_hash = decode_hash32(
+            meta_tbl
+                .get(META_TIP_HASH)?
+                .ok_or_else(|| StorageError::Corrupt("missing tip_hash".into()))?
+                .value(),
+            META_TIP_HASH,
+        )?;
+        let tip_height = decode_u64(
+            meta_tbl
+                .get(META_TIP_HEIGHT)?
+                .ok_or_else(|| StorageError::Corrupt("missing tip_height".into()))?
+                .value(),
+            META_TIP_HEIGHT,
+        )?;
+        let pruned_below_height = match meta_tbl.get(META_PRUNED_BELOW_HEIGHT)? {
+            Some(g) => decode_u64(g.value(), META_PRUNED_BELOW_HEIGHT)?,
+            None => 0,
+        };
+        Ok(ChainTipSnapshot {
+            tip_height,
+            tip_hash,
+            pruned_below_height,
+        })
+    }
+
+    /// Read the active `tip_hash` in a single lock-free `redb` read transaction.
+    pub fn tip_hash(&self) -> Result<Hash32, StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        decode_hash32(
+            meta_tbl
+                .get(META_TIP_HASH)?
+                .ok_or_else(|| StorageError::Corrupt("missing tip_hash".into()))?
+                .value(),
+            META_TIP_HASH,
+        )
+    }
+
+    /// Read `pruned_below_height` in a single lock-free `redb` read transaction.
+    pub fn pruned_below_height(&self) -> Result<u64, StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        match meta_tbl.get(META_PRUNED_BELOW_HEIGHT)? {
+            Some(g) => decode_u64(g.value(), META_PRUNED_BELOW_HEIGHT),
+            None => Ok(0),
+        }
+    }
+
     /// Resolve `ops` alongside `(tip_hash, tip_height)` inside ONE consistent `redb` read
     /// transaction (zero `ChainState` lock held). Short-circuits on the first missing UTXO
     /// (padding remaining entries with `None`) to avoid wasted B-tree lookups on invalid inputs.
@@ -253,6 +320,103 @@ impl UtxoReadHandle {
             utxos,
         })
     }
+
+    /// Read active-chain blocks across `low_height..=high_height` (ordered newest-to-oldest)
+    /// together with each multi-tx block's resolved spent prevouts (from `UNDO_TABLE` with
+    /// `ACTIVE_HEIGHT_TABLE`/`BLOCKS_TABLE` fallback), completely outside the `ChainState` lock
+    /// inside a single MVCC `redb::ReadTransaction`.
+    /// Returns `(snapshot_tip_hash, blocks_with_prevouts)`.
+    pub fn read_blocks_with_prevouts_batch(
+        &self,
+        low_height: u64,
+        high_height: u64,
+    ) -> Result<(Hash32, Vec<BlockWithPrevouts>), StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        let tip_hash = decode_hash32(
+            meta_tbl
+                .get(META_TIP_HASH)?
+                .ok_or_else(|| StorageError::Corrupt("missing tip_hash".into()))?
+                .value(),
+            META_TIP_HASH,
+        )?;
+        if low_height > high_height {
+            return Ok((tip_hash, Vec::new()));
+        }
+
+        let active_tbl = r.open_table(ACTIVE_HEIGHT_TABLE)?;
+        let blk_tbl = r.open_table(BLOCKS_TABLE)?;
+        let undo_tbl = r.open_table(UNDO_TABLE)?;
+
+        let cap = high_height
+            .saturating_sub(low_height)
+            .saturating_add(1)
+            .min(256) as usize;
+        let mut out: Vec<BlockWithPrevouts> = Vec::with_capacity(cap);
+        let mut ancestor_blocks: HashMap<u64, Option<Block>> = HashMap::new();
+
+        for height in (low_height..=high_height).rev() {
+            let Some(hash_guard) = active_tbl.get(height)? else {
+                continue;
+            };
+            let hash = *hash_guard.value();
+            let Some(raw_guard) = blk_tbl.get(&hash)? else {
+                continue;
+            };
+            let block = Block::from_bytes(raw_guard.value()).map_err(|e| {
+                StorageError::Corrupt(format!("block decode at height {height}: {e}"))
+            })?;
+
+            let mut prevouts = HashMap::new();
+            if block.transactions.len() > 1 {
+                if let Some(undo_guard) = undo_tbl.get(&hash)? {
+                    let undo = decode_undo(undo_guard.value())?;
+                    prevouts.reserve(undo.spent.len());
+                    for (op, utxo) in undo.spent {
+                        prevouts.insert(op, utxo.output);
+                    }
+                }
+                for tx in &block.transactions {
+                    if tx.is_coinbase() {
+                        continue;
+                    }
+                    for op in &tx.inputs {
+                        if prevouts.contains_key(op) {
+                            continue;
+                        }
+                        let anc_blk = match ancestor_blocks.entry(op.height) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let loaded = if let Some(ah) = active_tbl.get(op.height)? {
+                                    if let Some(raw) = blk_tbl.get(ah.value())? {
+                                        Block::from_bytes(raw.value()).ok()
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                e.insert(loaded)
+                            }
+                        };
+                        if let Some(prev_blk) = anc_blk.as_ref() {
+                            if let Some(prev_tx) = prev_blk.transactions.get(op.tx_index as usize) {
+                                if let Some(prev_out) =
+                                    prev_tx.outputs.get(op.out_index as usize)
+                                {
+                                    prevouts.insert(*op, prev_out.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            out.push((height, block, prevouts));
+        }
+
+        Ok((tip_hash, out))
+    }
 }
 
 impl ChainStore {
@@ -285,11 +449,16 @@ impl ChainStore {
     }
 
     /// Clone a lightweight read-only handle into the underlying `redb::Database` for lock-free
-    /// MVCC UTXO snapshot lookups outside the `ChainState` mutex.
-    pub fn utxo_read_handle(&self) -> UtxoReadHandle {
-        UtxoReadHandle {
+    /// MVCC snapshot reads (UTXOs, tip metadata, blocks + prevouts) outside the `ChainState` mutex.
+    pub fn read_handle(&self) -> ChainReadHandle {
+        ChainReadHandle {
             db: Arc::clone(&self.db),
         }
+    }
+
+    /// Backwards-compatible alias for [`Self::read_handle`].
+    pub fn utxo_read_handle(&self) -> UtxoReadHandle {
+        self.read_handle()
     }
 
     fn create_tables(&self) -> Result<(), StorageError> {

@@ -299,7 +299,10 @@ pub const MAX_WALLET_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum accepted byte size of a `.scruple-vault.json` backup file loaded from disk (32 MiB).
 pub const MAX_VAULT_BACKUP_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum accepted key-record count in a single wallet file (guards against SQIsign validation DoS).
-pub const MAX_WALLET_KEYS: usize = 50_000;
+pub const MAX_WALLET_KEYS: usize = 4_096;
+/// Maximum aggregate SQIsign public keys across all cosigners (active pools + backup reserves)
+/// in a single multisig vault (matches `MAX_FINAL_VAULT_TOTAL_PUBKEYS` in `multisig_qr`).
+pub const MAX_VAULT_TOTAL_PUBKEYS: usize = 36_000;
 
 const REKEY_JOURNAL_VERSION: u32 = 1;
 const REKEY_JOURNAL_MAX_BYTES: u64 = 1024 * 1024;
@@ -621,8 +624,9 @@ pub(crate) fn cleanup_rekey_staging_and_journal(journal_path: &Path, journal: &R
         let _ = remove_file_and_sync_parent(&entry.staged_path);
     }
     for dir in &journal.staging_dirs {
-        // Only remove leftover files inside dedicated staging subdirs if cleaning up an aborted run.
-        let _ = fs::remove_dir(dir);
+        // Dedicated `.rekey-stage.*` subdirectories only: remove recursively on aborted staging
+        // so partial temporary files never leak orphan staging directories.
+        let _ = fs::remove_dir_all(dir);
     }
     let _ = remove_file_and_sync_parent(journal_path);
 }
@@ -1271,16 +1275,37 @@ impl Wallet {
             });
         }
 
-        // Pass 2 (cryptographic SQIsign checks): verify every secret key parses as a valid SQIsign
-        // Level 1 key matching `pubkey_hex`, and collect HD-indexed keys for deterministic check.
-        struct HdKeyCheck {
-            pos: usize,
-            index: u32,
-            pk: [u8; PK_LEN],
-            sk: Zeroizing<Vec<u8>>,
-        }
-        let mut hd_indexed: Vec<HdKeyCheck> = Vec::new();
-        for entry in parsed_keys {
+        // Pass 2 (cryptographic SQIsign checks, parallelized across cores):
+        // - For HD-indexed keys, derive directly from `master_seed_hex` and compare `(pk, sk)` in
+        //   one step (avoiding redundant `SigningKey::from_bytes` + `public_key()` re-computation
+        //   on every valid HD key, cutting load CPU in half while preserving exact corruption
+        //   diagnostics on mismatches).
+        // - For non-HD / legacy keys, verify `SigningKey::<Level1>::from_bytes` matches `pubkey_hex`.
+        let verify_one = |entry: &ParsedKeyCheck| -> Result<(), WalletError> {
+            if let (Some(seed), Some(idx)) = (master_seed.as_ref(), entry.index) {
+                let child_seed = Zeroizing::new(derive_child_seed(seed, idx));
+                let (derived_pk, derived_sk) = generate_keypair_from_seed(*child_seed);
+                if derived_pk == entry.pk && derived_sk.as_slice() == entry.sk.as_slice() {
+                    return Ok(());
+                }
+                // Mismatch: validate the stored secret key to emit the exact diagnostic.
+                let sk = SigningKey::<Level1>::from_bytes(&entry.sk).map_err(|_| {
+                    WalletError::Msg(format!(
+                        "corrupt wallet key[{}]: invalid SQIsign Level 1 secret key",
+                        entry.pos
+                    ))
+                })?;
+                if sk.public_key().to_bytes().as_slice() != entry.pk.as_slice() {
+                    return Err(WalletError::Msg(format!(
+                        "corrupt wallet key[{}]: secret_key_hex does not match pubkey_hex",
+                        entry.pos
+                    )));
+                }
+                return Err(WalletError::Msg(format!(
+                    "corrupt wallet key[{}]: cached HD key at index {} does not match master_seed_hex derivation",
+                    entry.pos, idx
+                )));
+            }
             let sk = SigningKey::<Level1>::from_bytes(&entry.sk).map_err(|_| {
                 WalletError::Msg(format!(
                     "corrupt wallet key[{}]: invalid SQIsign Level 1 secret key",
@@ -1293,68 +1318,45 @@ impl Wallet {
                     entry.pos
                 )));
             }
-            if master_seed.is_some() {
-                if let Some(idx) = entry.index {
-                    hd_indexed.push(HdKeyCheck {
-                        pos: entry.pos,
-                        index: idx,
-                        pk: entry.pk,
-                        sk: entry.sk,
+            Ok(())
+        };
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(parsed_keys.len())
+            .max(1);
+        if threads == 1 || parsed_keys.len() < 4 {
+            for entry in &parsed_keys {
+                verify_one(entry)?;
+            }
+        } else {
+            let chunk_size = parsed_keys.len().div_ceil(threads);
+            let first_err: std::sync::Mutex<Option<WalletError>> = std::sync::Mutex::new(None);
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for chunk in parsed_keys.chunks(chunk_size) {
+                    let first_err_ref = &first_err;
+                    let failed_ref = &failed;
+                    scope.spawn(move || {
+                        for entry in chunk {
+                            if failed_ref.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            if let Err(e) = verify_one(entry) {
+                                failed_ref.store(true, std::sync::atomic::Ordering::Release);
+                                let mut guard = first_err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                break;
+                            }
+                        }
                     });
                 }
-            }
-        }
-        // For HD wallets, verify every cached indexed key matches deterministic derivation from
-        // `master_seed_hex` (parallelized across cores so large wallets validate quickly).
-        if let Some(seed) = master_seed {
-            let verify_one = |entry: &HdKeyCheck| -> Result<(), WalletError> {
-                let child_seed = Zeroizing::new(derive_child_seed(&seed, entry.index));
-                let (derived_pk, derived_sk) = generate_keypair_from_seed(*child_seed);
-                if derived_pk != entry.pk || derived_sk.as_slice() != entry.sk.as_slice() {
-                    return Err(WalletError::Msg(format!(
-                        "corrupt wallet key[{}]: cached HD key at index {} does not match master_seed_hex derivation",
-                        entry.pos, entry.index
-                    )));
-                }
-                Ok(())
-            };
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(hd_indexed.len())
-                .max(1);
-            if threads == 1 || hd_indexed.len() < 4 {
-                for entry in &hd_indexed {
-                    verify_one(entry)?;
-                }
-            } else {
-                let chunk_size = hd_indexed.len().div_ceil(threads);
-                let first_err: std::sync::Mutex<Option<WalletError>> = std::sync::Mutex::new(None);
-                let failed = std::sync::atomic::AtomicBool::new(false);
-                std::thread::scope(|scope| {
-                    for chunk in hd_indexed.chunks(chunk_size) {
-                        let first_err_ref = &first_err;
-                        let failed_ref = &failed;
-                        scope.spawn(move || {
-                            for entry in chunk {
-                                if failed_ref.load(std::sync::atomic::Ordering::Acquire) {
-                                    break;
-                                }
-                                if let Err(e) = verify_one(entry) {
-                                    failed_ref.store(true, std::sync::atomic::Ordering::Release);
-                                    let mut guard = first_err_ref.lock().unwrap();
-                                    if guard.is_none() {
-                                        *guard = Some(e);
-                                    }
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
-                if let Some(e) = first_err.into_inner().unwrap() {
-                    return Err(e);
-                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
             }
         }
         if self.is_hd() {
@@ -5197,6 +5199,7 @@ impl MultisigVault {
                 "vault pool size {expected_pool_len} out of range 1..={MAX_VAULT_POOL_SIZE}"
             )));
         }
+        let mut total_pubkeys: usize = 0;
         for (_, _, pool, reserve) in &cosigners {
             if pool.len() != expected_pool_len {
                 return Err(WalletError::Msg(format!(
@@ -5204,12 +5207,19 @@ impl MultisigVault {
                     pool.len()
                 )));
             }
-            if let Some(res) = reserve {
-                if expected_pool_len + res.len() > MAX_VAULT_POOL_SIZE as usize {
-                    return Err(WalletError::Msg(
-                        "vault pool + backup reserve exceeds MAX_VAULT_POOL_SIZE".into(),
-                    ));
-                }
+            let res_len = reserve.as_ref().map(|r| r.len()).unwrap_or(0);
+            if expected_pool_len.saturating_add(res_len) > MAX_VAULT_POOL_SIZE as usize {
+                return Err(WalletError::Msg(
+                    "vault pool + backup reserve exceeds MAX_VAULT_POOL_SIZE".into(),
+                ));
+            }
+            total_pubkeys = total_pubkeys
+                .saturating_add(pool.len())
+                .saturating_add(res_len);
+            if total_pubkeys > MAX_VAULT_TOTAL_PUBKEYS {
+                return Err(WalletError::Msg(format!(
+                    "vault total public keys {total_pubkeys} exceeds max {MAX_VAULT_TOTAL_PUBKEYS}"
+                )));
             }
         }
         let mut entries = cosigners;
@@ -5339,13 +5349,22 @@ impl MultisigVault {
         let mut pubkeys = Vec::with_capacity(self.cosigners.len());
         let mut pools: Vec<Vec<[u8; PK_LEN]>> = Vec::with_capacity(self.cosigners.len());
         let mut expected_pool_len: Option<usize> = None;
+        let mut total_pubkeys: usize = 0;
         for c in &self.cosigners {
             let pool = c.decode_pubkey_pool()?;
             let res = c.decode_backup_reserve()?;
-            if pool.len() + res.len() > MAX_VAULT_POOL_SIZE as usize {
+            if pool.len().saturating_add(res.len()) > MAX_VAULT_POOL_SIZE as usize {
                 return Err(WalletError::Msg(
                     "cosigner pool + backup_reserve exceeds MAX_VAULT_POOL_SIZE".into(),
                 ));
+            }
+            total_pubkeys = total_pubkeys
+                .saturating_add(pool.len())
+                .saturating_add(res.len());
+            if total_pubkeys > MAX_VAULT_TOTAL_PUBKEYS {
+                return Err(WalletError::Msg(format!(
+                    "vault total public keys {total_pubkeys} exceeds max {MAX_VAULT_TOTAL_PUBKEYS}"
+                )));
             }
             if let Some(exp) = expected_pool_len {
                 if pool.len() != exp {
@@ -5824,13 +5843,35 @@ impl VaultBackupConfig {
                 "vault backup checksum mismatch (file corrupted or modified)".into(),
             ));
         }
-        // Validate curve on every key in active pool and reserve.
+        // Decode pools + reserves once and re-verify the aggregate pubkey cap BEFORE running
+        // expensive SQIsign curve validation across every key.
+        type DecodedCosignerKeys = (Vec<[u8; PK_LEN]>, Vec<[u8; PK_LEN]>);
+        let mut decoded_cosigners: Vec<DecodedCosignerKeys> =
+            Vec::with_capacity(self.vault.cosigners.len());
+        let mut total_pubkeys: usize = 0;
         for c in &self.vault.cosigners {
-            for pk in c.decode_pubkey_pool()? {
-                validate_public_key_curve(&pk)?;
+            let pool = c.decode_pubkey_pool()?;
+            let reserve = c.decode_backup_reserve()?;
+            total_pubkeys = total_pubkeys
+                .saturating_add(pool.len())
+                .saturating_add(reserve.len());
+            if total_pubkeys > MAX_VAULT_TOTAL_PUBKEYS {
+                return Err(WalletError::Msg(format!(
+                    "vault total public keys {total_pubkeys} exceeds max {MAX_VAULT_TOTAL_PUBKEYS}"
+                )));
             }
-            for pk in c.decode_backup_reserve()? {
-                validate_public_key_curve(&pk)?;
+            decoded_cosigners.push((pool, reserve));
+        }
+        // Validate curve on index-0 pubkeys first, then active pools and reserves.
+        for (pool, _) in &decoded_cosigners {
+            validate_public_key_curve(&pool[0])?;
+        }
+        for (pool, reserve) in &decoded_cosigners {
+            for pk in &pool[1..] {
+                validate_public_key_curve(pk)?;
+            }
+            for pk in reserve {
+                validate_public_key_curve(pk)?;
             }
         }
         Ok(self.vault)
@@ -10079,6 +10120,86 @@ mod tests {
                 || err.to_string().to_ascii_lowercase().contains("distinct"),
             "expected duplicate-key error before curve check, got: {err}"
         );
+
+        // 5. Aggregate vault pubkey cap (MAX_VAULT_TOTAL_PUBKEYS = 36_000) is enforced in
+        //    MultisigVault::new_with_pools, MultisigVault::validate, and
+        //    VaultBackupConfig::into_validated_vault BEFORE any SQIsign curve validation.
+        let mut pks_a = vec![[0x11u8; PK_LEN]; 10_000];
+        let mut pks_b = vec![[0x22u8; PK_LEN]; 10_000];
+        let mut pks_c = vec![[0x33u8; PK_LEN]; 10_000];
+        let mut pks_d = vec![[0x44u8; PK_LEN]; 10_000];
+        pks_a[0][0] = 0x01;
+        pks_b[0][0] = 0x02;
+        pks_c[0][0] = 0x03;
+        pks_d[0][0] = 0x04;
+
+        let err = MultisigVault::new_with_pools(
+            "too-many".into(),
+            3,
+            0,
+            vec![
+                ("c1".into(), CosignerRole::Desktop, pks_a.clone(), None),
+                ("c2".into(), CosignerRole::Phone, pks_b.clone(), None),
+                ("c3".into(), CosignerRole::Phone, pks_c.clone(), None),
+                ("c4".into(), CosignerRole::OfflineBackup, pks_d.clone(), None),
+            ],
+            0,
+        )
+        .expect_err("40,000 aggregate pubkeys must exceed MAX_VAULT_TOTAL_PUBKEYS");
+        assert!(
+            err.to_string().contains(&format!("{MAX_VAULT_TOTAL_PUBKEYS}")),
+            "unexpected error: {err}"
+        );
+
+        let overcap_vault = MultisigVault {
+            id: "00".repeat(32),
+            name: "overcap".into(),
+            threshold: 3,
+            cosigners: [
+                ("c1", CosignerRole::Desktop, &pks_a),
+                ("c2", CosignerRole::Phone, &pks_b),
+                ("c3", CosignerRole::Phone, &pks_c),
+                ("c4", CosignerRole::OfflineBackup, &pks_d),
+            ]
+            .into_iter()
+            .map(|(label, role, pool)| MultisigCosigner {
+                label: label.into(),
+                role,
+                pubkey_hex: hex::encode(pool[0]),
+                pubkey_pool_b64: Some(pack_pubkey_pool_b64(pool)),
+                backup_reserve_b64: None,
+            })
+            .collect(),
+            created_at: 0,
+            account: 0,
+            next_receive_index: 0,
+            next_change_index: 1,
+        };
+        let err_val = overcap_vault
+            .validate()
+            .expect_err("MultisigVault::validate must reject > MAX_VAULT_TOTAL_PUBKEYS");
+        assert!(
+            err_val
+                .to_string()
+                .contains(&format!("{MAX_VAULT_TOTAL_PUBKEYS}")),
+            "unexpected validate error: {err_val}"
+        );
+        let overcap_cfg = VaultBackupConfig {
+            format: VAULT_BACKUP_FORMAT_V1.into(),
+            network: "mainnet".into(),
+            vault: overcap_vault,
+            security_code: "0000-0000".into(),
+            checksum_hex: "00".repeat(32),
+        };
+        let err_cfg = overcap_cfg
+            .into_validated_vault(Network::Mainnet)
+            .expect_err("VaultBackupConfig::into_validated_vault must reject > MAX_VAULT_TOTAL_PUBKEYS");
+        assert!(
+            err_cfg
+                .to_string()
+                .contains(&format!("{MAX_VAULT_TOTAL_PUBKEYS}")),
+            "unexpected backup config error: {err_cfg}"
+        );
     }
 
     #[test]
@@ -10179,7 +10300,11 @@ mod tests {
         let (wallet, _phrase) = Wallet::create_new();
         wallet.save(&wallet_path).unwrap();
 
-        // 1. Crash during Preparing: recovery cleans stale staging and leaves live wallet untouched.
+        // 1. Crash during Preparing: recovery cleans pre-recorded staging dirs (even with partial
+        //    nested files) + staged files + journal, leaving live wallet untouched and zero orphans.
+        let staged_dir = dir.join(".rekey-stage.crashed");
+        fs::create_dir_all(&staged_dir).unwrap();
+        fs::write(staged_dir.join("partial.tmp"), b"partial").unwrap();
         let staged_prep = dir.join(".wallet.json.rekey-prep");
         wallet.save_encrypted(&staged_prep, "new-pass").unwrap();
         let prep_journal = RekeyJournal {
@@ -10188,9 +10313,9 @@ mod tests {
             entries: vec![RekeyJournalEntry {
                 staged_path: staged_prep.clone(),
                 target_path: wallet_path.clone(),
-                blake3_hex: blake3_file_hex(&staged_prep).unwrap(),
+                blake3_hex: String::new(),
             }],
-            staging_dirs: Vec::new(),
+            staging_dirs: vec![staged_dir.clone()],
         };
         let journal_path = wallet_rekey_journal_path(&wallet_path);
         write_rekey_journal(&journal_path, &prep_journal).unwrap();
@@ -10202,6 +10327,7 @@ mod tests {
         );
         assert!(!has_pending_wallet_rekey(&wallet_path));
         assert!(!staged_prep.exists());
+        assert!(!staged_dir.exists());
         assert!(!Wallet::is_encrypted_file(&wallet_path).unwrap());
 
         // 2. Crash during Committing: WalletFileLock::acquire automatically rolls forward staged file.
