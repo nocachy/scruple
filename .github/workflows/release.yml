@@ -710,7 +710,7 @@ jobs:
           mkdir -p dist android/assets android/lib/arm64-v8a android/build/gen android/build/classes android/build/dex
 
           cp target/aarch64-linux-android/release/scruple android/lib/arm64-v8a/libscruple.so
-          curl -fsSL https://curl.se -o android/assets/cacert.pem
+          curl -fsSL https://curl.se/ca/cacert.pem -o android/assets/cacert.pem
 
           $BUILD_TOOLS/aapt2 link -o android/build/unaligned.apk \
             --manifest android/AndroidManifest.xml \
