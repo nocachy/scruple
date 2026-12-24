@@ -33,8 +33,8 @@ public class MainActivity extends Activity implements View.OnClickListener {
         title.setTextSize(20f);
         root.addView(title);
 
-        poolInput = makeInput("Pool URL (wss://...)", prefs.getString("pool", "wss://xsl.nostrwat.ch/ws"));
-        addrInput = makeInput("Wallet Address (xsl1p...)", prefs.getString("addr", "xsl1p6zna2534cal4eh4qzmrvd9pls5wxl4d7ud37y6yxln37yzvshtgsx7w7gt"));
+        poolInput = makeInput("Pool URL (e.g. wss://xsl.nostrwat.ch/ws)", prefs.getString("pool", ""));
+        addrInput = makeInput("Wallet Address (e.g. xsl1p6zna2534cal4eh4qzmrvd9pls5wxl4d7ud37y6yxln37yzvshtgsx7w7gt)", prefs.getString("addr", ""));
         threadsInput = makeInput("Threads (e.g. 4)", prefs.getString("threads", "4"));
         root.addView(poolInput);
         root.addView(addrInput);
