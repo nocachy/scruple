@@ -632,7 +632,7 @@ jobs:
         with:
           name: release-windows-x86_64
           path: dist/*
-    build-android:
+  build-android:
     name: Build Android arm64-v8a Pool Miner (.apk)
     runs-on: ubuntu-latest
     timeout-minutes: 45
