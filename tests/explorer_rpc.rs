@@ -783,7 +783,8 @@ fn get_headers_on_pruned_db_and_txindex_prune_mutual_exclusion() {
 
     // 2. Build a 5-block pruned DB (keep = 2 -> heights 1..=3 pruned, genesis + 4..=5 retained).
     {
-        let mut chain = ChainState::open_with_options(params, &dir, Some(2), &mut pow).unwrap();
+        let mut chain =
+            ChainState::open_with_unsafe_small_prune(params, &dir, 2, &mut pow).unwrap();
         for _ in 0..5 {
             chain.mine_one_block(miner, &mut pow).unwrap();
         }

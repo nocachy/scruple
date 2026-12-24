@@ -3,8 +3,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -26,13 +26,19 @@ use scruple_cash_wallet::{
 
 use crate::crypto::parse_address_for_network;
 use crate::params::{Network, DUST_FLOOR};
-use crate::wallet::Wallet as L1Wallet;
+use crate::wallet::{
+    apply_rekey_journal_entries, blake3_file_hex, canonicalize_wallet_path,
+    cleanup_rekey_staging_and_journal, has_pending_wallet_rekey, recover_pending_wallet_rekey,
+    recover_rekey_journal_at, remove_file_and_sync_parent, wallet_rekey_journal_path,
+    write_rekey_journal, RekeyJournal, RekeyJournalEntry, RekeyJournalPhase, RekeyRecoveryStatus,
+    Wallet as L1Wallet,
+};
 
 use super::error::EcashError;
 use super::storage::{
-    ecash_network_dir, ensure_private_dir, load_activity, load_meta, load_outgoing,
-    normalize_passphrase, save_activity, save_meta, save_outgoing, write_file_atomic_0600,
-    EcashDirLock, OUTGOING_FILE,
+    ecash_network_dir, ecash_root_dir, ensure_private_dir, load_activity, load_meta, load_outgoing,
+    normalize_passphrase, save_activity, save_meta, save_outgoing, EcashDirLock, OUTGOING_FILE,
+    REKEY_JOURNAL_FILE,
 };
 use super::token::{compute_token_nullifiers, decode_token_preview};
 use super::types::{
@@ -147,8 +153,110 @@ fn validate_port_str(port_str: &str, full_url: &str) -> Result<u16, EcashError> 
     Ok(port)
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Canonicalize a gateway base path per RFC 3986:
+/// - Validates all `%XX` percent-encodings (rejecting malformed `%` sequences and control bytes).
+/// - Decodes RFC 3986 unreserved ASCII characters (`ALPHA / DIGIT / '-' / '.' / '_' / '~'`) and
+///   normalizes all remaining `%XX` escapes to uppercase hex.
+/// - Collapses consecutive slashes (`//`) and resolves `.` and `..` dot-segments.
+/// - Returns `""` for the root path or `"/seg1/seg2"` without a trailing slash.
+fn canonicalize_url_path(raw_path: &str, full_url: &str) -> Result<String, EcashError> {
+    if raw_path.is_empty() {
+        return Ok(String::new());
+    }
+    let bytes = raw_path.as_bytes();
+    let mut normalized_pct = String::with_capacity(raw_path.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(EcashError::InvalidToken(format!(
+                    "gateway_url '{full_url}' contains a truncated percent-encoding in path"
+                )));
+            }
+            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                return Err(EcashError::InvalidToken(format!(
+                    "gateway_url '{full_url}' contains a malformed percent-encoding in path"
+                )));
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x20 || decoded == 0x7F {
+                return Err(EcashError::InvalidToken(format!(
+                    "gateway_url '{full_url}' contains an encoded control character in path"
+                )));
+            }
+            if is_rfc3986_unreserved(decoded) {
+                normalized_pct.push(decoded as char);
+            } else {
+                normalized_pct.push('%');
+                normalized_pct.push(
+                    char::from_digit((decoded >> 4) as u32, 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
+                normalized_pct.push(
+                    char::from_digit((decoded & 0x0F) as u32, 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
+            }
+            i += 3;
+        } else if b < 0x20 || b == 0x7F {
+            return Err(EcashError::InvalidToken(format!(
+                "gateway_url '{full_url}' contains a control character in path"
+            )));
+        } else if !b.is_ascii() {
+            normalized_pct.push('%');
+            normalized_pct.push(
+                char::from_digit((b >> 4) as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            normalized_pct.push(
+                char::from_digit((b & 0x0F) as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            i += 1;
+        } else {
+            normalized_pct.push(b as char);
+            i += 1;
+        }
+    }
+
+    // Resolve `.` and `..` dot-segments and collapse consecutive `/`.
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in normalized_pct.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("/{}", segments.join("/")))
+    }
+}
+
 fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(EcashError::InvalidToken(
             "token does not include a gateway_url to auto-join its mint".into(),
@@ -156,10 +264,12 @@ fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
     }
     if trimmed.contains(',')
         || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(EcashError::InvalidToken(
-            "token gateway_url must be a single URL without commas, backslashes, or whitespace"
+            "token gateway_url must be a single URL without commas, backslashes, query/fragment, or whitespace"
                 .into(),
         ));
     }
@@ -174,10 +284,9 @@ fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
             )));
         };
 
-    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let after_authority = &without_scheme[authority.len()..];
-    let raw_path = after_authority.split(['?', '#']).next().unwrap_or("");
-    let base_path = raw_path.trim_end_matches('/').to_string();
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let raw_path = &without_scheme[authority.len()..];
+    let base_path = canonicalize_url_path(raw_path, trimmed)?;
     if authority.is_empty() {
         return Err(EcashError::InvalidToken(format!(
             "token gateway_url '{trimmed}' is missing a host"
@@ -208,12 +317,13 @@ fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
         } else {
             default_port
         };
-        if ip_part.is_empty() || ip_part.parse::<Ipv6Addr>().is_err() {
-            return Err(EcashError::InvalidToken(format!(
+        let parsed_v6: Ipv6Addr = ip_part.parse().map_err(|_| {
+            EcashError::InvalidToken(format!(
                 "token gateway_url '{trimmed}' contains an invalid IPv6 host literal"
-            )));
-        }
-        (ip_part.to_ascii_lowercase(), port, true)
+            ))
+        })?;
+        // Canonicalize IPv6 literal via RFC 5952 `Ipv6Addr::to_string()`.
+        (parsed_v6.to_string(), port, true)
     } else {
         if authority.contains('[') || authority.contains(']') {
             return Err(EcashError::InvalidToken(format!(
@@ -241,11 +351,32 @@ fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
                 "token gateway_url '{trimmed}' contains an invalid host"
             )));
         }
-        (host_part.to_ascii_lowercase(), port, false)
+        let lower = host_part.to_ascii_lowercase();
+        let canonical_host = if let Ok(v4) = lower.parse::<Ipv4Addr>() {
+            v4.to_string()
+        } else {
+            lower
+        };
+        (canonical_host, port, false)
     };
 
+    let host_no_dot = host.trim_end_matches('.');
+    let host_header = if is_ipv6_literal {
+        if port == default_port {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if port == default_port {
+        host_no_dot.to_string()
+    } else {
+        format!("{host_no_dot}:{port}")
+    };
+    let scheme = if is_https { "https" } else { "http" };
+    let normalized = format!("{scheme}://{host_header}{base_path}");
+
     Ok(ParsedGatewayUrl {
-        normalized: trimmed.to_string(),
+        normalized,
         is_https,
         host,
         port,
@@ -408,9 +539,184 @@ fn validate_resolved_gateway_ips(url: &str, ips: &[IpAddr]) -> Result<(), EcashE
     Ok(())
 }
 
+const AUTOJOIN_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTOJOIN_TOTAL_RESOLVE_DEADLINE: Duration = Duration::from_secs(15);
+const MAX_AUTOJOIN_GUARDIAN_URLS: usize = 32;
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
+const MAX_CONCURRENT_DNS_PER_HOST: usize = 2;
+const DNS_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_DNS_COOLDOWN_HOSTS: usize = 256;
 const AUTOJOIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTOJOIN_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_AUTOJOIN_HTTP_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct DnsLookupTracker {
+    active_total: usize,
+    active_per_host: HashMap<String, usize>,
+    timeout_cooldowns: HashMap<String, Instant>,
+}
+
+impl DnsLookupTracker {
+    fn prune_expired_cooldowns(&mut self, now: Instant) {
+        self.timeout_cooldowns.retain(|_, exp| *exp > now);
+    }
+
+    fn try_acquire(&mut self, host: &str, now: Instant) -> Result<(), EcashError> {
+        self.prune_expired_cooldowns(now);
+        if let Some(&until) = self.timeout_cooldowns.get(host) {
+            if now < until {
+                return Err(EcashError::InvalidToken(format!(
+                    "host '{host}' recently timed out during DNS resolution; cooling down for {}s",
+                    until.saturating_duration_since(now).as_secs().max(1)
+                )));
+            }
+        }
+        let host_active = self.active_per_host.get(host).copied().unwrap_or(0);
+        if host_active >= MAX_CONCURRENT_DNS_PER_HOST {
+            return Err(EcashError::InvalidToken(format!(
+                "too many concurrent DNS lookups in progress for host '{host}'"
+            )));
+        }
+        if self.active_total >= MAX_CONCURRENT_DNS_LOOKUPS {
+            return Err(EcashError::InvalidToken(
+                "too many concurrent DNS lookups in progress; try again shortly".into(),
+            ));
+        }
+        self.active_total += 1;
+        *self.active_per_host.entry(host.to_string()).or_insert(0) += 1;
+        Ok(())
+    }
+
+    fn release(&mut self, host: &str) {
+        self.active_total = self.active_total.saturating_sub(1);
+        if let Some(cnt) = self.active_per_host.get_mut(host) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.active_per_host.remove(host);
+            }
+        }
+    }
+
+    fn note_timeout(&mut self, host: &str, now: Instant, cooldown: Duration) {
+        self.prune_expired_cooldowns(now);
+        if self.timeout_cooldowns.len() >= MAX_DNS_COOLDOWN_HOSTS
+            && !self.timeout_cooldowns.contains_key(host)
+        {
+            if let Some(oldest_key) = self
+                .timeout_cooldowns
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                self.timeout_cooldowns.remove(&oldest_key);
+            }
+        }
+        self.timeout_cooldowns
+            .insert(host.to_string(), now + cooldown);
+    }
+}
+
+static DNS_LOOKUP_TRACKER: OnceLock<Mutex<DnsLookupTracker>> = OnceLock::new();
+
+fn dns_lookup_tracker() -> &'static Mutex<DnsLookupTracker> {
+    DNS_LOOKUP_TRACKER.get_or_init(|| Mutex::new(DnsLookupTracker::default()))
+}
+
+struct DnsLookupPermit {
+    host: String,
+    tracker: &'static Mutex<DnsLookupTracker>,
+}
+
+impl DnsLookupPermit {
+    fn try_acquire(host: &str) -> Result<Self, EcashError> {
+        let tracker = dns_lookup_tracker();
+        let canonical_host = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+        guard.try_acquire(&canonical_host, Instant::now())?;
+        Ok(Self {
+            host: canonical_host,
+            tracker,
+        })
+    }
+}
+
+impl Drop for DnsLookupPermit {
+    fn drop(&mut self) {
+        let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        guard.release(&self.host);
+    }
+}
+
+/// Resolve `(host, port)` with a strict wall-clock timeout using a bounded helper thread pool
+/// with per-host concurrency caps and a timeout cooldown cache so a stalled or malicious DNS
+/// server cannot block CLI/GUI threads or starve unrelated auto-join lookups.
+fn resolve_host_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    display_url: &str,
+) -> Result<Vec<SocketAddr>, EcashError> {
+    resolve_with_timeout_fn(host, timeout, display_url, {
+        let host_owned = host.to_string();
+        move || {
+            (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<SocketAddr>>())
+        }
+    })
+}
+
+fn resolve_with_timeout_fn<F>(
+    host: &str,
+    timeout: Duration,
+    display_url: &str,
+    resolver: F,
+) -> Result<Vec<SocketAddr>, EcashError>
+where
+    F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    if timeout.is_zero() {
+        return Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{display_url}' DNS resolution timed out"
+        )));
+    }
+    let permit = DnsLookupPermit::try_acquire(host)?;
+    let permit_host = permit.host.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("ecash-dns".into())
+        .spawn(move || {
+            let _permit = permit;
+            let res = resolver();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| {
+            EcashError::InvalidToken(format!(
+                "failed to spawn DNS resolver thread for '{display_url}': {e}"
+            ))
+        })?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(e)) => Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{display_url}' DNS resolution failed: {e}"
+        ))),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let mut guard = dns_lookup_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.note_timeout(&permit_host, Instant::now(), DNS_TIMEOUT_COOLDOWN);
+            Err(EcashError::InvalidToken(format!(
+                "token auto-join gateway_url '{display_url}' DNS resolution timed out after {}ms",
+                timeout.as_millis()
+            )))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(EcashError::InvalidToken(format!(
+            "token auto-join gateway_url '{display_url}' DNS resolver thread aborted"
+        ))),
+    }
+}
 
 static AUTOJOIN_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
@@ -443,9 +749,59 @@ struct PinnedGatewayEndpoint {
     pinned_addrs: Vec<SocketAddr>,
 }
 
+/// Deduplicate guardian endpoints strictly on their full RFC 3986 + RFC 5952 canonical URL
+/// (`scheme://canonical_host[:port]/canonical_path`).
+///
+/// - Collapses URL aliases (`/mint`, `/mint/.`, `/x/../mint`, `//mint`, `/%6dint`, default ports,
+///   uppercase scheme/host, non-canonical IPv6 literals) to 1 endpoint.
+/// - Preserves distinct hostnames sharing a CDN/reverse-proxy `ip:port` (SNI) and distinct
+///   canonical base paths (`/g1`, `/g2`, `/g3`) legitimately advertised by distinct guardians.
+fn deduplicate_pinned_endpoints(
+    endpoints: Vec<PinnedGatewayEndpoint>,
+) -> Vec<PinnedGatewayEndpoint> {
+    let mut seen_urls: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(endpoints.len());
+    for ep in endpoints {
+        if seen_urls.insert(ep.normalized_url.clone()) {
+            out.push(ep);
+        }
+    }
+    out
+}
+
+/// Extract and validate the set of unique canonical guardian URLs advertised in `info`.
+///
+/// Rejects any `FederationInfo` containing duplicate or aliased guardian URLs (e.g. `/mint` and
+/// `/x/../mint`, or two IPv6 representations of the same endpoint).
+fn canonical_guardian_urls(info: &FederationInfo) -> Result<BTreeSet<String>, EcashError> {
+    let mut urls = BTreeSet::new();
+    for guardian in &info.custody.guardians {
+        let trimmed = guardian.url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = parse_single_gateway_url(trimmed)?;
+        if !urls.insert(parsed.normalized.clone()) {
+            return Err(EcashError::InvalidToken(format!(
+                "gateway returned duplicate or aliased guardian URL '{}' in /v1/info",
+                parsed.normalized
+            )));
+        }
+    }
+    Ok(urls)
+}
+
 fn resolve_pinned_gateway_endpoint(
     raw: &str,
     enforce_public: bool,
+) -> Result<PinnedGatewayEndpoint, EcashError> {
+    resolve_pinned_gateway_endpoint_with_timeout(raw, enforce_public, AUTOJOIN_DNS_TIMEOUT)
+}
+
+fn resolve_pinned_gateway_endpoint_with_timeout(
+    raw: &str,
+    enforce_public: bool,
+    dns_timeout: Duration,
 ) -> Result<PinnedGatewayEndpoint, EcashError> {
     let normalized = if enforce_public {
         validate_untrusted_token_gateway_url(raw)?
@@ -477,14 +833,7 @@ fn resolve_pinned_gateway_endpoint(
     } else if let Ok(v4) = host_no_dot.parse::<Ipv4Addr>() {
         vec![SocketAddr::new(IpAddr::V4(v4), parsed.port)]
     } else {
-        (host_no_dot, parsed.port)
-            .to_socket_addrs()
-            .map_err(|e| {
-                EcashError::InvalidToken(format!(
-                    "token auto-join gateway_url '{normalized}' DNS resolution failed: {e}"
-                ))
-            })?
-            .collect()
+        resolve_host_with_timeout(host_no_dot, parsed.port, dns_timeout, &normalized)?
     };
 
     if enforce_public {
@@ -589,6 +938,7 @@ fn validate_single_autojoin_info(
         )));
     }
     verify_federation_info(info)?;
+    let _ = canonical_guardian_urls(info)?;
     if info
         .trees
         .retired_trees
@@ -721,9 +1071,112 @@ fn federation_info_quorum_digest(info: &FederationInfo, include_trees: bool) -> 
     *h.finalize().as_bytes()
 }
 
+/// Extract a quorum-verified `FederationInfo` from `(canonical_source_url, FederationInfo)` pairs:
+/// - Rejects any `FederationInfo` containing duplicate or aliased guardian URLs.
+/// - Deduplicates votes strictly by `canonical_source_url` (max 1 vote per canonical URL).
+/// - Counts votes ONLY from endpoints whose canonical URL matches a distinct advertised guardian
+///   in that federation's canonical guardian list (capped at `<= guardians.len()`).
+/// - Requires `>= M` distinct advertised guardians to agree on ALL security-critical fields
+///   (with mid-tree-rotation policy fallback matching upstream `scruple-cash-wallet`).
+fn select_quorum_verified_info_from_sources(
+    sourced_infos: &[(String, FederationInfo)],
+) -> Result<FederationInfo, EcashError> {
+    if sourced_infos.is_empty() {
+        return Err(EcashError::InvalidToken(
+            "all guardians failed /v1/info quorum query".into(),
+        ));
+    }
+
+    type SourcedVote<'a> = (String, &'a FederationInfo, BTreeSet<String>);
+
+    // Canonicalize & deduplicate source URLs (max 1 vote per canonical URL) and validate that
+    // every candidate's advertised guardian URLs are unique and canonicalizable.
+    let mut deduped: Vec<SourcedVote<'_>> = Vec::with_capacity(sourced_infos.len());
+    let mut seen_sources: BTreeSet<String> = BTreeSet::new();
+    for (raw_source, info) in sourced_infos {
+        let canonical_source = parse_single_gateway_url(raw_source)?.normalized;
+        if !seen_sources.insert(canonical_source.clone()) {
+            continue;
+        }
+        let advertised = canonical_guardian_urls(info)?;
+        // Only count votes from endpoints matching a distinct advertised guardian URL
+        // (unless the federation advertises no URLs at all in single-node dev mode).
+        if !advertised.is_empty() && !advertised.contains(&canonical_source) {
+            continue;
+        }
+        deduped.push((canonical_source, info, advertised));
+    }
+    if deduped.is_empty() {
+        return Err(EcashError::InvalidToken(
+            "no /v1/info responses matched distinct advertised guardian URLs".into(),
+        ));
+    }
+
+    let eligible_vote_count = |group: &[&SourcedVote<'_>]| -> usize {
+        let max_votes = group[0].1.custody.guardians.len().max(1);
+        let mut distinct_voters: BTreeSet<&str> = BTreeSet::new();
+        for (src, _, advertised) in group {
+            if advertised.is_empty() || advertised.contains(src.as_str()) {
+                distinct_voters.insert(src.as_str());
+            }
+        }
+        distinct_voters.len().min(max_votes)
+    };
+
+    // 1. Exact full-quorum agreement on all fields including active & retired trees.
+    let mut by_full: BTreeMap<Hash32, Vec<&SourcedVote<'_>>> = BTreeMap::new();
+    for entry in &deduped {
+        by_full
+            .entry(federation_info_quorum_digest(entry.1, true))
+            .or_default()
+            .push(entry);
+    }
+    if let Some(group) = by_full
+        .into_values()
+        .find(|g| eligible_vote_count(g) >= g[0].1.custody.threshold as usize)
+    {
+        return Ok(group[0].1.clone());
+    }
+
+    // 2. Mid-tree-rotation fallback: STILL require `>= M` agreement on ALL non-tree
+    //    security-critical fields, then select the highest-support tree state.
+    let mut by_policy: BTreeMap<Hash32, Vec<&SourcedVote<'_>>> = BTreeMap::new();
+    for entry in &deduped {
+        by_policy
+            .entry(federation_info_quorum_digest(entry.1, false))
+            .or_default()
+            .push(entry);
+    }
+    let group = by_policy
+        .into_values()
+        .find(|g| eligible_vote_count(g) >= g[0].1.custody.threshold as usize)
+        .ok_or_else(|| {
+            EcashError::InvalidToken(
+                "insufficient distinct guardians agreeing on /v1/info policy, guardian IDs, and fee schedule (< threshold M)".into(),
+            )
+        })?;
+
+    let mut tree_state_counts: BTreeMap<Hash32, (usize, u32, &FederationInfo)> = BTreeMap::new();
+    for &(_, info, _) in &group {
+        let key = federation_info_quorum_digest(info, true);
+        tree_state_counts
+            .entry(key)
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, info.trees.active_tree_id, info));
+    }
+    tree_state_counts
+        .into_values()
+        .max_by_key(|(count, active_tid, _)| (*count, *active_tid))
+        .map(|(_, _, info)| info.clone())
+        .ok_or_else(|| {
+            EcashError::InvalidToken("no consistent /v1/info response matched quorum policy".into())
+        })
+}
+
 /// Extract a quorum-verified `FederationInfo` requiring `>= M` guardians to agree on ALL
 /// security-critical fields (with mid-tree-rotation policy fallback matching upstream
 /// `scruple-cash-wallet::fetch_quorum_verified_info`).
+#[cfg_attr(not(test), allow(dead_code))]
 fn select_quorum_verified_info(
     valid_infos: &[FederationInfo],
 ) -> Result<FederationInfo, EcashError> {
@@ -731,6 +1184,9 @@ fn select_quorum_verified_info(
         return Err(EcashError::InvalidToken(
             "all guardians failed /v1/info quorum query".into(),
         ));
+    }
+    for info in valid_infos {
+        let _ = canonical_guardian_urls(info)?;
     }
 
     // 1. Exact full-quorum agreement on all fields including active & retired trees.
@@ -1063,6 +1519,16 @@ impl EcashSession {
         ensure_private_dir(&dir)?;
         let lock = EcashDirLock::acquire(&dir)?;
 
+        // Recover any crash-interrupted passphrase rekey journals before opening wallet/outgoing.
+        if has_pending_wallet_rekey(wallet_path) {
+            recover_pending_wallet_rekey(wallet_path)
+                .map_err(|e| EcashError::Storage(e.to_string()))?;
+        }
+        let root_journal = ecash_root_dir(wallet_path, &seed_fp).join(REKEY_JOURNAL_FILE);
+        recover_rekey_journal_at(&root_journal).map_err(|e| EcashError::Storage(e.to_string()))?;
+        let dir_journal = dir.join(REKEY_JOURNAL_FILE);
+        recover_rekey_journal_at(&dir_journal).map_err(|e| EcashError::Storage(e.to_string()))?;
+
         let core_net = to_core_network(network);
         let norm_pass = normalize_passphrase(passphrase);
         let pass_opt = norm_pass.map(|s| s.to_string());
@@ -1146,67 +1612,114 @@ impl EcashSession {
     }
 
     /// Re-encrypt (or remove encryption from) this currently open session in place without
-    /// releasing its advisory lock, rolling back both `wallet.json` and `outgoing.enc` if any
-    /// write fails. Use [`rekey_ecash_passphrase`] for closed sessions or all networks.
+    /// releasing its advisory lock, using a persistent write-ahead staging journal
+    /// (`.rekey-journal.json`) so any crash before commit leaves files untouched and any crash
+    /// after commit rolls forward atomically on next open.
+    ///
+    /// Use [`rekey_ecash_passphrase`] or [`rekey_wallet_and_ecash_passphrase`] for closed sessions
+    /// or all networks.
     pub fn rekey_in_place(&mut self, new_passphrase: Option<&str>) -> Result<(), EcashError> {
         let norm_new = normalize_passphrase(new_passphrase);
         let new_pass_opt = norm_new.map(|s| s.to_string());
+        let core_net = to_core_network(self.network);
 
+        let journal_path = self.dir.join(REKEY_JOURNAL_FILE);
+        let _ = recover_rekey_journal_at(&journal_path)
+            .map_err(|e| EcashError::Storage(e.to_string()))?;
+
+        let stage_dir = self.dir.join(format!(
+            ".rekey-stage.{}.{}",
+            std::process::id(),
+            random_id("s")
+        ));
         let wallet_path = self.dir.join(WALLET_STATE_FILE);
         let outgoing_path = self.dir.join(OUTGOING_FILE);
-        let wallet_backup = if wallet_path.exists() {
-            Some(Zeroizing::new(fs::read(&wallet_path)?))
-        } else {
-            None
-        };
-        let outgoing_backup = if outgoing_path.exists() {
-            Some(Zeroizing::new(fs::read(&outgoing_path)?))
-        } else {
-            None
-        };
+        let write_outgoing = outgoing_path.exists() || !self.outgoing.is_empty();
 
-        let commit_res: Result<CashWallet, EcashError> = (|| {
-            let new_store = WalletStore::new(&self.dir, new_pass_opt.clone());
-            new_store.save(self.wallet.data())?;
-            if outgoing_backup.is_some() || !self.outgoing.is_empty() {
-                save_outgoing(&self.dir, &self.outgoing, norm_new)?;
+        let mut planned_entries = vec![RekeyJournalEntry {
+            staged_path: stage_dir.join(WALLET_STATE_FILE),
+            target_path: wallet_path.clone(),
+            blake3_hex: String::new(),
+        }];
+        if write_outgoing {
+            planned_entries.push(RekeyJournalEntry {
+                staged_path: stage_dir.join(OUTGOING_FILE),
+                target_path: outgoing_path.clone(),
+                blake3_hex: String::new(),
+            });
+        }
+
+        // Persist the `Preparing` journal with ALL planned staging dirs & file paths BEFORE
+        // creating any staging directory or writing any staged file so a crash at any point
+        // leaves zero orphan staging files/directories.
+        let mut journal = RekeyJournal {
+            version: 1,
+            phase: RekeyJournalPhase::Preparing,
+            entries: planned_entries,
+            staging_dirs: vec![stage_dir.clone()],
+        };
+        write_rekey_journal(&journal_path, &journal)
+            .map_err(|e| EcashError::Storage(e.to_string()))?;
+
+        // Phase 1: Stage & verify all new files before committing.
+        let stage_res: Result<Vec<RekeyJournalEntry>, EcashError> = (|| {
+            ensure_private_dir(&stage_dir)?;
+            let mut entries = Vec::new();
+            let staged_store = WalletStore::new(&stage_dir, new_pass_opt.clone());
+            staged_store.save(self.wallet.data())?;
+            // Verify staged wallet decrypts cleanly with new_passphrase before commit.
+            let _verified = CashWallet::open(&stage_dir, core_net, new_pass_opt.clone())?;
+            let staged_wallet = stage_dir.join(WALLET_STATE_FILE);
+            let wallet_hash =
+                blake3_file_hex(&staged_wallet).map_err(|e| EcashError::Storage(e.to_string()))?;
+            entries.push(RekeyJournalEntry {
+                staged_path: staged_wallet,
+                target_path: wallet_path.clone(),
+                blake3_hex: wallet_hash,
+            });
+
+            if write_outgoing {
+                save_outgoing(&stage_dir, &self.outgoing, norm_new)?;
+                let _verified_out = load_outgoing(&stage_dir, norm_new)?;
+                let staged_out = stage_dir.join(OUTGOING_FILE);
+                let out_hash =
+                    blake3_file_hex(&staged_out).map_err(|e| EcashError::Storage(e.to_string()))?;
+                entries.push(RekeyJournalEntry {
+                    staged_path: staged_out,
+                    target_path: outgoing_path.clone(),
+                    blake3_hex: out_hash,
+                });
             }
-            let core_net = to_core_network(self.network);
-            Ok(CashWallet::open(&self.dir, core_net, new_pass_opt)?)
+            Ok(entries)
         })();
 
-        match commit_res {
-            Ok(reopened) => {
-                self.wallet = reopened;
-                self.passphrase = norm_new.map(|s| Zeroizing::new(s.to_string()));
-                Ok(())
-            }
+        let entries = match stage_res {
+            Ok(entries) => entries,
             Err(err) => {
-                let mut rollback_errs = Vec::new();
-                if let Some(orig) = wallet_backup.as_deref() {
-                    if let Err(rb_err) = write_file_atomic_0600(&wallet_path, orig) {
-                        rollback_errs.push(format!("{}: {rb_err}", wallet_path.display()));
-                    }
-                }
-                if let Some(orig) = outgoing_backup.as_deref() {
-                    if let Err(rb_err) = write_file_atomic_0600(&outgoing_path, orig) {
-                        rollback_errs.push(format!("{}: {rb_err}", outgoing_path.display()));
-                    }
-                } else if outgoing_path.exists() {
-                    if let Err(rb_err) = fs::remove_file(&outgoing_path) {
-                        rollback_errs.push(format!("remove {}: {rb_err}", outgoing_path.display()));
-                    }
-                }
-                if rollback_errs.is_empty() {
-                    Err(err)
-                } else {
-                    Err(EcashError::Storage(format!(
-                        "{err} (additionally, rollback failed: {})",
-                        rollback_errs.join("; ")
-                    )))
-                }
+                let _ = fs::remove_dir_all(&stage_dir);
+                let _ = remove_file_and_sync_parent(&journal_path);
+                return Err(err);
             }
+        };
+
+        // Phase 2: Durable commit point — once written, any crash rolls forward cleanly.
+        journal.entries = entries;
+        journal.phase = RekeyJournalPhase::Committing;
+        if let Err(e) = write_rekey_journal(&journal_path, &journal) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            let _ = remove_file_and_sync_parent(&journal_path);
+            return Err(EcashError::Storage(e.to_string()));
         }
+
+        // Phase 3: Atomically swap staged files into place and remove journal.
+        apply_rekey_journal_entries(&journal).map_err(|e| EcashError::Storage(e.to_string()))?;
+        let _ = fs::remove_dir(&stage_dir);
+        let _ = remove_file_and_sync_parent(&journal_path);
+
+        let reopened = CashWallet::open(&self.dir, core_net, new_pass_opt)?;
+        self.wallet = reopened;
+        self.passphrase = norm_new.map(|s| Zeroizing::new(s.to_string()));
+        Ok(())
     }
 
     /// Build a complete point-in-time [`EcashSnapshot`] for CLI display and GUI rendering.
@@ -2114,53 +2627,74 @@ impl EcashSession {
             gateway_url,
         )?;
 
-        // Validate and canonically deduplicate ALL advertised guardian URLs BEFORE making any
-        // guardian request (prevents both N>1 SSRF and URL-alias vote inflation).
+        // Validate, resolve (under bounded DNS timeout & total deadline), and deduplicate ALL
+        // advertised guardian URLs BEFORE making any guardian request (prevents N>1 SSRF,
+        // unbounded DNS hangs, path-alias quorum inflation, and DNS-alias quorum inflation).
+        if info.custody.guardians.len() > MAX_AUTOJOIN_GUARDIAN_URLS {
+            return Err(EcashError::InvalidToken(format!(
+                "gateway advertised {} guardians exceeding safety cap {MAX_AUTOJOIN_GUARDIAN_URLS}",
+                info.custody.guardians.len()
+            )));
+        }
         let max_guardians = info.custody.guardians_total as usize;
         let threshold = (info.custody.threshold as usize).max(1);
-        let mut advertised_eps: Vec<PinnedGatewayEndpoint> = Vec::new();
-        let mut advertised_seen = BTreeSet::new();
+        let resolve_deadline = Instant::now() + AUTOJOIN_TOTAL_RESOLVE_DEADLINE;
+        let mut raw_advertised_eps: Vec<PinnedGatewayEndpoint> = Vec::new();
         for guardian in &info.custody.guardians {
             let trimmed = guardian.url.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let ep = resolve_pinned_gateway_endpoint(trimmed, enforce_public_guardian_urls)?;
-            if advertised_seen.insert(ep.normalized_url.clone()) {
-                advertised_eps.push(ep);
+            let remaining = resolve_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(EcashError::InvalidToken(
+                    "auto-join guardian DNS resolution exceeded total deadline".into(),
+                ));
             }
+            let per_lookup = remaining.min(AUTOJOIN_DNS_TIMEOUT);
+            let ep = resolve_pinned_gateway_endpoint_with_timeout(
+                trimmed,
+                enforce_public_guardian_urls,
+                per_lookup,
+            )?;
+            raw_advertised_eps.push(ep);
         }
+        let advertised_eps = deduplicate_pinned_endpoints(raw_advertised_eps);
 
         let guardian_endpoints: Vec<PinnedGatewayEndpoint> = if max_guardians == 1 {
             if enforce_public_guardian_urls && !enforce_public_bootstrap {
-                // Re-resolve and keep the validated public endpoint rather than discarding it.
-                bootstrap_ep = resolve_pinned_gateway_endpoint(&bootstrap_ep.normalized_url, true)?;
+                let remaining = resolve_deadline.saturating_duration_since(Instant::now());
+                bootstrap_ep = resolve_pinned_gateway_endpoint_with_timeout(
+                    &bootstrap_ep.normalized_url,
+                    true,
+                    remaining.min(AUTOJOIN_DNS_TIMEOUT),
+                )?;
             }
             vec![bootstrap_ep]
         } else if advertised_eps.len() == max_guardians && max_guardians > 1 {
             advertised_eps
         } else {
-            let mut combined: Vec<PinnedGatewayEndpoint> = Vec::new();
-            let mut seen = BTreeSet::new();
             if enforce_public_guardian_urls && !enforce_public_bootstrap {
-                bootstrap_ep = resolve_pinned_gateway_endpoint(&bootstrap_ep.normalized_url, true)?;
+                let remaining = resolve_deadline.saturating_duration_since(Instant::now());
+                bootstrap_ep = resolve_pinned_gateway_endpoint_with_timeout(
+                    &bootstrap_ep.normalized_url,
+                    true,
+                    remaining.min(AUTOJOIN_DNS_TIMEOUT),
+                )?;
             }
-            seen.insert(bootstrap_ep.normalized_url.clone());
-            combined.push(bootstrap_ep);
-            for ep in advertised_eps {
-                if seen.insert(ep.normalized_url.clone()) {
-                    combined.push(ep);
-                }
-            }
+            let mut candidates = Vec::with_capacity(advertised_eps.len() + 1);
+            candidates.push(bootstrap_ep);
+            candidates.extend(advertised_eps);
+            let combined = deduplicate_pinned_endpoints(candidates);
             if combined.len() > max_guardians && max_guardians > 0 {
                 return Err(EcashError::InvalidToken(format!(
-                    "resolved {} distinct guardian URLs > guardians_total {max_guardians}",
+                    "resolved {} distinct guardian endpoints > guardians_total {max_guardians}",
                     combined.len()
                 )));
             }
             if max_guardians > 1 && combined.len() < threshold {
                 return Err(EcashError::InvalidToken(format!(
-                    "resolved only {} distinct guardian URLs < threshold {threshold} in federated mode",
+                    "resolved only {} distinct guardian endpoints < threshold {threshold} in federated mode",
                     combined.len()
                 )));
             }
@@ -2188,7 +2722,7 @@ impl EcashSession {
                     })
                     .collect()
             });
-            let mut valid_infos: Vec<FederationInfo> = Vec::new();
+            let mut valid_infos: Vec<(String, FederationInfo)> = Vec::new();
             let mut last_err: Option<EcashError> = None;
             for (ep, res) in guardian_endpoints.iter().zip(results) {
                 match res {
@@ -2199,7 +2733,7 @@ impl EcashSession {
                         expected_fed_hash,
                         &ep.normalized_url,
                     ) {
-                        Ok(()) => valid_infos.push(cand),
+                        Ok(()) => valid_infos.push((ep.normalized_url.clone(), cand)),
                         Err(e) => last_err = Some(e),
                     },
                     Err(e) => last_err = Some(e),
@@ -2210,7 +2744,7 @@ impl EcashSession {
                     EcashError::InvalidToken("all guardians failed /v1/info quorum query".into())
                 }));
             }
-            info = select_quorum_verified_info(&valid_infos)?;
+            info = select_quorum_verified_info_from_sources(&valid_infos)?;
         }
 
         // Fetch and verify ML-DSA-65 attested Merkle root strictly over pinned IPs with
@@ -3287,14 +3821,296 @@ impl EcashSession {
     }
 }
 
+/// Return `true` if a persistent passphrase-rekey crash-recovery journal is present for `wallet_path`.
+pub fn has_pending_rekey(wallet_path: &Path) -> bool {
+    has_pending_wallet_rekey(wallet_path)
+}
+
+/// Inspect and recover any pending passphrase-rekey crash-recovery journal for `wallet_path`.
+///
+/// Safe to call when holding `WalletFileLock` (or when no concurrent rekey is active).
+pub fn recover_pending_rekey(wallet_path: &Path) -> Result<RekeyRecoveryStatus, EcashError> {
+    recover_pending_wallet_rekey(wallet_path).map_err(|e| EcashError::Storage(e.to_string()))
+}
+
+struct StagedEcashDir {
+    net: Network,
+    dir: PathBuf,
+    _lock: EcashDirLock,
+    wallet_data: Option<WalletData>,
+    outgoing_records: Option<Vec<OutgoingTokenRecord>>,
+}
+
+fn lock_and_decrypt_ecash_dirs(
+    wallet_path: &Path,
+    seed_fp: &str,
+    norm_old: Option<&str>,
+) -> Result<Vec<StagedEcashDir>, EcashError> {
+    let old_opt = norm_old.map(|s| s.to_string());
+    let mut staged = Vec::new();
+    let root_journal = ecash_root_dir(wallet_path, seed_fp).join(REKEY_JOURNAL_FILE);
+
+    // Acquire all network dir locks first so no concurrent session can race during recovery/rekey.
+    let mut locked_dirs = Vec::new();
+    for net in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+        let dir = ecash_network_dir(wallet_path, seed_fp, net);
+        if !dir.exists() {
+            continue;
+        }
+        let lock = EcashDirLock::acquire(&dir)?;
+        locked_dirs.push((net, dir, lock));
+    }
+
+    // Recover any interrupted eCash-only rekey journals before decrypting.
+    let _ =
+        recover_rekey_journal_at(&root_journal).map_err(|e| EcashError::Storage(e.to_string()))?;
+    for (_, dir, _) in &locked_dirs {
+        let dir_journal = dir.join(REKEY_JOURNAL_FILE);
+        let _ = recover_rekey_journal_at(&dir_journal)
+            .map_err(|e| EcashError::Storage(e.to_string()))?;
+    }
+
+    for (net, dir, lock) in locked_dirs {
+        let wallet_file = dir.join(WALLET_STATE_FILE);
+        let wallet_data = if wallet_file.exists() {
+            let old_store = WalletStore::new(&dir, old_opt.clone());
+            Some(old_store.load()?)
+        } else {
+            None
+        };
+
+        let outgoing_file = dir.join(OUTGOING_FILE);
+        let outgoing_records = if outgoing_file.exists() {
+            Some(load_outgoing(&dir, norm_old)?)
+        } else {
+            None
+        };
+
+        if wallet_data.is_some() || outgoing_records.is_some() {
+            staged.push(StagedEcashDir {
+                net,
+                dir,
+                _lock: lock,
+                wallet_data,
+                outgoing_records,
+            });
+        }
+    }
+    Ok(staged)
+}
+
+fn plan_ecash_staging_dirs(staged: &[StagedEcashDir]) -> Vec<PathBuf> {
+    staged
+        .iter()
+        .map(|item| {
+            item.dir.join(format!(
+                ".rekey-stage.{}.{}",
+                std::process::id(),
+                random_id("s")
+            ))
+        })
+        .collect()
+}
+
+fn plan_ecash_journal_entries(
+    staged: &[StagedEcashDir],
+    stage_dirs: &[PathBuf],
+) -> Vec<RekeyJournalEntry> {
+    let mut entries = Vec::new();
+    for (item, stage_dir) in staged.iter().zip(stage_dirs.iter()) {
+        if item.wallet_data.is_some() {
+            entries.push(RekeyJournalEntry {
+                staged_path: stage_dir.join(WALLET_STATE_FILE),
+                target_path: item.dir.join(WALLET_STATE_FILE),
+                blake3_hex: String::new(),
+            });
+        }
+        if item.outgoing_records.is_some() {
+            entries.push(RekeyJournalEntry {
+                staged_path: stage_dir.join(OUTGOING_FILE),
+                target_path: item.dir.join(OUTGOING_FILE),
+                blake3_hex: String::new(),
+            });
+        }
+    }
+    entries
+}
+
+fn stage_ecash_dirs_for_journal(
+    staged: &[StagedEcashDir],
+    stage_dirs: &[PathBuf],
+    norm_new: Option<&str>,
+) -> Result<Vec<RekeyJournalEntry>, EcashError> {
+    let new_opt = norm_new.map(|s| s.to_string());
+    let mut entries = Vec::new();
+    for (item, stage_dir) in staged.iter().zip(stage_dirs.iter()) {
+        ensure_private_dir(stage_dir)?;
+
+        if let Some(data) = &item.wallet_data {
+            let staged_store = WalletStore::new(stage_dir, new_opt.clone());
+            staged_store.save(data)?;
+            let _verified =
+                CashWallet::open(stage_dir, to_core_network(item.net), new_opt.clone())?;
+            let staged_file = stage_dir.join(WALLET_STATE_FILE);
+            let hash =
+                blake3_file_hex(&staged_file).map_err(|e| EcashError::Storage(e.to_string()))?;
+            entries.push(RekeyJournalEntry {
+                staged_path: staged_file,
+                target_path: item.dir.join(WALLET_STATE_FILE),
+                blake3_hex: hash,
+            });
+        }
+        if let Some(records) = &item.outgoing_records {
+            save_outgoing(stage_dir, records, norm_new)?;
+            let _verified = load_outgoing(stage_dir, norm_new)?;
+            let staged_file = stage_dir.join(OUTGOING_FILE);
+            let hash =
+                blake3_file_hex(&staged_file).map_err(|e| EcashError::Storage(e.to_string()))?;
+            entries.push(RekeyJournalEntry {
+                staged_path: staged_file,
+                target_path: item.dir.join(OUTGOING_FILE),
+                blake3_hex: hash,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Crash-atomic passphrase rekey across BOTH the L1 wallet file (`wallet_path`) AND all existing
+/// eCash sidecar network directories (`mainnet`, `testnet`, `devnet`).
+///
+/// Uses a persistent write-ahead staging journal (`<canonical_wallet_path>.rekey-journal.json`):
+/// 1. Pre-records all planned `.rekey-stage.*` directories and staged file paths in the
+///    `preparing` journal BEFORE creating any directory or writing any staged file.
+/// 2. Stages and verifies the newly encrypted L1 wallet file AND every eCash `wallet.json` /
+///    `outgoing.enc` file before touching any live file.
+/// 3. Atomically persists the `committing` journal with BLAKE3 checksums of every staged file.
+/// 4. Renames all staged files onto their canonical targets (syncing parent directories) and
+///    removes the journal.
+///
+/// - Any failure or crash BEFORE the commit marker leaves L1 and eCash untouched on `old_pass`,
+///   and recovery cleans up every planned staging directory/file with zero orphans.
+/// - Any crash AFTER the commit marker is automatically rolled forward to `new_pass` on next
+///   `WalletFileLock::acquire`, `EcashSession::open`, or explicit [`recover_pending_rekey`].
+///
+/// Callers must hold `WalletFileLock` (or ensure no concurrent writer) and close any open
+/// [`EcashSession`] first. Returns the number of eCash network directories rekeyed.
+pub fn rekey_wallet_and_ecash_passphrase(
+    wallet_path: &Path,
+    l1_wallet: &L1Wallet,
+    old_pass: Option<&str>,
+    new_pass: Option<&str>,
+) -> Result<usize, EcashError> {
+    let canonical_wallet = canonicalize_wallet_path(wallet_path);
+    let journal_path = wallet_rekey_journal_path(&canonical_wallet);
+
+    // If a prior crash left a journal, handle it cleanly before starting a new rekey.
+    match recover_pending_wallet_rekey(&canonical_wallet)
+        .map_err(|e| EcashError::Storage(e.to_string()))?
+    {
+        RekeyRecoveryStatus::None | RekeyRecoveryStatus::CleanedStaleStaging => {}
+        RekeyRecoveryStatus::RolledForward => {
+            return Err(EcashError::Storage(
+                "recovered a previously interrupted passphrase rekey (new passphrase is now active); reopen/unlock the wallet before rekeying again".into(),
+            ));
+        }
+    }
+
+    let norm_old = normalize_passphrase(old_pass);
+    let norm_new = normalize_passphrase(new_pass);
+
+    let staged_ecash = match l1_wallet.ecash_seed_fingerprint_12hex()? {
+        Some(seed_fp) => lock_and_decrypt_ecash_dirs(wallet_path, &seed_fp, norm_old)?,
+        None => Vec::new(),
+    };
+
+    let l1_parent = canonical_wallet
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let l1_name = canonical_wallet
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wallet.json");
+    let staged_l1_path = l1_parent.join(format!(
+        ".{l1_name}.rekey-new.{}.{}",
+        std::process::id(),
+        random_id("l1")
+    ));
+
+    // Pre-determine and persist ALL staging directories and staged file paths in the `Preparing`
+    // journal BEFORE creating any directory or writing any staged file.
+    let ecash_stage_dirs = plan_ecash_staging_dirs(&staged_ecash);
+    let mut planned_entries = plan_ecash_journal_entries(&staged_ecash, &ecash_stage_dirs);
+    planned_entries.push(RekeyJournalEntry {
+        staged_path: staged_l1_path.clone(),
+        target_path: canonical_wallet.clone(),
+        blake3_hex: String::new(),
+    });
+
+    let mut journal = RekeyJournal {
+        version: 1,
+        phase: RekeyJournalPhase::Preparing,
+        entries: planned_entries,
+        staging_dirs: ecash_stage_dirs.clone(),
+    };
+    write_rekey_journal(&journal_path, &journal).map_err(|e| EcashError::Storage(e.to_string()))?;
+
+    let stage_res: Result<Vec<RekeyJournalEntry>, EcashError> = (|| {
+        // 1. Stage & verify all eCash network files.
+        let mut entries = stage_ecash_dirs_for_journal(&staged_ecash, &ecash_stage_dirs, norm_new)?;
+
+        // 2. Stage & verify the L1 wallet file on the same filesystem as canonical_wallet.
+        l1_wallet
+            .save_with_passphrase(&staged_l1_path, norm_new)
+            .map_err(|e| EcashError::Storage(e.to_string()))?;
+        L1Wallet::verify_saved_wallet_readable(&staged_l1_path, norm_new).map_err(|e| {
+            EcashError::Storage(format!("staged L1 wallet verification failed: {e}"))
+        })?;
+        let l1_hash =
+            blake3_file_hex(&staged_l1_path).map_err(|e| EcashError::Storage(e.to_string()))?;
+        entries.push(RekeyJournalEntry {
+            staged_path: staged_l1_path.clone(),
+            target_path: canonical_wallet.clone(),
+            blake3_hex: l1_hash,
+        });
+        Ok(entries)
+    })();
+
+    let committed_entries = match stage_res {
+        Ok(entries) => entries,
+        Err(err) => {
+            cleanup_rekey_staging_and_journal(&journal_path, &journal);
+            return Err(err);
+        }
+    };
+
+    // Durable commit point: write `committing` journal with every staged file's BLAKE3 digest.
+    journal.entries = committed_entries;
+    journal.phase = RekeyJournalPhase::Committing;
+    if let Err(e) = write_rekey_journal(&journal_path, &journal) {
+        cleanup_rekey_staging_and_journal(&journal_path, &journal);
+        return Err(EcashError::Storage(e.to_string()));
+    }
+
+    // Apply all renames atomically and clean up journal + empty staging dirs.
+    apply_rekey_journal_entries(&journal).map_err(|e| EcashError::Storage(e.to_string()))?;
+    for dir in &journal.staging_dirs {
+        let _ = fs::remove_dir(dir);
+    }
+    let _ = remove_file_and_sync_parent(&journal_path);
+    Ok(staged_ecash.len())
+}
+
 /// Re-encrypt (or remove/add encryption on) all existing eCash sidecar network directories
-/// (`mainnet`, `testnet`, `devnet`) for `wallet_path` + `l1_wallet` — atomically rekeying BOTH `wallet.json`
-/// (via `WalletStore`) and `outgoing.enc` using two-phase commit (all locks acquired and all
-/// files decrypted & snapshotted before any write occurs; any write failure rolls back all files).
+/// (`mainnet`, `testnet`, `devnet`) for `wallet_path` + `l1_wallet` — crash-atomically rekeying
+/// BOTH `wallet.json` (via `WalletStore`) and `outgoing.enc` using a persistent write-ahead
+/// staging journal (`.rekey-journal.json`).
 ///
 /// Returns the number of network directories rekeyed.
 /// Note: close any open [`EcashSession`] on those directories first (or use
-/// [`EcashSession::rekey_in_place`] for an open session).
+/// [`EcashSession::rekey_in_place`] for an open session, or
+/// [`rekey_wallet_and_ecash_passphrase`] to rekey L1 + eCash together).
 pub fn rekey_ecash_passphrase(
     wallet_path: &Path,
     l1_wallet: &L1Wallet,
@@ -3306,97 +4122,48 @@ pub fn rekey_ecash_passphrase(
     };
     let norm_old = normalize_passphrase(old_pass);
     let norm_new = normalize_passphrase(new_pass);
-    let old_opt = norm_old.map(|s| s.to_string());
-    let new_opt = norm_new.map(|s| s.to_string());
 
-    struct StagedDir {
-        dir: PathBuf,
-        _lock: EcashDirLock,
-        wallet_data: Option<WalletData>,
-        wallet_orig_bytes: Option<Zeroizing<Vec<u8>>>,
-        outgoing_records: Option<Vec<OutgoingTokenRecord>>,
-        outgoing_orig_bytes: Option<Zeroizing<Vec<u8>>>,
+    let staged = lock_and_decrypt_ecash_dirs(wallet_path, &seed_fp, norm_old)?;
+    if staged.is_empty() {
+        return Ok(0);
     }
 
-    // Phase 1: Acquire all locks, snapshot raw bytes, and verify/decrypt every file before writing anything.
-    let mut staged = Vec::new();
-    for net in [Network::Mainnet, Network::Testnet, Network::Devnet] {
-        let dir = ecash_network_dir(wallet_path, &seed_fp, net);
-        if !dir.exists() {
-            continue;
-        }
-        let lock = EcashDirLock::acquire(&dir)?;
+    let root_dir = ecash_root_dir(wallet_path, &seed_fp);
+    ensure_private_dir(&root_dir)?;
+    let journal_path = root_dir.join(REKEY_JOURNAL_FILE);
 
-        let wallet_file = dir.join(WALLET_STATE_FILE);
-        let (wallet_data, wallet_orig_bytes) = if wallet_file.exists() {
-            let orig = Zeroizing::new(fs::read(&wallet_file)?);
-            let old_store = WalletStore::new(&dir, old_opt.clone());
-            let data = old_store.load()?;
-            (Some(data), Some(orig))
-        } else {
-            (None, None)
-        };
+    let ecash_stage_dirs = plan_ecash_staging_dirs(&staged);
+    let planned_entries = plan_ecash_journal_entries(&staged, &ecash_stage_dirs);
+    let mut journal = RekeyJournal {
+        version: 1,
+        phase: RekeyJournalPhase::Preparing,
+        entries: planned_entries,
+        staging_dirs: ecash_stage_dirs.clone(),
+    };
+    write_rekey_journal(&journal_path, &journal).map_err(|e| EcashError::Storage(e.to_string()))?;
 
-        let outgoing_file = dir.join(OUTGOING_FILE);
-        let (outgoing_records, outgoing_orig_bytes) = if outgoing_file.exists() {
-            let orig = Zeroizing::new(fs::read(&outgoing_file)?);
-            let records = load_outgoing(&dir, norm_old)?;
-            (Some(records), Some(orig))
-        } else {
-            (None, None)
-        };
-
-        if wallet_data.is_some() || outgoing_records.is_some() {
-            staged.push(StagedDir {
-                dir,
-                _lock: lock,
-                wallet_data,
-                wallet_orig_bytes,
-                outgoing_records,
-                outgoing_orig_bytes,
-            });
-        }
-    }
-
-    // Phase 2: Commit all writes, tracking every modified file so any failure rolls back cleanly.
-    let mut written_backups: Vec<(PathBuf, Zeroizing<Vec<u8>>)> = Vec::new();
-    let commit_res: Result<usize, EcashError> = (|| {
-        for item in &staged {
-            if let (Some(data), Some(orig)) = (&item.wallet_data, &item.wallet_orig_bytes) {
-                let wallet_file = item.dir.join(WALLET_STATE_FILE);
-                let new_store = WalletStore::new(&item.dir, new_opt.clone());
-                new_store.save(data)?;
-                written_backups.push((wallet_file, orig.clone()));
-            }
-            if let (Some(records), Some(orig)) = (&item.outgoing_records, &item.outgoing_orig_bytes)
-            {
-                let outgoing_file = item.dir.join(OUTGOING_FILE);
-                save_outgoing(&item.dir, records, norm_new)?;
-                written_backups.push((outgoing_file, orig.clone()));
-            }
-        }
-        Ok(staged.len())
-    })();
-
-    match commit_res {
-        Ok(count) => Ok(count),
+    let committed_entries = match stage_ecash_dirs_for_journal(&staged, &ecash_stage_dirs, norm_new)
+    {
+        Ok(entries) => entries,
         Err(err) => {
-            let mut rollback_errs = Vec::new();
-            for (path, orig_bytes) in written_backups.into_iter().rev() {
-                if let Err(rb_err) = write_file_atomic_0600(&path, &orig_bytes) {
-                    rollback_errs.push(format!("{}: {rb_err}", path.display()));
-                }
-            }
-            if rollback_errs.is_empty() {
-                Err(err)
-            } else {
-                Err(EcashError::Storage(format!(
-                    "{err} (additionally, rollback failed: {})",
-                    rollback_errs.join("; ")
-                )))
-            }
+            cleanup_rekey_staging_and_journal(&journal_path, &journal);
+            return Err(err);
         }
+    };
+
+    journal.entries = committed_entries;
+    journal.phase = RekeyJournalPhase::Committing;
+    if let Err(e) = write_rekey_journal(&journal_path, &journal) {
+        cleanup_rekey_staging_and_journal(&journal_path, &journal);
+        return Err(EcashError::Storage(e.to_string()));
     }
+
+    apply_rekey_journal_entries(&journal).map_err(|e| EcashError::Storage(e.to_string()))?;
+    for dir in &journal.staging_dirs {
+        let _ = fs::remove_dir(dir);
+    }
+    let _ = remove_file_and_sync_parent(&journal_path);
+    Ok(staged.len())
 }
 
 /// Remove duplicate or empty URLs from a comma/whitespace-separated user input string.
@@ -3580,11 +4347,11 @@ mod tests {
                 "https://testmint.scruple.money:8443/",
                 "https://testmint.scruple.money:8443",
             ),
-            ("HTTPS://Mint.Scruple.Money/", "HTTPS://Mint.Scruple.Money"),
+            ("HTTPS://Mint.Scruple.Money/", "https://mint.scruple.money"),
             ("https://93.184.216.34", "https://93.184.216.34"),
             (
                 "https://[2606:2800:220:1:248:1893:25c8:1946]:443",
-                "https://[2606:2800:220:1:248:1893:25c8:1946]:443",
+                "https://[2606:2800:220:1:248:1893:25c8:1946]",
             ),
         ];
         for (input, expected) in allowed {
@@ -4393,5 +5160,537 @@ mod tests {
                 "malformed chunked input must return Err without panicking: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_single_gateway_url_canonicalizes_rfc3986_paths_percent_encoding_and_ipv6() {
+        // Path dot-segments, duplicate slashes, and unreserved percent-encoding all collapse identically.
+        let expected = "https://1.1.1.1/mint";
+        for alias in [
+            "https://1.1.1.1/mint",
+            "https://1.1.1.1/mint/",
+            "https://1.1.1.1/mint/.",
+            "https://1.1.1.1/mint//.",
+            "https://1.1.1.1/x/../mint",
+            "https://1.1.1.1/%6dint",
+            "https://1.1.1.1/x/%2e%2e/mint/",
+            "https://1.1.1.1/mint/%2e",
+            "HTTPS://1.1.1.1:443///a/b/../../mint/",
+        ] {
+            let parsed = parse_single_gateway_url(alias).unwrap_or_else(|e| {
+                panic!("expected '{alias}' to parse cleanly, got {e}");
+            });
+            assert_eq!(parsed.normalized, expected, "alias: {alias}");
+            assert_eq!(parsed.base_path, "/mint", "alias: {alias}");
+        }
+
+        // Reserved percent-encoding keeps uppercase hex.
+        let reserved = parse_single_gateway_url("https://1.1.1.1/mint/%2f/v1").unwrap();
+        assert_eq!(reserved.base_path, "/mint/%2F/v1");
+
+        // Malformed percent-encodings, control chars, and query/fragment are rejected.
+        for bad in [
+            "https://1.1.1.1/mint/%",
+            "https://1.1.1.1/mint/%2",
+            "https://1.1.1.1/mint/%ZZ",
+            "https://1.1.1.1/mint/%00",
+            "https://1.1.1.1/mint/%0a",
+            "https://1.1.1.1/mint?foo=bar",
+            "https://1.1.1.1/mint#frag",
+        ] {
+            assert!(
+                parse_single_gateway_url(bad).is_err(),
+                "malformed URL '{bad}' must be rejected"
+            );
+        }
+
+        // IPv6 literals canonicalize via RFC 5952 `Ipv6Addr::to_string()`.
+        let v6_a =
+            parse_single_gateway_url("https://[2001:0db8:0000:0000:0000:0000:0000:0001]:443/")
+                .unwrap();
+        let v6_b = parse_single_gateway_url("HTTPS://[2001:DB8::1]/./").unwrap();
+        let v6_c = parse_single_gateway_url("https://[2001:db8:0::0001]/a/..").unwrap();
+        assert_eq!(v6_a.normalized, "https://[2001:db8::1]");
+        assert_eq!(v6_b.normalized, v6_a.normalized);
+        assert_eq!(v6_c.normalized, v6_a.normalized);
+        assert_eq!(v6_a.host, "2001:db8::1");
+    }
+
+    #[test]
+    fn deduplicate_pinned_endpoints_collapses_url_aliases_and_preserves_cdn_and_multipath_guardians(
+    ) {
+        // 1. URL aliases (dot-segments, duplicate slashes, percent-encoded unreserved chars,
+        //    default port, uppercase, and IPv6 representations) collapse to 1 endpoint.
+        let aliases: Vec<PinnedGatewayEndpoint> = [
+            "https://1.1.1.1/mint",
+            "https://1.1.1.1/mint/",
+            "https://1.1.1.1/mint/.",
+            "https://1.1.1.1:443/x/../mint",
+            "https://1.1.1.1//mint",
+            "https://1.1.1.1/%6dint",
+        ]
+        .into_iter()
+        .map(|u| resolve_pinned_gateway_endpoint(u, true).unwrap())
+        .collect();
+        assert_eq!(deduplicate_pinned_endpoints(aliases).len(), 1);
+
+        let v6_aliases: Vec<PinnedGatewayEndpoint> = [
+            "https://[2001:0db8:0000::0001]/mint",
+            "HTTPS://[2001:DB8::1]:443/x/../%6dint/",
+        ]
+        .into_iter()
+        .map(|u| resolve_pinned_gateway_endpoint(u, true).unwrap())
+        .collect();
+        assert_eq!(deduplicate_pinned_endpoints(v6_aliases).len(), 1);
+
+        // 2. Distinct hostnames sharing a CDN/reverse-proxy `(ip, port)` (SNI) remain distinct!
+        let cdn_g1 = PinnedGatewayEndpoint {
+            normalized_url: "https://g1.fed.example".into(),
+            is_https: true,
+            host: "g1.fed.example".into(),
+            host_header: "g1.fed.example".into(),
+            base_path: String::new(),
+            pinned_addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)),
+                443,
+            )],
+        };
+        let cdn_g2 = PinnedGatewayEndpoint {
+            normalized_url: "https://g2.fed.example".into(),
+            is_https: true,
+            host: "g2.fed.example".into(),
+            host_header: "g2.fed.example".into(),
+            base_path: String::new(),
+            pinned_addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)),
+                443,
+            )],
+        };
+        let cdn_g3 = PinnedGatewayEndpoint {
+            normalized_url: "https://g3.fed.example".into(),
+            is_https: true,
+            host: "g3.fed.example".into(),
+            host_header: "g3.fed.example".into(),
+            base_path: String::new(),
+            pinned_addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(104, 18, 1, 1)),
+                443,
+            )],
+        };
+        assert_eq!(
+            deduplicate_pinned_endpoints(vec![cdn_g1, cdn_g2, cdn_g3]).len(),
+            3
+        );
+
+        // 3. Distinct canonical base paths on a shared reverse-proxy host remain distinct!
+        let mp1 = resolve_pinned_gateway_endpoint("https://1.1.1.1/g1", true).unwrap();
+        let mp2 = resolve_pinned_gateway_endpoint("https://1.1.1.1/g2", true).unwrap();
+        let mp3 = resolve_pinned_gateway_endpoint("https://1.1.1.1/g3", true).unwrap();
+        assert_eq!(deduplicate_pinned_endpoints(vec![mp1, mp2, mp3]).len(), 3);
+
+        // 4. Distinct local/devnet ports on 127.0.0.1 remain distinct endpoints.
+        let l1 = resolve_pinned_gateway_endpoint("http://127.0.0.1:18081", false).unwrap();
+        let l2 = resolve_pinned_gateway_endpoint("http://127.0.0.1:18082", false).unwrap();
+        let l3 = resolve_pinned_gateway_endpoint("http://127.0.0.1:18083", false).unwrap();
+        assert_eq!(deduplicate_pinned_endpoints(vec![l1, l2, l3]).len(), 3);
+    }
+
+    #[test]
+    fn auto_join_and_quorum_reject_url_aliases_and_allow_cdn_and_distinct_path_guardians() {
+        use scruple_cash_core::{
+            compute_federation_id, CustodyConfig, CustodyMode, FederationInfo, FederationStatus,
+            FeePolicy, GuardianDescriptor, L1Policy, MintLimits, Network as CoreNetwork, TreesInfo,
+            SUITE_PQ_STARK_BLAKE3,
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let make_guardian = |id: u8, url: String, seed: u8| {
+            let (cold_pk, _) = crate::crypto::generate_keypair_from_seed([seed; 32]);
+            let (hot_pk, _) = crate::crypto::generate_keypair_from_seed([seed.wrapping_add(1); 32]);
+            GuardianDescriptor {
+                guardian_id: id,
+                name: format!("g{id}"),
+                url,
+                mldsa65_pk: vec![seed; 1952],
+                cold_master_pk: cold_pk,
+                hot_master_pk: hot_pk,
+            }
+        };
+        let make_info = |guardians: Vec<GuardianDescriptor>| {
+            let fed_id = compute_federation_id(3, 4, SUITE_PQ_STARK_BLAKE3, &guardians).unwrap();
+            FederationInfo {
+                federation_id: fed_id,
+                network: CoreNetwork::Testnet,
+                suite_id: SUITE_PQ_STARK_BLAKE3,
+                status: FederationStatus::Active,
+                migration_target_fed_id: None,
+                migration_deadline_unix: None,
+                custody: CustodyConfig {
+                    mode: CustodyMode::FederatedXsl2Tiered,
+                    threshold: 3,
+                    guardians_total: 4,
+                    guardians,
+                    cold_vault_addrs: vec!["txsl1zcold".into()],
+                    hot_pool_addrs: vec!["txsl1zhot".into()],
+                    hot_pool_cap_grains: 1_000_000,
+                    hot_hourly_rate_limit_grains: 100_000,
+                    hot_daily_rate_limit_grains: 500_000,
+                    hot_refill_threshold_grains: 50_000,
+                },
+                trees: TreesInfo {
+                    active_tree_id: 1,
+                    retired_trees: vec![],
+                },
+                fees: FeePolicy {
+                    swap_fee_grains: 1,
+                    min_melt_fee_reserve_grains: 5_000,
+                },
+                limits: MintLimits {
+                    min_mint_grains: 5_000,
+                    max_mint_grains: 100_000_000_000,
+                    min_melt_grains: 5_000,
+                    max_melt_grains: 50_000_000_000,
+                    max_stark_proof_bytes: 65_536,
+                    max_total_deposits_grains: None,
+                },
+                l1_policy: L1Policy {
+                    standard_confirmations: 1,
+                    fast_confirmations: None,
+                    fast_mint_max_grains: 0,
+                    melt_batch_interval_secs: 120,
+                    melt_timeout_secs: 86_400,
+                    late_deposit_monitor_secs: 2_592_000,
+                },
+                epoch_id: 1,
+                epoch_timestamp: 1_750_000_000,
+                bft_epoch_seq: None,
+            }
+        };
+
+        // 1. End-to-end auto-join rejects a malicious server advertising URL aliases (`/mint`,
+        //    `/mint/.`, `/x/../mint`, `/%6dint`) to inflate a 3-of-4 quorum.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let aliased_info = make_info(vec![
+            make_guardian(0, format!("{base_url}/mint"), 0x11),
+            make_guardian(1, format!("{base_url}/mint/."), 0x22),
+            make_guardian(2, format!("{base_url}/x/../mint"), 0x33),
+            make_guardian(3, format!("{base_url}/%6dint"), 0x44),
+        ]);
+        let aliased_fed_id = aliased_info.federation_id;
+        let body = serde_json::to_vec(&aliased_info).unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+
+        let (tmp_dir, wallet_path) = temp_wallet_path("url_alias_quorum");
+        let (l1_wallet, _) = L1Wallet::create_new();
+        let mut session =
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+        let err = session
+            .auto_join_token_gateway_inner(
+                &base_url,
+                &hex::encode(aliased_fed_id),
+                aliased_fed_id,
+                false,
+                false,
+            )
+            .expect_err("aliased guardian URLs must be rejected");
+        assert!(
+            err.to_string()
+                .contains("duplicate or aliased guardian URL"),
+            "unexpected error: {err}"
+        );
+        srv.join().unwrap();
+        drop(session);
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 2. Quorum voting collapses aliased source URLs to 1 vote and ignores unadvertised URLs.
+        let multipath_info = make_info(vec![
+            make_guardian(0, "https://fed.example.com/g1".into(), 0x11),
+            make_guardian(1, "https://fed.example.com/g2".into(), 0x22),
+            make_guardian(2, "https://fed.example.com/g3".into(), 0x33),
+            make_guardian(3, "https://fed.example.com/g4".into(), 0x44),
+        ]);
+        let alias_votes = vec![
+            ("https://fed.example.com/g1".into(), multipath_info.clone()),
+            (
+                "https://fed.example.com/g1/.".into(),
+                multipath_info.clone(),
+            ),
+            (
+                "https://fed.example.com/x/../g1".into(),
+                multipath_info.clone(),
+            ),
+            (
+                "https://fed.example.com//%671".into(),
+                multipath_info.clone(),
+            ),
+            (
+                "https://fed.example.com/unadvertised".into(),
+                multipath_info.clone(),
+            ),
+        ];
+        assert!(
+            select_quorum_verified_info_from_sources(&alias_votes).is_err(),
+            "aliased and unadvertised URLs must collapse to 1 vote (< threshold 3)"
+        );
+
+        // 3. Legitimate multi-path guardians (`/g1`, `/g2`, `/g3`) advertised by distinct
+        //    guardians satisfy the 3-of-4 quorum!
+        let multipath_votes = vec![
+            ("https://fed.example.com/g1".into(), multipath_info.clone()),
+            ("https://fed.example.com/g2".into(), multipath_info.clone()),
+            ("https://fed.example.com/g3".into(), multipath_info.clone()),
+        ];
+        assert!(
+            select_quorum_verified_info_from_sources(&multipath_votes).is_ok(),
+            "distinct canonical guardian paths must satisfy 3-of-4 quorum"
+        );
+
+        // 4. Legitimate CDN/SNI guardians (distinct hostnames sharing an IP:port) satisfy quorum!
+        let cdn_info = make_info(vec![
+            make_guardian(0, "https://g1.cdn-fed.example".into(), 0x51),
+            make_guardian(1, "https://g2.cdn-fed.example".into(), 0x52),
+            make_guardian(2, "https://g3.cdn-fed.example".into(), 0x53),
+            make_guardian(3, "https://g4.cdn-fed.example".into(), 0x54),
+        ]);
+        let cdn_votes = vec![
+            ("https://g1.cdn-fed.example".into(), cdn_info.clone()),
+            ("https://g2.cdn-fed.example".into(), cdn_info.clone()),
+            ("https://g3.cdn-fed.example".into(), cdn_info.clone()),
+        ];
+        assert!(
+            select_quorum_verified_info_from_sources(&cdn_votes).is_ok(),
+            "distinct CDN/SNI guardian hostnames must satisfy 3-of-4 quorum"
+        );
+
+        // 5. Duplicate IPv6 aliases in `FederationInfo` are rejected by quorum validation.
+        let v6_dup_info = make_info(vec![
+            make_guardian(0, "https://[2001:0db8::1]".into(), 0x61),
+            make_guardian(1, "https://[2001:db8:0:0::1]:443/".into(), 0x62),
+            make_guardian(2, "https://[2001:db8::2]".into(), 0x63),
+            make_guardian(3, "https://[2001:db8::3]".into(), 0x64),
+        ]);
+        assert!(
+            select_quorum_verified_info(&[
+                v6_dup_info.clone(),
+                v6_dup_info.clone(),
+                v6_dup_info.clone()
+            ])
+            .is_err(),
+            "duplicate IPv6 guardian aliases in FederationInfo must be rejected"
+        );
+    }
+
+    #[test]
+    fn resolve_with_timeout_fn_enforces_deadline_and_cooldown_without_starving_other_hosts() {
+        let slow_host = format!("slow-{}.invalid", random_id("dns"));
+        let start = Instant::now();
+        let err = resolve_with_timeout_fn(
+            &slow_host,
+            Duration::from_millis(50),
+            "https://slow.example",
+            || {
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    443,
+                )])
+            },
+        )
+        .expect_err("slow DNS lookup must time out");
+        let elapsed = start.elapsed();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "timeout helper took too long: {elapsed:?}"
+        );
+
+        // Immediate repeat for the timed-out host MUST fail fast via cooldown without spawning
+        // another thread or holding another permit.
+        let cd_start = Instant::now();
+        let cd_err = resolve_with_timeout_fn(
+            &slow_host,
+            Duration::from_secs(5),
+            "https://slow.example",
+            || {
+                panic!("cooldown must short-circuit before invoking resolver");
+            },
+        )
+        .expect_err("timed-out host must be in cooldown");
+        assert!(
+            cd_err.to_string().contains("cooling down"),
+            "unexpected cooldown error: {cd_err}"
+        );
+        assert!(cd_start.elapsed() < Duration::from_millis(100));
+
+        // Per-host concurrency cap (`MAX_CONCURRENT_DNS_PER_HOST = 2`) blocks a 3rd lookup for
+        // the same host while an unrelated host STILL resolves immediately.
+        let busy_host = format!("busy-{}.invalid", random_id("dns"));
+        let other_host = format!("good-{}.invalid", random_id("dns"));
+        let p1 = DnsLookupPermit::try_acquire(&busy_host).unwrap();
+        let p2 = DnsLookupPermit::try_acquire(&busy_host).unwrap();
+        let per_host_err = DnsLookupPermit::try_acquire(&busy_host)
+            .err()
+            .expect("3rd concurrent lookup for same host must be rejected");
+        assert!(per_host_err.to_string().contains("too many concurrent DNS"));
+
+        let ok_addrs = resolve_with_timeout_fn(
+            &other_host,
+            Duration::from_secs(1),
+            "https://good.example",
+            || {
+                Ok(vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    443,
+                )])
+            },
+        )
+        .expect("unrelated host must resolve cleanly while another host is capped");
+        assert_eq!(ok_addrs.len(), 1);
+        drop(p1);
+        drop(p2);
+    }
+
+    #[test]
+    fn rekey_wallet_and_ecash_passphrase_roundtrip_and_crash_recovery() {
+        let (tmp_dir, wallet_path) = temp_wallet_path("rekey_atomic_l2");
+        let (l1_wallet, _phrase) = L1Wallet::create_new();
+        l1_wallet.save(&wallet_path).expect("save plaintext L1");
+
+        // Create eCash store + outgoing.enc on Testnet, then close session before combined rekey.
+        {
+            let session =
+                EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+            let rec = OutgoingTokenRecord {
+                id: "out_1".into(),
+                fed_id: "aa".repeat(32),
+                amount_grains: 50_000,
+                fee_grains: 1,
+                memo: "rekey test".into(),
+                token: "scashAtest".into(),
+                tree_id: 1,
+                leaf_indices: vec![0],
+                nullifiers_hex: vec!["bb".repeat(32)],
+                created_unix: 1_750_000_000,
+                status: super::super::types::OutgoingTokenStatus::Unclaimed,
+            };
+            save_outgoing(session.dir(), &[rec], None).unwrap();
+        }
+
+        // 1. Encrypt both L1 and eCash atomically (None -> "pass1").
+        let count =
+            rekey_wallet_and_ecash_passphrase(&wallet_path, &l1_wallet, None, Some("pass1"))
+                .expect("combined encrypt");
+        assert_eq!(count, 1);
+        assert!(!has_pending_rekey(&wallet_path));
+        assert!(L1Wallet::is_encrypted_file(&wallet_path).unwrap());
+        let loaded_l1 = L1Wallet::load(&wallet_path, Some("pass1")).unwrap();
+        assert_eq!(loaded_l1.keys[0].address, l1_wallet.keys[0].address);
+
+        {
+            let sess =
+                EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("pass1"))
+                    .expect("ecash opens with pass1");
+            assert_eq!(sess.outgoing.len(), 1);
+            assert_eq!(sess.outgoing[0].id, "out_1");
+        }
+
+        // 2. Rekey "pass1" -> "pass2", verifying old passphrase is rejected afterwards.
+        rekey_wallet_and_ecash_passphrase(&wallet_path, &l1_wallet, Some("pass1"), Some("pass2"))
+            .expect("rekey pass1 -> pass2");
+        assert!(L1Wallet::load(&wallet_path, Some("pass1")).is_err());
+        assert!(L1Wallet::load(&wallet_path, Some("pass2")).is_ok());
+        assert!(
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("pass1")).is_err()
+        );
+
+        // 3. Simulate a mid-commit crash where eCash `wallet.json` already moved to "pass3",
+        //    while `outgoing.enc` and L1 `wallet.json` are still staged under a `Committing` journal.
+        let seed_fp = l1_wallet.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        let net_dir = ecash_network_dir(&wallet_path, &seed_fp, Network::Testnet);
+        let stage_dir = net_dir.join(".rekey-stage.crashsim");
+        ensure_private_dir(&stage_dir).unwrap();
+
+        let ecash_data = WalletStore::new(&net_dir, Some("pass2".into()))
+            .load()
+            .unwrap();
+        let outgoing_recs = load_outgoing(&net_dir, Some("pass2")).unwrap();
+
+        // Stage all 3 files with "pass3".
+        WalletStore::new(&stage_dir, Some("pass3".into()))
+            .save(&ecash_data)
+            .unwrap();
+        save_outgoing(&stage_dir, &outgoing_recs, Some("pass3")).unwrap();
+        let staged_ecash_wallet = stage_dir.join(WALLET_STATE_FILE);
+        let staged_outgoing = stage_dir.join(OUTGOING_FILE);
+        let staged_l1 = tmp_dir.join(".wallet.json.rekey-crashsim");
+        l1_wallet.save_encrypted(&staged_l1, "pass3").unwrap();
+
+        let journal = RekeyJournal {
+            version: 1,
+            phase: RekeyJournalPhase::Committing,
+            entries: vec![
+                RekeyJournalEntry {
+                    staged_path: staged_ecash_wallet.clone(),
+                    target_path: net_dir.join(WALLET_STATE_FILE),
+                    blake3_hex: blake3_file_hex(&staged_ecash_wallet).unwrap(),
+                },
+                RekeyJournalEntry {
+                    staged_path: staged_outgoing.clone(),
+                    target_path: net_dir.join(OUTGOING_FILE),
+                    blake3_hex: blake3_file_hex(&staged_outgoing).unwrap(),
+                },
+                RekeyJournalEntry {
+                    staged_path: staged_l1.clone(),
+                    target_path: canonicalize_wallet_path(&wallet_path),
+                    blake3_hex: blake3_file_hex(&staged_l1).unwrap(),
+                },
+            ],
+            staging_dirs: vec![stage_dir.clone()],
+        };
+        let journal_path = wallet_rekey_journal_path(&wallet_path);
+        write_rekey_journal(&journal_path, &journal).unwrap();
+
+        // Simulate crash AFTER first rename (eCash wallet.json moved, outgoing.enc & L1 still staged).
+        fs::rename(&staged_ecash_wallet, net_dir.join(WALLET_STATE_FILE)).unwrap();
+        assert!(has_pending_rekey(&wallet_path));
+
+        // Recovery rolls forward the remaining entries cleanly!
+        assert_eq!(
+            recover_pending_rekey(&wallet_path).unwrap(),
+            RekeyRecoveryStatus::RolledForward
+        );
+        assert!(!has_pending_rekey(&wallet_path));
+        assert!(L1Wallet::load(&wallet_path, Some("pass3")).is_ok());
+        {
+            let mut sess =
+                EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("pass3"))
+                    .expect("ecash opens cleanly after crash roll-forward");
+            assert_eq!(sess.outgoing.len(), 1);
+            // Also verify `rekey_in_place` roundtrip using the persistent journal.
+            sess.rekey_in_place(Some("pass4")).expect("rekey_in_place");
+        }
+        assert!(
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("pass4")).is_ok()
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

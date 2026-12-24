@@ -287,7 +287,8 @@ fn wait_tip_requires_the_same_cookie_as_every_other_call() {
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(
         s,
-        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        node.addr,
         body.len()
     )
     .unwrap();
@@ -324,7 +325,8 @@ fn waiters_beyond_the_cap_get_the_existing_503_text_and_slots_are_released() {
     );
     write!(
         s,
-        "POST / HTTP/1.1\r\nHost: x\r\nX-Scruple-Cookie: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        node.addr,
         node.cookie,
         body.len()
     )

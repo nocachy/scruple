@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use scruple::chain::{ChainConfig, ChainError, ChainState};
+use scruple::chain::{ChainError, ChainState};
 use scruple::crypto::{format_address_bech32m, parse_address_for_network, sign_message, Hash32};
 use scruple::p2p::{start_p2p_with_addr, NodeContext};
 use scruple::params::{
@@ -586,16 +586,7 @@ fn pruned_node_address_history_and_reorg_safe_wallet_reconciliation() {
     let dir = temp_dir("pruned_hist_reorg");
     let params = NetworkParams::for_network(Network::Devnet);
     let mut pow = RandomXEngine::new();
-    let mut chain = ChainState::open_with_config(
-        params,
-        &dir,
-        ChainConfig {
-            prune_keep_blocks: Some(2),
-            txindex: false,
-        },
-        &mut pow,
-    )
-    .unwrap();
+    let mut chain = ChainState::open_with_unsafe_small_prune(params, &dir, 2, &mut pow).unwrap();
 
     let (mut alice, _) = Wallet::create_new();
     let alice_hash = alice.keys[0].addr_hash().unwrap();

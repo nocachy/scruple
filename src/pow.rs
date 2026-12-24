@@ -1306,15 +1306,28 @@ mod tests {
             let target = bits_to_target(bits).unwrap();
             assert_eq!(target_to_bits(target), bits);
         }
-        // Zero-decoding or negative-mantissa bits must be rejected.
+        // Zero-decoding or negative-mantissa bits must be rejected (L-18: target > 0 required).
         assert!(bits_to_target(0x0000_0000).is_err());
         assert!(bits_to_target(0x0100_0001).is_err());
+        assert!(bits_to_target(0x0100_ffff).is_err());
+        assert!(bits_to_target(0x0200_0001).is_err());
+        assert!(bits_to_target(0x0200_00ff).is_err());
+        assert!(work_from_bits(0x0100_0001).is_err());
+        assert!(work_from_bits(0x0200_0001).is_err());
+        assert_eq!(bits_to_target(0x0200_0100).unwrap(), U256::ONE);
         assert!(bits_to_target(0x1e80_0000).is_err());
         assert!(bits_to_target(0x2100_0001).is_err());
         // Encoding zero produces smallest valid non-zero target (U256::ONE).
         assert_eq!(
             bits_to_target(target_to_bits(U256::ZERO)).unwrap(),
             U256::ONE
+        );
+        // work(U256::ONE) = floor(2^256 / 2) = 2^255 fits cleanly in U256 without overflow.
+        let mut expected_max_work_bytes = [0u8; 32];
+        expected_max_work_bytes[0] = 0x80;
+        assert_eq!(
+            work_from_bits(0x0101_0000).unwrap(),
+            U256::from_be_bytes(&expected_max_work_bytes)
         );
     }
 

@@ -1525,7 +1525,7 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
         let mut s = TcpStream::connect(rpc_addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let req = format!(
-            "POST / HTTP/1.1\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 100\r\n\r\n{{\"m\":"
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 100\r\n\r\n{{\"m\":"
         );
         s.write_all(req.as_bytes()).unwrap();
         s.shutdown(Shutdown::Write).unwrap();
@@ -1574,7 +1574,7 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
     ];
     for (auth_hdr, expected) in auth_cases {
         let req = format!(
-            "POST / HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let resp = send_raw_http(rpc_addr, req.as_bytes());
@@ -1585,8 +1585,9 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
     }
 
     // 10. Invalid JSON body, non-object params, and unknown RPC method -> ok:false.
-    let bad_json_req =
-        format!("POST / HTTP/1.1\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 5\r\n\r\n{{bad!");
+    let bad_json_req = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 5\r\n\r\n{{bad!"
+    );
     let bad_json_resp = send_raw_http(rpc_addr, bad_json_req.as_bytes());
     assert!(bad_json_resp.contains("\"ok\":false") && bad_json_resp.contains("invalid RPC JSON"));
 
@@ -1623,7 +1624,7 @@ fn btc_rpc_rawtransaction_blockchain_and_net_adversarial_params() {
     let unseen_hex = "99".repeat(32);
 
     // Pruned chain (keep = 2) with 4 mined blocks -> heights 1..=2 pruned, 3..=4 retained.
-    let mut chain = ChainState::open_with_options(params, &dir, Some(2), &mut pow).unwrap();
+    let mut chain = ChainState::open_with_unsafe_small_prune(params, &dir, 2, &mut pow).unwrap();
     for _ in 0..4 {
         chain.mine_one_block(alice_hash, &mut pow).unwrap();
     }

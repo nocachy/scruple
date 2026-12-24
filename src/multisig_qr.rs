@@ -38,6 +38,10 @@ use crate::wallet::{
 pub const XSLMS_VERSION: u8 = 1;
 /// Protocol wire version for rotating HD keypool vaults (v2).
 pub const XSLMS_VERSION_POOL: u8 = 2;
+/// Protocol wire version for metadata-bound standalone Key Share payloads (v2).
+pub const XSLMS_VERSION_KEY_SHARE_V2: u8 = 2;
+/// Protocol wire version for metadata-bound Proof-of-Possession pairing responses (v3).
+pub const XSLMS_VERSION_POP_V3: u8 = 3;
 /// Protocol URI prefix.
 pub const XSLMS_PREFIX: &str = "xslms1";
 /// Maximum UTF-8 byte length of a vault or cosigner label.
@@ -54,11 +58,34 @@ pub const MAX_SINGLE_QR_CHARS: usize = 2953;
 pub const DEFAULT_QR_CHUNK_CHARS: usize = 360;
 /// Maximum number of chunks allowed in a single animated QR transfer.
 pub const MAX_QR_CHUNKS: usize = 2048;
+/// Maximum data bytes allowed in a single `xslms1:c:` QR chunk frame.
+pub const MAX_QR_CHUNK_BYTES: usize = 4_096;
+/// Maximum total reassembled bytes allowed across all chunks in a single animated QR transfer.
+pub const MAX_QR_ASSEMBLED_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum overall encoded ASCII length accepted by [`MultisigQrMessage::decode`].
+pub const MAX_XSLMS_PAYLOAD_CHARS: usize = 4 * 1024 * 1024;
+/// Maximum encoded length for an `xslms1:i:` Invite payload.
+pub const MAX_XSLMS_INVITE_CHARS: usize = 1_024;
+/// Maximum encoded length for an `xslms1:k:` Standalone Key Share payload.
+pub const MAX_XSLMS_KEY_SHARE_CHARS: usize = 1_024;
+/// Maximum encoded length for an `xslms1:r:` Pairing Response payload (supports up to `MAX_VAULT_POOL_SIZE`).
+pub const MAX_XSLMS_RESPONSE_CHARS: usize = 2_400_000;
+/// Maximum encoded length for an `xslms1:v:` Final Vault payload.
+pub const MAX_XSLMS_FINAL_VAULT_CHARS: usize = 4 * 1024 * 1024;
+/// Maximum encoded length for an `xslms1:p:` Cosign Request payload.
+pub const MAX_XSLMS_COSIGN_CHARS: usize = 4 * 1024 * 1024;
+/// Maximum encoded length for an `xslms1:l:` LAN handoff pointer.
+pub const MAX_LAN_HANDOFF_CHARS: usize = 64;
+/// Maximum aggregate SQIsign public keys across all cosigners (index-0 + keypool + backup reserve)
+/// in a single [`FinalVaultPayload`], bounding memory and curve-validation CPU cost.
+pub const MAX_FINAL_VAULT_TOTAL_PUBKEYS: usize = 36_000;
 
 const QR_TAG_DOMAIN: &[u8] = b"scruple-ms-qr-v1";
 const POP_RESPONSE_DOMAIN: &[u8] = b"scruple-ms-pop-v1";
 const POP_RESPONSE_V2_DOMAIN: &[u8] = b"scruple-ms-pop-v2";
+const POP_RESPONSE_V3_DOMAIN: &[u8] = b"scruple-ms-pop-v3";
 const POP_KEY_DOMAIN: &[u8] = b"scruple-ms-key-v1";
+const POP_KEY_V2_DOMAIN: &[u8] = b"scruple-ms-key-v2";
 const FINGERPRINT_DOMAIN: &[u8] = b"scruple-ms-fingerprint-v1";
 const CHUNK_ID_DOMAIN: &[u8] = b"scruple-ms-chunk-v1";
 
@@ -388,10 +415,9 @@ pub fn response_pop_digest(
     blake3_domain(POP_RESPONSE_DOMAIN, &data)
 }
 
-/// Compute the 32-byte Proof-of-Possession digest signed by a cosigner in keypool Response (`r`) v2,
-/// cryptographically binding network, session, initiator key, index-0 cosigner key, and every
-/// pre-derived key in `extra_pubkeys`. Cosmetic display metadata (`cosigner_role` / `cosigner_label`)
-/// is intentionally outside the PoP digest so wire format stays compact and cross-platform.
+/// Compute the 32-byte Proof-of-Possession digest signed by a cosigner in legacy keypool
+/// Response (`r`) v2, binding network, session, initiator key, index-0 cosigner key, and every
+/// pre-derived key in `extra_pubkeys`.
 pub fn response_pop_digest_v2(
     network: Network,
     session_id: &[u8; 8],
@@ -415,12 +441,75 @@ pub fn response_pop_digest_v2(
     blake3_domain(POP_RESPONSE_V2_DOMAIN, &data)
 }
 
-/// Compute the 32-byte Proof-of-Possession digest signed by a cosigner in Standalone Key Share (`k`).
+/// Compute the 32-byte Proof-of-Possession digest signed by a cosigner in Response (`r`) v3,
+/// cryptographically binding network, session, initiator key, index-0 cosigner key,
+/// `cosigner_role`, sanitized `cosigner_label`, and every pre-derived key in `extra_pubkeys`.
+pub fn response_pop_digest_v3(
+    network: Network,
+    session_id: &[u8; 8],
+    initiator_pubkey: &[u8; PK_LEN],
+    cosigner_pubkey: &[u8; PK_LEN],
+    cosigner_role: CosignerRole,
+    cosigner_label: &str,
+    extra_pubkeys: &[[u8; PK_LEN]],
+) -> Hash32 {
+    let clean_label = sanitize_label(cosigner_label);
+    let mut pool_hasher = blake3::Hasher::new();
+    for pk in extra_pubkeys {
+        pool_hasher.update(pk);
+    }
+    let pool_digest = *pool_hasher.finalize().as_bytes();
+    let pool_size = (1usize + extra_pubkeys.len()) as u16;
+    let mut data = Vec::with_capacity(1 + 8 + PK_LEN + PK_LEN + 1 + 1 + clean_label.len() + 2 + 32);
+    data.push(network_to_wire(network));
+    data.extend_from_slice(session_id);
+    data.extend_from_slice(initiator_pubkey);
+    data.extend_from_slice(cosigner_pubkey);
+    data.push(cosigner_role.to_wire());
+    data.push(clean_label.len() as u8);
+    data.extend_from_slice(clean_label.as_bytes());
+    data.extend_from_slice(&pool_size.to_le_bytes());
+    data.extend_from_slice(&pool_digest);
+    blake3_domain(POP_RESPONSE_V3_DOMAIN, &data)
+}
+
+/// Indicates whether a verified pairing Proof-of-Possession cryptographically authenticated
+/// `cosigner_role` and `cosigner_label` (v3 `PairingResponse` / v2 `KeySharePayload`) or
+/// verified via a legacy wire version whose PoP excluded display metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopMetadataAuth {
+    /// Metadata (`cosigner_role`, sanitized `cosigner_label`) is cryptographically bound into the PoP.
+    Authenticated,
+    /// Legacy v1/v2 `PairingResponse` or v1 `KeySharePayload`: key possession is proven, but
+    /// `cosigner_role` and `cosigner_label` are unauthenticated and MUST NOT be trusted.
+    UnauthenticatedLegacy,
+}
+
+/// Compute the 32-byte legacy Proof-of-Possession digest signed by a cosigner in Standalone Key
+/// Share (`k`) v1 (does not bind `cosigner_role` or `cosigner_label`).
 pub fn key_share_pop_digest(network: Network, cosigner_pubkey: &[u8; PK_LEN]) -> Hash32 {
     let mut data = Vec::with_capacity(1 + PK_LEN);
     data.push(network_to_wire(network));
     data.extend_from_slice(cosigner_pubkey);
     blake3_domain(POP_KEY_DOMAIN, &data)
+}
+
+/// Compute the 32-byte Proof-of-Possession digest signed by a cosigner in Standalone Key Share (`k`)
+/// v2, cryptographically binding `(network, cosigner_pubkey, cosigner_role, sanitized cosigner_label)`.
+pub fn key_share_pop_digest_v2(
+    network: Network,
+    cosigner_pubkey: &[u8; PK_LEN],
+    cosigner_role: CosignerRole,
+    cosigner_label: &str,
+) -> Hash32 {
+    let clean_label = sanitize_label(cosigner_label);
+    let mut data = Vec::with_capacity(1 + PK_LEN + 1 + 1 + clean_label.len());
+    data.push(network_to_wire(network));
+    data.extend_from_slice(cosigner_pubkey);
+    data.push(cosigner_role.to_wire());
+    data.push(clean_label.len() as u8);
+    data.extend_from_slice(clean_label.as_bytes());
+    blake3_domain(POP_KEY_V2_DOMAIN, &data)
 }
 
 /// Compute the 8-digit human-verifiable Vault Security Code (`XXXX-XXXX`) from canonical
@@ -538,6 +627,8 @@ pub struct FinalVaultPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySharePayload {
+    /// Wire version (`1` = legacy v1 PoP without role/label; `2` = v2 metadata-bound PoP).
+    pub version: u8,
     pub network: Network,
     pub cosigner_role: CosignerRole,
     pub cosigner_label: String,
@@ -574,6 +665,10 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn read_u8(&mut self) -> Result<u8, MultisigQrError> {
@@ -816,8 +911,8 @@ impl PairingResponse {
         )
     }
 
-    /// Construct and sign a `PairingResponse` (`r`), using v2 PoP binding when `extra_pubkeys` is
-    /// non-empty (indices `1..pool_size`) and byte-identical v1 when `extra_pubkeys` is empty.
+    /// Construct and sign a v3 metadata-bound `PairingResponse` (`r`) covering
+    /// `(network, session_id, initiator_pubkey, cosigner_role, cosigner_label, extra_pubkeys)`.
     #[allow(clippy::too_many_arguments)]
     pub fn create_signed_with_pool(
         network: Network,
@@ -841,17 +936,16 @@ impl PairingResponse {
             )));
         }
         validate_label(&cosigner_label)?;
-        let digest = if extra_pubkeys.is_empty() {
-            response_pop_digest(network, &session_id, initiator_pubkey, &cosigner_pubkey)
-        } else {
-            response_pop_digest_v2(
-                network,
-                &session_id,
-                initiator_pubkey,
-                &cosigner_pubkey,
-                &extra_pubkeys,
-            )
-        };
+        let cosigner_label = sanitize_label(&cosigner_label);
+        let digest = response_pop_digest_v3(
+            network,
+            &session_id,
+            initiator_pubkey,
+            &cosigner_pubkey,
+            cosigner_role,
+            &cosigner_label,
+            &extra_pubkeys,
+        );
         let pop_sig = sign_message(cosigner_sk, &digest)
             .map_err(|e| MultisigQrError::SigningFailed(e.to_string()))?;
         Ok(Self {
@@ -893,8 +987,9 @@ impl PairingResponse {
     }
 
     /// Cryptographically verify this response against the active desktop pairing session:
-    /// network match, session match, genuine SQIsign curve check on index 0 and all extra pool
-    /// keys, and Proof-of-Possession signature.
+    /// cheap structural/network/session checks first, then index-0 SQIsign curve check, then
+    /// v3 Proof-of-Possession signature (binding `cosigner_role`, sanitized `cosigner_label`, and
+    /// `extra_pubkeys` digest), and ONLY AFTER PoP succeeds, SQIsign curve checks on `extra_pubkeys`.
     pub fn verify_for_session(
         &self,
         expected_network: Network,
@@ -913,9 +1008,44 @@ impl PairingResponse {
         }
         validate_public_key_curve(&self.cosigner_pubkey)
             .map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
+        let digest = response_pop_digest_v3(
+            self.network,
+            &self.session_id,
+            initiator_pubkey,
+            &self.cosigner_pubkey,
+            self.cosigner_role,
+            &self.cosigner_label,
+            &self.extra_pubkeys,
+        );
+        verify_signature(&self.cosigner_pubkey, &digest, &self.pop_sig)
+            .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
         for pk in &self.extra_pubkeys {
             validate_public_key_curve(pk).map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
         }
+        Ok(())
+    }
+
+    /// Explicitly verify a legacy v1/v2 `PairingResponse` whose PoP did not bind `cosigner_role`
+    /// or `cosigner_label`. Callers using this path MUST treat `cosigner_role`/`cosigner_label` as
+    /// unauthenticated display hints.
+    pub fn verify_for_session_legacy(
+        &self,
+        expected_network: Network,
+        expected_session_id: &[u8; 8],
+        initiator_pubkey: &[u8; PK_LEN],
+    ) -> Result<(), MultisigQrError> {
+        self.validate_structure()?;
+        if self.network != expected_network {
+            return Err(MultisigQrError::NetworkMismatch {
+                expected: expected_network,
+                got: self.network,
+            });
+        }
+        if &self.session_id != expected_session_id {
+            return Err(MultisigQrError::SessionMismatch);
+        }
+        validate_public_key_curve(&self.cosigner_pubkey)
+            .map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
         let digest = if self.extra_pubkeys.is_empty() {
             response_pop_digest(
                 self.network,
@@ -934,32 +1064,91 @@ impl PairingResponse {
         };
         verify_signature(&self.cosigner_pubkey, &digest, &self.pop_sig)
             .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
+        for pk in &self.extra_pubkeys {
+            validate_public_key_curve(pk).map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
+        }
         Ok(())
+    }
+
+    /// Verify a `PairingResponse` supporting both modern v3 (metadata-bound) and legacy v1/v2
+    /// phone builds, returning [`PopMetadataAuth`] so callers know whether `cosigner_role` and
+    /// `cosigner_label` were cryptographically signed.
+    ///
+    /// Because v3 uses a distinct BLAKE3 domain (`scruple-ms-pop-v3`), a v3 response with tampered
+    /// `cosigner_role` or `cosigner_label` can NEVER verify under legacy v1/v2 (no downgrade).
+    pub fn verify_for_session_compat(
+        &self,
+        expected_network: Network,
+        expected_session_id: &[u8; 8],
+        initiator_pubkey: &[u8; PK_LEN],
+    ) -> Result<PopMetadataAuth, MultisigQrError> {
+        self.validate_structure()?;
+        if self.network != expected_network {
+            return Err(MultisigQrError::NetworkMismatch {
+                expected: expected_network,
+                got: self.network,
+            });
+        }
+        if &self.session_id != expected_session_id {
+            return Err(MultisigQrError::SessionMismatch);
+        }
+        validate_public_key_curve(&self.cosigner_pubkey)
+            .map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
+
+        let v3_digest = response_pop_digest_v3(
+            self.network,
+            &self.session_id,
+            initiator_pubkey,
+            &self.cosigner_pubkey,
+            self.cosigner_role,
+            &self.cosigner_label,
+            &self.extra_pubkeys,
+        );
+        let auth = if verify_signature(&self.cosigner_pubkey, &v3_digest, &self.pop_sig).is_ok() {
+            PopMetadataAuth::Authenticated
+        } else {
+            let legacy_digest = if self.extra_pubkeys.is_empty() {
+                response_pop_digest(
+                    self.network,
+                    &self.session_id,
+                    initiator_pubkey,
+                    &self.cosigner_pubkey,
+                )
+            } else {
+                response_pop_digest_v2(
+                    self.network,
+                    &self.session_id,
+                    initiator_pubkey,
+                    &self.cosigner_pubkey,
+                    &self.extra_pubkeys,
+                )
+            };
+            verify_signature(&self.cosigner_pubkey, &legacy_digest, &self.pop_sig)
+                .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
+            PopMetadataAuth::UnauthenticatedLegacy
+        };
+
+        for pk in &self.extra_pubkeys {
+            validate_public_key_curve(pk).map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
+        }
+        Ok(auth)
     }
 
     pub fn encode(&self) -> Result<String, MultisigQrError> {
         self.validate_structure()?;
-        let is_v2 = !self.extra_pubkeys.is_empty();
-        let mut body = Vec::with_capacity(300 + self.extra_pubkeys.len() * PK_LEN);
-        body.push(if is_v2 {
-            XSLMS_VERSION_POOL
-        } else {
-            XSLMS_VERSION
-        });
+        let mut body = Vec::with_capacity(302 + self.extra_pubkeys.len() * PK_LEN);
+        body.push(XSLMS_VERSION_POP_V3);
         body.push(network_to_wire(self.network));
         body.extend_from_slice(&self.session_id);
         body.push(self.cosigner_role.to_wire());
         write_label(&mut body, &self.cosigner_label)?;
         body.extend_from_slice(&self.cosigner_pubkey);
         body.extend_from_slice(&self.pop_sig);
-        if is_v2 {
-            let count = u16::try_from(self.extra_pubkeys.len()).map_err(|_| {
-                MultisigQrError::InvalidParams("extra_pubkeys exceeds u16::MAX".into())
-            })?;
-            body.extend_from_slice(&count.to_le_bytes());
-            for pk in &self.extra_pubkeys {
-                body.extend_from_slice(pk);
-            }
+        let count = u16::try_from(self.extra_pubkeys.len())
+            .map_err(|_| MultisigQrError::InvalidParams("extra_pubkeys exceeds u16::MAX".into()))?;
+        body.extend_from_slice(&count.to_le_bytes());
+        for pk in &self.extra_pubkeys {
+            body.extend_from_slice(pk);
         }
         Ok(wrap_payload(b'r', body))
     }
@@ -967,7 +1156,7 @@ impl PairingResponse {
     fn decode_body(body: &[u8]) -> Result<Self, MultisigQrError> {
         let mut r = Reader::new(body);
         let ver = r.read_u8()?;
-        if ver != XSLMS_VERSION && ver != XSLMS_VERSION_POOL {
+        if ver != XSLMS_VERSION && ver != XSLMS_VERSION_POOL && ver != XSLMS_VERSION_POP_V3 {
             return Err(MultisigQrError::UnsupportedVersion(ver));
         }
         let network = network_from_wire(r.read_u8()?)?;
@@ -976,13 +1165,19 @@ impl PairingResponse {
         let cosigner_label = r.read_label()?;
         let cosigner_pubkey = r.read_array::<PK_LEN>()?;
         let pop_sig = r.read_array::<SIG_LEN>()?;
-        let extra_pubkeys = if ver == XSLMS_VERSION_POOL {
+        let extra_pubkeys = if ver == XSLMS_VERSION_POOL || ver == XSLMS_VERSION_POP_V3 {
             let count = r.read_u16_le()? as usize;
             if 1 + count > MAX_VAULT_POOL_SIZE as usize {
                 return Err(MultisigQrError::InvalidParams(format!(
                     "response pool_size {} exceeds max {MAX_VAULT_POOL_SIZE}",
                     1 + count
                 )));
+            }
+            let needed_bytes = count
+                .checked_mul(PK_LEN)
+                .ok_or(MultisigQrError::UnexpectedEof)?;
+            if needed_bytes > r.remaining() {
+                return Err(MultisigQrError::UnexpectedEof);
             }
             let mut extra = Vec::with_capacity(count);
             for _ in 0..count {
@@ -1071,6 +1266,7 @@ impl FinalVaultPayload {
                 1 + expected_extra
             )));
         }
+        let mut total_pubkeys = 0usize;
         for c in &self.cosigners {
             validate_label(&c.label)?;
             if c.extra_pubkeys.len() != expected_extra {
@@ -1080,10 +1276,19 @@ impl FinalVaultPayload {
                     1 + expected_extra
                 )));
             }
-            if 1 + expected_extra + c.backup_reserve.len() > MAX_VAULT_POOL_SIZE as usize {
+            let per_cosigner = 1usize
+                .saturating_add(expected_extra)
+                .saturating_add(c.backup_reserve.len());
+            if per_cosigner > MAX_VAULT_POOL_SIZE as usize {
                 return Err(MultisigQrError::InvalidParams(
                     "vault pool_size + backup_reserve exceeds max".into(),
                 ));
+            }
+            total_pubkeys = total_pubkeys.saturating_add(per_cosigner);
+            if total_pubkeys > MAX_FINAL_VAULT_TOTAL_PUBKEYS {
+                return Err(MultisigQrError::InvalidParams(format!(
+                    "vault total public keys {total_pubkeys} exceeds max {MAX_FINAL_VAULT_TOTAL_PUBKEYS}"
+                )));
             }
         }
         for w in self.cosigners.windows(2) {
@@ -1112,12 +1317,16 @@ impl FinalVaultPayload {
         Ok(())
     }
 
-    /// Run `validate_public_key_curve` on every cosigner pubkey (and all keypool / reserve keys).
+    /// Run `validate_public_key_curve` on every cosigner pubkey (and all keypool / reserve keys),
+    /// enforcing cheap structural/count bounds and index-0 curves first before iterating
+    /// `extra_pubkeys` and `backup_reserve`.
     pub fn validate_pubkeys(&self) -> Result<(), MultisigQrError> {
         self.validate()?;
         for c in &self.cosigners {
             validate_public_key_curve(&c.pubkey)
                 .map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
+        }
+        for c in &self.cosigners {
             for pk in &c.extra_pubkeys {
                 validate_public_key_curve(pk)
                     .map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
@@ -1244,12 +1453,25 @@ impl FinalVaultPayload {
             (0, 1)
         };
         let mut cosigners = Vec::with_capacity(total_keys as usize);
+        let mut total_pubkeys = 0usize;
         for _ in 0..total_keys {
             let role = CosignerRole::from_wire(r.read_u8()?)?;
             let label = r.read_label()?;
             let pubkey = r.read_array::<PK_LEN>()?;
             let (extra_pubkeys, backup_reserve) = if ver == XSLMS_VERSION_POOL {
                 let extra_count = pool_size - 1;
+                let extra_bytes = extra_count
+                    .checked_mul(PK_LEN)
+                    .ok_or(MultisigQrError::UnexpectedEof)?;
+                if extra_bytes > r.remaining() {
+                    return Err(MultisigQrError::UnexpectedEof);
+                }
+                total_pubkeys = total_pubkeys.saturating_add(pool_size);
+                if total_pubkeys > MAX_FINAL_VAULT_TOTAL_PUBKEYS {
+                    return Err(MultisigQrError::InvalidParams(format!(
+                        "v2 vault total public keys {total_pubkeys} exceeds max {MAX_FINAL_VAULT_TOTAL_PUBKEYS}"
+                    )));
+                }
                 let mut extra = Vec::with_capacity(extra_count);
                 for _ in 0..extra_count {
                     extra.push(r.read_array::<PK_LEN>()?);
@@ -1260,12 +1482,25 @@ impl FinalVaultPayload {
                         "v2 vault backup_reserve exceeds max".into(),
                     ));
                 }
+                total_pubkeys = total_pubkeys.saturating_add(res_count);
+                if total_pubkeys > MAX_FINAL_VAULT_TOTAL_PUBKEYS {
+                    return Err(MultisigQrError::InvalidParams(format!(
+                        "v2 vault total public keys {total_pubkeys} exceeds max {MAX_FINAL_VAULT_TOTAL_PUBKEYS}"
+                    )));
+                }
+                let res_bytes = res_count
+                    .checked_mul(PK_LEN)
+                    .ok_or(MultisigQrError::UnexpectedEof)?;
+                if res_bytes > r.remaining() {
+                    return Err(MultisigQrError::UnexpectedEof);
+                }
                 let mut reserve = Vec::with_capacity(res_count);
                 for _ in 0..res_count {
                     reserve.push(r.read_array::<PK_LEN>()?);
                 }
                 (extra, reserve)
             } else {
+                total_pubkeys = total_pubkeys.saturating_add(1);
                 (Vec::new(), Vec::new())
             };
             cosigners.push(VaultCosignerEntry {
@@ -1291,7 +1526,8 @@ impl FinalVaultPayload {
 }
 
 impl KeySharePayload {
-    /// Construct and sign a standalone `KeySharePayload` (`k`) bound to `(network, cosigner_pubkey)`.
+    /// Construct and sign a v2 metadata-bound standalone `KeySharePayload` (`k`) covering
+    /// `(network, cosigner_pubkey, cosigner_role, sanitized cosigner_label)`.
     pub fn create_signed(
         network: Network,
         cosigner_role: CosignerRole,
@@ -1300,10 +1536,13 @@ impl KeySharePayload {
         cosigner_sk: &[u8],
     ) -> Result<Self, MultisigQrError> {
         validate_label(&cosigner_label)?;
-        let digest = key_share_pop_digest(network, &cosigner_pubkey);
+        let cosigner_label = sanitize_label(&cosigner_label);
+        let digest =
+            key_share_pop_digest_v2(network, &cosigner_pubkey, cosigner_role, &cosigner_label);
         let pop_sig = sign_message(cosigner_sk, &digest)
             .map_err(|e| MultisigQrError::SigningFailed(e.to_string()))?;
         Ok(Self {
+            version: XSLMS_VERSION_KEY_SHARE_V2,
             network,
             cosigner_role,
             cosigner_label,
@@ -1312,7 +1551,28 @@ impl KeySharePayload {
         })
     }
 
+    /// Strictly verify a v2 metadata-bound `KeySharePayload` (`version == 2`), rejecting
+    /// legacy v1 payloads and any tampered `cosigner_role`/`cosigner_label`.
     pub fn verify_for_network(&self, expected_network: Network) -> Result<(), MultisigQrError> {
+        match self.verify_for_network_compat(expected_network)? {
+            PopMetadataAuth::Authenticated => Ok(()),
+            PopMetadataAuth::UnauthenticatedLegacy => {
+                Err(MultisigQrError::InvalidProofOfPossession)
+            }
+        }
+    }
+
+    /// Verify a `KeySharePayload` supporting both v2 (metadata-bound) and legacy v1 payloads.
+    ///
+    /// - When `version == 2`, strictly verifies `key_share_pop_digest_v2` (ZERO fallback to v1).
+    /// - When `version == 1`, verifies legacy `key_share_pop_digest` and returns
+    ///   [`PopMetadataAuth::UnauthenticatedLegacy`] so callers do not trust `cosigner_role`/`cosigner_label`.
+    ///   Because v2 uses a distinct BLAKE3 domain (`scruple-ms-key-v2`), downgrading a v2 payload's
+    ///   version byte to `1` fails PoP verification.
+    pub fn verify_for_network_compat(
+        &self,
+        expected_network: Network,
+    ) -> Result<PopMetadataAuth, MultisigQrError> {
         validate_label(&self.cosigner_label)?;
         if self.network != expected_network {
             return Err(MultisigQrError::NetworkMismatch {
@@ -1322,16 +1582,35 @@ impl KeySharePayload {
         }
         validate_public_key_curve(&self.cosigner_pubkey)
             .map_err(|_| MultisigQrError::InvalidPublicKeyCurve)?;
-        let digest = key_share_pop_digest(self.network, &self.cosigner_pubkey);
-        verify_signature(&self.cosigner_pubkey, &digest, &self.pop_sig)
-            .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
-        Ok(())
+        match self.version {
+            XSLMS_VERSION_KEY_SHARE_V2 => {
+                let digest = key_share_pop_digest_v2(
+                    self.network,
+                    &self.cosigner_pubkey,
+                    self.cosigner_role,
+                    &self.cosigner_label,
+                );
+                verify_signature(&self.cosigner_pubkey, &digest, &self.pop_sig)
+                    .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
+                Ok(PopMetadataAuth::Authenticated)
+            }
+            XSLMS_VERSION => {
+                let digest = key_share_pop_digest(self.network, &self.cosigner_pubkey);
+                verify_signature(&self.cosigner_pubkey, &digest, &self.pop_sig)
+                    .map_err(|_| MultisigQrError::InvalidProofOfPossession)?;
+                Ok(PopMetadataAuth::UnauthenticatedLegacy)
+            }
+            other => Err(MultisigQrError::UnsupportedVersion(other)),
+        }
     }
 
     pub fn encode(&self) -> Result<String, MultisigQrError> {
+        if self.version != XSLMS_VERSION && self.version != XSLMS_VERSION_KEY_SHARE_V2 {
+            return Err(MultisigQrError::UnsupportedVersion(self.version));
+        }
         validate_label(&self.cosigner_label)?;
         let mut body = Vec::with_capacity(290);
-        body.push(XSLMS_VERSION);
+        body.push(self.version);
         body.push(network_to_wire(self.network));
         body.push(self.cosigner_role.to_wire());
         write_label(&mut body, &self.cosigner_label)?;
@@ -1343,7 +1622,7 @@ impl KeySharePayload {
     fn decode_body(body: &[u8]) -> Result<Self, MultisigQrError> {
         let mut r = Reader::new(body);
         let ver = r.read_u8()?;
-        if ver != XSLMS_VERSION {
+        if ver != XSLMS_VERSION && ver != XSLMS_VERSION_KEY_SHARE_V2 {
             return Err(MultisigQrError::UnsupportedVersion(ver));
         }
         let network = network_from_wire(r.read_u8()?)?;
@@ -1353,6 +1632,7 @@ impl KeySharePayload {
         let pop_sig = r.read_array::<SIG_LEN>()?;
         r.ensure_eof()?;
         Ok(Self {
+            version: ver,
             network,
             cosigner_role,
             cosigner_label,
@@ -1702,12 +1982,18 @@ impl MultisigQrMessage {
         }
     }
 
-    /// Strictly decode an `xslms1:<type>:<base64url>` payload, verifying the trailing 8-byte
-    /// BLAKE3 integrity tag and rejecting padding, whitespace, non-canonical base64url bits,
-    /// unknown versions/networks/roles, or trailing bytes.
+    /// Strictly decode an `xslms1:<type>:<base64url>` payload, enforcing per-type size caps before
+    /// base64 decoding, verifying the trailing 8-byte BLAKE3 integrity tag, and rejecting padding,
+    /// whitespace, non-canonical base64url bits, unknown versions/networks/roles, or trailing bytes.
     ///
     /// Prefix and `<type>` are accepted case-insensitively; `<base64url>` case is preserved.
     pub fn decode(raw: &str) -> Result<Self, MultisigQrError> {
+        if raw.len() > MAX_XSLMS_PAYLOAD_CHARS {
+            return Err(MultisigQrError::InvalidParams(format!(
+                "xslms1 payload length {} exceeds max {MAX_XSLMS_PAYLOAD_CHARS}",
+                raw.len()
+            )));
+        }
         let mut parts = raw.splitn(3, ':');
         let prefix = parts
             .next()
@@ -1730,10 +2016,24 @@ impl MultisigQrMessage {
             )));
         }
         let type_byte = kind.as_bytes()[0].to_ascii_lowercase();
-        if !matches!(type_byte, b'i' | b'r' | b'v' | b'k' | b'p') {
-            return Err(MultisigQrError::Format(format!(
-                "unknown message type '{}'",
-                type_byte as char
+        let max_chars = match type_byte {
+            b'i' => MAX_XSLMS_INVITE_CHARS,
+            b'r' => MAX_XSLMS_RESPONSE_CHARS,
+            b'v' => MAX_XSLMS_FINAL_VAULT_CHARS,
+            b'k' => MAX_XSLMS_KEY_SHARE_CHARS,
+            b'p' => MAX_XSLMS_COSIGN_CHARS,
+            _ => {
+                return Err(MultisigQrError::Format(format!(
+                    "unknown message type '{}'",
+                    type_byte as char
+                )));
+            }
+        };
+        if raw.len() > max_chars {
+            return Err(MultisigQrError::InvalidParams(format!(
+                "xslms1:{} payload length {} exceeds max {max_chars}",
+                type_byte as char,
+                raw.len()
             )));
         }
 
@@ -1792,7 +2092,13 @@ pub fn encode_chunked_qr(
     inner_payload: &str,
     max_chunk_chars: usize,
 ) -> Result<Vec<String>, MultisigQrError> {
-    let chunk_cap = max_chunk_chars.max(64);
+    if inner_payload.len() > MAX_QR_ASSEMBLED_BYTES {
+        return Err(MultisigQrError::InvalidParams(format!(
+            "chunked QR payload size {} exceeds max {MAX_QR_ASSEMBLED_BYTES} bytes",
+            inner_payload.len()
+        )));
+    }
+    let chunk_cap = max_chunk_chars.clamp(64, MAX_QR_CHUNK_BYTES);
     if inner_payload.len() <= chunk_cap {
         return Ok(vec![inner_payload.to_string()]);
     }
@@ -1836,6 +2142,7 @@ pub struct ChunkedQrProgress {
 pub struct ChunkedQrAssembler {
     transfer_id: Option<[u8; 2]>,
     total: usize,
+    total_bytes: usize,
     chunks: Vec<Option<String>>,
 }
 
@@ -1847,6 +2154,7 @@ impl ChunkedQrAssembler {
     pub fn reset(&mut self) {
         self.transfer_id = None;
         self.total = 0;
+        self.total_bytes = 0;
         self.chunks.clear();
     }
 
@@ -1871,6 +2179,14 @@ impl ChunkedQrAssembler {
     /// once all chunks have been collected and verified against `<id4hex>`.
     pub fn feed(&mut self, raw: &str) -> Result<ChunkedQrProgress, MultisigQrError> {
         let trimmed = raw.trim();
+        // Fast upper bound before parsing: header is <= 26 ASCII bytes (`xslms1:c:xxxx:2048/2048:`).
+        if trimmed.len() > MAX_QR_CHUNK_BYTES + 64 {
+            return Err(MultisigQrError::InvalidParams(format!(
+                "QR chunk frame size {} exceeds max {} bytes",
+                trimmed.len(),
+                MAX_QR_CHUNK_BYTES + 64
+            )));
+        }
         let mut parts = trimmed.splitn(5, ':');
         let prefix = parts
             .next()
@@ -1922,13 +2238,37 @@ impl ChunkedQrAssembler {
                 "chunk data must be non-empty ASCII".into(),
             ));
         }
+        if data.len() > MAX_QR_CHUNK_BYTES {
+            return Err(MultisigQrError::InvalidParams(format!(
+                "QR chunk data size {} exceeds max {MAX_QR_CHUNK_BYTES} bytes",
+                data.len()
+            )));
+        }
 
-        if self.transfer_id != Some(transfer_id) || self.total != total {
+        let is_new_transfer = self.transfer_id != Some(transfer_id) || self.total != total;
+        let prev_total = if is_new_transfer { 0 } else { self.total_bytes };
+        let prev_slot_len = if is_new_transfer {
+            0
+        } else {
+            self.chunks[seq - 1].as_ref().map_or(0, String::len)
+        };
+        let next_total = prev_total
+            .saturating_sub(prev_slot_len)
+            .saturating_add(data.len());
+        if next_total > MAX_QR_ASSEMBLED_BYTES {
+            return Err(MultisigQrError::InvalidParams(format!(
+                "assembled QR payload size {next_total} exceeds max {MAX_QR_ASSEMBLED_BYTES} bytes"
+            )));
+        }
+
+        if is_new_transfer {
             self.transfer_id = Some(transfer_id);
             self.total = total;
+            self.total_bytes = 0;
             self.chunks = vec![None; total];
         }
         self.chunks[seq - 1] = Some(data.to_string());
+        self.total_bytes = next_total;
         let received = self.chunks.iter().filter(|c| c.is_some()).count();
         if received < total {
             return Ok(ChunkedQrProgress {
@@ -1939,7 +2279,7 @@ impl ChunkedQrAssembler {
             });
         }
 
-        let mut assembled = String::new();
+        let mut assembled = String::with_capacity(self.total_bytes);
         for s in self.chunks.iter().flatten() {
             assembled.push_str(s);
         }
@@ -2005,6 +2345,12 @@ impl LanHandoffPointer {
 
     pub fn decode(raw: &str) -> Result<Self, MultisigQrError> {
         let trimmed = raw.trim();
+        if trimmed.len() > MAX_LAN_HANDOFF_CHARS {
+            return Err(MultisigQrError::InvalidParams(format!(
+                "LAN handoff QR length {} exceeds max {MAX_LAN_HANDOFF_CHARS}",
+                trimmed.len()
+            )));
+        }
         if trimmed.chars().any(char::is_whitespace) {
             return Err(MultisigQrError::Format(
                 "LAN handoff QR must not contain whitespace".into(),
@@ -2051,6 +2397,11 @@ impl LanHandoffPointer {
         if port < 1024 {
             return Err(MultisigQrError::InvalidCallbackUrl(
                 "LAN handoff port must be >= 1024".into(),
+            ));
+        }
+        if format!("{ip}:{port}") != host_port {
+            return Err(MultisigQrError::InvalidCallbackUrl(
+                "non-canonical LAN handoff IPv4/port".into(),
             ));
         }
         Ok(Self {
@@ -2937,6 +3288,375 @@ mod tests {
         assert!(
             bad_payload.validate().is_err(),
             "duplicate key at rotated index 1 must fail validation"
+        );
+    }
+
+    #[test]
+    fn l3_pairing_pop_v3_binds_role_and_label_and_rejects_downgrade() {
+        let (pc_pk, _) = generate_keypair_from_seed([0x11; 32]);
+        let (phone_pk, phone_sk) = generate_keypair_from_seed([0x22; 32]);
+        let (extra_pk, _) = generate_keypair_from_seed([0x33; 32]);
+        let session_id = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02];
+
+        // Test both single-key and keypool v3 responses.
+        for extra in [Vec::new(), vec![extra_pk]] {
+            let resp = PairingResponse::create_signed_with_pool(
+                Network::Mainnet,
+                session_id,
+                &pc_pk,
+                CosignerRole::Phone,
+                "Alice Phone".into(),
+                phone_pk,
+                &phone_sk,
+                extra,
+            )
+            .unwrap();
+            let encoded = resp.encode().unwrap();
+            let decoded = match MultisigQrMessage::decode(&encoded).unwrap() {
+                MultisigQrMessage::Response(r) => r,
+                other => panic!("expected Response, got {other:?}"),
+            };
+            decoded
+                .verify_for_session(Network::Mainnet, &session_id, &pc_pk)
+                .expect("unmodified v3 response verifies");
+
+            // Tampering cosigner_role (even with recomputed BLAKE3 tag via encode()) MUST fail PoP!
+            let mut tampered_role = decoded.clone();
+            tampered_role.cosigner_role = CosignerRole::OfflineBackup;
+            let tampered_role_qr = tampered_role.encode().unwrap();
+            let decoded_role = match MultisigQrMessage::decode(&tampered_role_qr).unwrap() {
+                MultisigQrMessage::Response(r) => r,
+                other => panic!("expected Response, got {other:?}"),
+            };
+            assert!(matches!(
+                decoded_role.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
+                Err(MultisigQrError::InvalidProofOfPossession)
+            ));
+            assert!(matches!(
+                decoded_role.verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk),
+                Err(MultisigQrError::InvalidProofOfPossession)
+            ));
+
+            // Tampering cosigner_label (even with recomputed BLAKE3 tag via encode()) MUST fail PoP!
+            let mut tampered_label = decoded.clone();
+            tampered_label.cosigner_label = "Hardware Vault".into();
+            let tampered_label_qr = tampered_label.encode().unwrap();
+            let decoded_label = match MultisigQrMessage::decode(&tampered_label_qr).unwrap() {
+                MultisigQrMessage::Response(r) => r,
+                other => panic!("expected Response, got {other:?}"),
+            };
+            assert!(matches!(
+                decoded_label.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
+                Err(MultisigQrError::InvalidProofOfPossession)
+            ));
+            assert!(matches!(
+                decoded_label.verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk),
+                Err(MultisigQrError::InvalidProofOfPossession)
+            ));
+            assert_eq!(
+                decoded
+                    .verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk)
+                    .unwrap(),
+                PopMetadataAuth::Authenticated
+            );
+        }
+
+        // Legacy v1 response (signed without role/label) MUST be rejected by default verify_for_session
+        // (preventing downgrade attacks), while verify_for_session_legacy / compat accept it explicitly
+        // and flag metadata as unauthenticated.
+        let legacy_digest = response_pop_digest(Network::Mainnet, &session_id, &pc_pk, &phone_pk);
+        let legacy_sig = sign_message(&phone_sk, &legacy_digest).unwrap();
+        let legacy_resp = PairingResponse {
+            network: Network::Mainnet,
+            session_id,
+            cosigner_role: CosignerRole::Phone,
+            cosigner_label: "Legacy Phone".into(),
+            cosigner_pubkey: phone_pk,
+            pop_sig: legacy_sig,
+            extra_pubkeys: Vec::new(),
+        };
+        assert!(matches!(
+            legacy_resp.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+        legacy_resp
+            .verify_for_session_legacy(Network::Mainnet, &session_id, &pc_pk)
+            .expect("explicit legacy verifier accepts v1");
+        assert_eq!(
+            legacy_resp
+                .verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk)
+                .unwrap(),
+            PopMetadataAuth::UnauthenticatedLegacy
+        );
+
+        // Legacy v2 keypool response similarly reports UnauthenticatedLegacy on compat path.
+        let legacy_v2_digest = response_pop_digest_v2(
+            Network::Mainnet,
+            &session_id,
+            &pc_pk,
+            &phone_pk,
+            &[extra_pk],
+        );
+        let legacy_v2_sig = sign_message(&phone_sk, &legacy_v2_digest).unwrap();
+        let legacy_v2_resp = PairingResponse {
+            network: Network::Mainnet,
+            session_id,
+            cosigner_role: CosignerRole::OfflineBackup,
+            cosigner_label: "Spoofed".into(),
+            cosigner_pubkey: phone_pk,
+            pop_sig: legacy_v2_sig,
+            extra_pubkeys: vec![extra_pk],
+        };
+        assert!(matches!(
+            legacy_v2_resp.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+        assert_eq!(
+            legacy_v2_resp
+                .verify_for_session_compat(Network::Mainnet, &session_id, &pc_pk)
+                .unwrap(),
+            PopMetadataAuth::UnauthenticatedLegacy
+        );
+    }
+
+    #[test]
+    fn l3_key_share_v2_binds_role_label_rejects_downgrade_and_compat_marks_legacy_v1() {
+        let (phone_pk, phone_sk) = generate_keypair_from_seed([0x29; 32]);
+
+        let ks_v2 = KeySharePayload::create_signed(
+            Network::Mainnet,
+            CosignerRole::Phone,
+            "Alice Phone".into(),
+            phone_pk,
+            &phone_sk,
+        )
+        .unwrap();
+        assert_eq!(ks_v2.version, XSLMS_VERSION_KEY_SHARE_V2);
+        let enc_v2 = ks_v2.encode().unwrap();
+        let dec_v2 = match MultisigQrMessage::decode(&enc_v2).unwrap() {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert_eq!(dec_v2, ks_v2);
+        dec_v2.verify_for_network(Network::Mainnet).unwrap();
+        assert_eq!(
+            dec_v2.verify_for_network_compat(Network::Mainnet).unwrap(),
+            PopMetadataAuth::Authenticated
+        );
+
+        // Tampering role or label on v2 MUST fail both strict and compat verifiers.
+        let mut tampered_role = dec_v2.clone();
+        tampered_role.cosigner_role = CosignerRole::OfflineBackup;
+        let dec_role = match MultisigQrMessage::decode(&tampered_role.encode().unwrap()).unwrap() {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert!(matches!(
+            dec_role.verify_for_network(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+        assert!(matches!(
+            dec_role.verify_for_network_compat(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+
+        let mut tampered_label = dec_v2.clone();
+        tampered_label.cosigner_label = "Spoofed Backup".into();
+        let dec_label = match MultisigQrMessage::decode(&tampered_label.encode().unwrap()).unwrap()
+        {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert!(matches!(
+            dec_label.verify_for_network_compat(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+
+        // Downgrading v2 -> version 1 with tampered metadata MUST fail (domain separation).
+        let mut downgraded = dec_v2.clone();
+        downgraded.version = XSLMS_VERSION;
+        downgraded.cosigner_role = CosignerRole::OfflineBackup;
+        let dec_down = match MultisigQrMessage::decode(&downgraded.encode().unwrap()).unwrap() {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert!(matches!(
+            dec_down.verify_for_network_compat(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+
+        // Genuine legacy v1 KeyShare fails strict verify_for_network, passes compat as UnauthenticatedLegacy.
+        let v1_digest = key_share_pop_digest(Network::Mainnet, &phone_pk);
+        let v1_sig = sign_message(&phone_sk, &v1_digest).unwrap();
+        let ks_v1 = KeySharePayload {
+            version: XSLMS_VERSION,
+            network: Network::Mainnet,
+            cosigner_role: CosignerRole::OfflineBackup,
+            cosigner_label: "Legacy Spoof".into(),
+            cosigner_pubkey: phone_pk,
+            pop_sig: v1_sig,
+        };
+        let dec_v1 = match MultisigQrMessage::decode(&ks_v1.encode().unwrap()).unwrap() {
+            MultisigQrMessage::KeyShare(k) => k,
+            other => panic!("expected KeyShare, got {other:?}"),
+        };
+        assert_eq!(dec_v1.version, XSLMS_VERSION);
+        assert!(matches!(
+            dec_v1.verify_for_network(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+        assert_eq!(
+            dec_v1.verify_for_network_compat(Network::Mainnet).unwrap(),
+            PopMetadataAuth::UnauthenticatedLegacy
+        );
+
+        // Claiming version == 2 with a v1 signature MUST fail (no fallback to v1 when version == 2).
+        let mut fake_v2 = ks_v1;
+        fake_v2.version = XSLMS_VERSION_KEY_SHARE_V2;
+        assert!(matches!(
+            fake_v2.verify_for_network_compat(Network::Mainnet),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+    }
+
+    #[test]
+    fn m9_l4_verify_for_session_checks_pop_before_extra_pubkey_curves_and_caps_payloads() {
+        let (pc_pk, _) = generate_keypair_from_seed([0x11; 32]);
+        let (phone_pk, phone_sk) = generate_keypair_from_seed([0x22; 32]);
+        let session_id = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+
+        // Singular / invalid SQIsign curve pubkey
+        let mut bogus_pk = [0u8; PK_LEN];
+        bogus_pk[0] = 2;
+
+        // 1. Unauthenticated response with bogus extra_pubkeys and invalid pop_sig MUST fail at
+        //    PoP verification BEFORE touching validate_public_key_curve on extra_pubkeys.
+        let unauth_resp = PairingResponse {
+            network: Network::Mainnet,
+            session_id,
+            cosigner_role: CosignerRole::Phone,
+            cosigner_label: "Attacker".into(),
+            cosigner_pubkey: phone_pk,
+            pop_sig: [0u8; SIG_LEN],
+            extra_pubkeys: vec![bogus_pk; 64],
+        };
+        assert!(matches!(
+            unauth_resp.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
+            Err(MultisigQrError::InvalidProofOfPossession)
+        ));
+        // Wrong session_id rejects even earlier (before curve or sig checks).
+        assert!(matches!(
+            unauth_resp.verify_for_session(Network::Mainnet, &[0xff; 8], &pc_pk),
+            Err(MultisigQrError::SessionMismatch)
+        ));
+
+        // 2. Authenticated response (valid PoP over bogus extra_pubkeys) MUST still reject the
+        //    bogus extra_pubkey curve after PoP passes!
+        let auth_bad_extra = PairingResponse::create_signed_with_pool(
+            Network::Mainnet,
+            session_id,
+            &pc_pk,
+            CosignerRole::Phone,
+            "Phone".into(),
+            phone_pk,
+            &phone_sk,
+            vec![bogus_pk],
+        )
+        .unwrap();
+        assert!(matches!(
+            auth_bad_extra.verify_for_session(Network::Mainnet, &session_id, &pc_pk),
+            Err(MultisigQrError::InvalidPublicKeyCurve)
+        ));
+
+        // 3. Per-type payload size caps enforced BEFORE base64 decoding.
+        let oversized_invite = format!("xslms1:i:{}", "A".repeat(MAX_XSLMS_INVITE_CHARS + 1));
+        assert!(matches!(
+            MultisigQrMessage::decode(&oversized_invite),
+            Err(MultisigQrError::InvalidParams(_))
+        ));
+        let oversized_ks = format!("xslms1:k:{}", "A".repeat(MAX_XSLMS_KEY_SHARE_CHARS + 1));
+        assert!(matches!(
+            MultisigQrMessage::decode(&oversized_ks),
+            Err(MultisigQrError::InvalidParams(_))
+        ));
+
+        // 4. FinalVaultPayload aggregate pubkey cap rejected before curve validation.
+        let (pk_a, _) = generate_keypair_from_seed([0x41; 32]);
+        let (pk_b, _) = generate_keypair_from_seed([0x42; 32]);
+        let (pk_c, _) = generate_keypair_from_seed([0x43; 32]);
+        let mut pks = [pk_a, pk_b, pk_c];
+        pks.sort();
+        // 3 cosigners * (1 + 12_000) = 36_003 > MAX_FINAL_VAULT_TOTAL_PUBKEYS (36_000)
+        let huge_vault = FinalVaultPayload {
+            network: Network::Mainnet,
+            session_id,
+            threshold: 2,
+            vault_name: "Huge".into(),
+            account: 0,
+            cosigners: pks
+                .iter()
+                .enumerate()
+                .map(|(i, &pk)| VaultCosignerEntry {
+                    role: CosignerRole::Other,
+                    label: format!("K{i}"),
+                    pubkey: pk,
+                    extra_pubkeys: vec![[(i as u8) + 1; PK_LEN]; 12_000],
+                    backup_reserve: Vec::new(),
+                })
+                .collect(),
+        };
+        assert!(matches!(
+            huge_vault.validate_pubkeys(),
+            Err(MultisigQrError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn l5_chunked_qr_assembler_enforces_per_chunk_and_total_byte_bounds() {
+        let mut asm = ChunkedQrAssembler::new();
+
+        // 1. Single chunk exceeding MAX_QR_CHUNK_BYTES is rejected immediately.
+        let oversized_data = "A".repeat(MAX_QR_CHUNK_BYTES + 1);
+        let oversized_frame = format!("xslms1:c:abcd:1/2:{oversized_data}");
+        assert!(matches!(
+            asm.feed(&oversized_frame),
+            Err(MultisigQrError::InvalidParams(_))
+        ));
+        assert!(asm.progress().is_none());
+
+        // 2. Cumulative bytes exceeding MAX_QR_ASSEMBLED_BYTES rejected before completing.
+        // 1024 * 4096 = 4 MiB exactly (accepted); chunk 1025 pushes over 4 MiB -> rejected!
+        let max_chunk = "B".repeat(MAX_QR_CHUNK_BYTES);
+        let total = (MAX_QR_ASSEMBLED_BYTES / MAX_QR_CHUNK_BYTES) + 2;
+        assert!(total <= MAX_QR_CHUNKS);
+        for seq in 1..=(MAX_QR_ASSEMBLED_BYTES / MAX_QR_CHUNK_BYTES) {
+            let frame = format!("xslms1:c:1234:{seq}/{total}:{max_chunk}");
+            let prog = asm.feed(&frame).expect("within assembled byte cap");
+            assert!(prog.completed.is_none());
+        }
+        // Re-feeding an already-received chunk replaces its bytes without tripping the cap.
+        let dup_frame = format!("xslms1:c:1234:1/{total}:{max_chunk}");
+        asm.feed(&dup_frame)
+            .expect("replacing existing slot must not double-count");
+        // One more distinct chunk pushes total over MAX_QR_ASSEMBLED_BYTES -> error!
+        let overflow_seq = (MAX_QR_ASSEMBLED_BYTES / MAX_QR_CHUNK_BYTES) + 1;
+        let overflow_frame = format!("xslms1:c:1234:{overflow_seq}/{total}:{max_chunk}");
+        assert!(matches!(
+            asm.feed(&overflow_frame),
+            Err(MultisigQrError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn l7_lan_handoff_pointer_rejects_oversized_and_non_canonical_inputs() {
+        let long_str = format!("xslms1:l:0123456789abcdef@192.168.0.1:{}", "1".repeat(80));
+        assert!(LanHandoffPointer::decode(&long_str).is_err());
+        // Leading zeros in port / IP rejected.
+        assert!(
+            LanHandoffPointer::decode("xslms1:l:0123456789abcdef@192.168.0.176:08080").is_err()
+        );
+        assert!(
+            LanHandoffPointer::decode("xslms1:l:0123456789abcdef@192.168.000.176:8080").is_err()
         );
     }
 }

@@ -13,9 +13,9 @@
 //! - Closes the listening socket immediately on valid match, cancel, step exit, or `Drop`;
 //!   `Drop` never blocks the UI thread for more than ~400 ms.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,21 +28,276 @@ use scruple::multisig_qr::{
 use scruple::params::Network;
 
 const MAX_HEADER_BYTES: usize = 2048;
-/// Bounded body cap for `POST /pair` (supports v2 rotating keypool responses up to ~15,000 keys).
-const MAX_BODY_BYTES: usize = 2_000_000;
+/// Bounded body cap for `POST /pair` (exceeds `MAX_XSLMS_RESPONSE_CHARS` = 2,400,000 so
+/// valid max-pool ~20k-key rotating responses are accepted cleanly without 413 rejections).
+const MAX_BODY_BYTES: usize = 2_500_000;
+/// Cap on non-200 HTTP error body reads from a remote peer.
+const MAX_ERROR_BODY_BYTES: usize = 1024;
+/// Maximum sanitized printable-ASCII characters reflected in UI error messages from remote HTTP peers.
+const MAX_HTTP_ERROR_PREVIEW_CHARS: usize = 120;
 /// Overall per-connection I/O deadline (strict; not a per-read idle timeout).
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tight deadline for fast 429/reject replies on the accept thread so an abusive peer cannot stall accepts.
+const FAST_REJECT_TIMEOUT: Duration = Duration::from_millis(100);
 /// Every blocking socket read/write wakes at least this often to re-check the cancellation
 /// flag and the overall deadline.
 const IO_SLICE: Duration = Duration::from_millis(250);
 /// Upper bound on how long `shutdown()`/`Drop` waits for a background thread before detaching
 /// it, so closing a dialog never blocks the UI thread for seconds.
 const DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(400);
-const MAX_REQUESTS_PER_SESSION: usize = 32;
+/// Per-peer-IP pairing request cap before returning 429 to that peer without killing the listener.
+const MAX_REQUESTS_PER_PEER_IP: usize = 16;
+/// Generous overall pairing request safety cap across all distinct LAN peers.
+const MAX_TOTAL_REQUESTS_PER_SESSION: usize = 512;
+/// Maximum tracked distinct peer IPs in the per-IP rate limiter (bounds memory).
+const MAX_TRACKED_PEER_IPS: usize = 256;
+/// Maximum concurrent in-flight worker connections for LAN pairing / vault sync.
+const MAX_CONCURRENT_PAIR_CONNS: usize = 4;
+/// Maximum concurrent in-flight connections allowed from a single peer IP so one stalled peer
+/// cannot starve all worker slots for the legitimate phone.
+const MAX_CONCURRENT_CONNS_PER_IP: usize = 2;
+/// Sliding window and caps for `LanVaultSyncServer` bad-request throttling.
+const VAULT_RATE_WINDOW: Duration = Duration::from_secs(10);
+const MAX_VAULT_BAD_REQUESTS_PER_PEER_IP: usize = 16;
+const MAX_VAULT_BAD_REQUESTS_TOTAL: usize = 256;
 /// Predictable default LAN pairing port (adjacent to Scruple RPC 18332 / P2P 18333) so users
 /// who opt into LAN fast-pair on firewalled hosts only need one narrow LAN rule; falls back to
 /// an OS ephemeral port (`0.0.0.0:0`) if busy.
 pub const DEFAULT_LAN_PAIR_PORT: u16 = 18334;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateDecision {
+    Allow,
+    PeerLimited,
+    GlobalLimited,
+}
+
+/// Bounded per-peer-IP rate limiter with a generous global safety cap.
+/// A single abusive peer hitting `per_ip_limit` gets `PeerLimited` without consuming
+/// `total_limit`, so legitimate peers on other LAN IPs remain unaffected.
+#[derive(Debug)]
+struct PerIpRateLimiter {
+    per_ip_limit: usize,
+    total_limit: usize,
+    max_tracked_ips: usize,
+    window: Option<Duration>,
+    total_count: usize,
+    window_start: Instant,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl PerIpRateLimiter {
+    fn new(
+        per_ip_limit: usize,
+        total_limit: usize,
+        max_tracked_ips: usize,
+        window: Option<Duration>,
+    ) -> Self {
+        Self {
+            per_ip_limit,
+            total_limit,
+            max_tracked_ips,
+            window,
+            total_count: 0,
+            window_start: Instant::now(),
+            per_ip: HashMap::new(),
+        }
+    }
+
+    fn maybe_reset_window(&mut self) {
+        if let Some(w) = self.window {
+            if self.window_start.elapsed() >= w {
+                self.total_count = 0;
+                self.per_ip.clear();
+                self.window_start = Instant::now();
+            }
+        }
+    }
+
+    fn check_and_record(&mut self, ip: IpAddr) -> RateDecision {
+        self.maybe_reset_window();
+        if self.total_count >= self.total_limit {
+            return RateDecision::GlobalLimited;
+        }
+        if let Some(cnt) = self.per_ip.get_mut(&ip) {
+            if *cnt >= self.per_ip_limit {
+                return RateDecision::PeerLimited;
+            }
+            *cnt += 1;
+            self.total_count += 1;
+            return RateDecision::Allow;
+        }
+        if self.per_ip.len() >= self.max_tracked_ips {
+            return RateDecision::PeerLimited;
+        }
+        self.per_ip.insert(ip, 1);
+        self.total_count += 1;
+        RateDecision::Allow
+    }
+
+    fn is_limited(&mut self, ip: IpAddr) -> RateDecision {
+        self.maybe_reset_window();
+        if self.total_count >= self.total_limit {
+            return RateDecision::GlobalLimited;
+        }
+        if self.per_ip.get(&ip).copied().unwrap_or(0) >= self.per_ip_limit {
+            return RateDecision::PeerLimited;
+        }
+        RateDecision::Allow
+    }
+
+    fn record_event(&mut self, ip: IpAddr) {
+        self.maybe_reset_window();
+        if let Some(cnt) = self.per_ip.get_mut(&ip) {
+            *cnt = cnt.saturating_add(1);
+            self.total_count = self.total_count.saturating_add(1);
+        } else if self.per_ip.len() < self.max_tracked_ips {
+            self.per_ip.insert(ip, 1);
+            self.total_count = self.total_count.saturating_add(1);
+        }
+    }
+}
+
+/// Bounded concurrent worker slot tracker (global cap + per-peer-IP cap).
+struct ConnSlots {
+    max_total: usize,
+    max_per_ip: usize,
+    inner: Mutex<(usize, HashMap<IpAddr, usize>)>,
+}
+
+struct ConnSlotGuard {
+    slots: Arc<ConnSlots>,
+    ip: IpAddr,
+}
+
+impl ConnSlots {
+    fn new(max_total: usize, max_per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_total,
+            max_per_ip,
+            inner: Mutex::new((0, HashMap::new())),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnSlotGuard> {
+        let mut g = self.inner.lock().ok()?;
+        let (total, per_ip) = &mut *g;
+        if *total >= self.max_total {
+            return None;
+        }
+        let ip_cnt = per_ip.get(&ip).copied().unwrap_or(0);
+        if ip_cnt >= self.max_per_ip {
+            return None;
+        }
+        *total += 1;
+        per_ip.insert(ip, ip_cnt + 1);
+        Some(ConnSlotGuard {
+            slots: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.slots.inner.lock() {
+            let (total, per_ip) = &mut *g;
+            *total = total.saturating_sub(1);
+            if let Some(cnt) = per_ip.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    per_ip.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// Sanitize and truncate an untrusted remote HTTP error body/line before reflecting it into UI state:
+/// strips control chars/non-ASCII, collapses runs of whitespace to single spaces, and caps length at
+/// [`MAX_HTTP_ERROR_PREVIEW_CHARS`].
+pub fn sanitize_http_error_preview(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_ascii_graphic() {
+            Some(ch)
+        } else if ch.is_ascii_whitespace() {
+            Some(' ')
+        } else {
+            None
+        };
+        let Some(c) = mapped else {
+            continue;
+        };
+        if c == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.len() >= MAX_HTTP_ERROR_PREVIEW_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+    }
+    let trimmed = out.trim_end();
+    if truncated {
+        let mut s = trimmed.to_string();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns `true` iff `local` and `target` are both RFC 1918 IPv4 addresses on the same local
+/// private subnet (`/24` for `192.168.0.0/16`, `/16` for `172.16.0.0/12` and `10.0.0.0/8`).
+pub fn is_same_lan_subnet(local: Ipv4Addr, target: Ipv4Addr) -> bool {
+    if !is_rfc1918_ipv4(local) || !is_rfc1918_ipv4(target) {
+        return false;
+    }
+    let l = local.octets();
+    let t = target.octets();
+    match (l[0], t[0]) {
+        (192, 192) => l[1] == 168 && t[1] == 168 && l[2] == t[2],
+        (172, 172) => (16..=31).contains(&l[1]) && l[1] == t[1],
+        (10, 10) => l[1] == t[1],
+        _ => false,
+    }
+}
+
+/// Validate that a LAN handoff target is a private RFC 1918 IPv4 address on an unprivileged port
+/// (`>= 1024`) routed via a matching local private LAN subnet (limiting arbitrary RFC 1918 probing).
+fn validate_lan_handoff_target(ip: Ipv4Addr, port: u16) -> Result<(), String> {
+    if !is_rfc1918_ipv4(ip) || port < 1024 {
+        return Err("Refusing to connect to non-private-LAN phone address".into());
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|e| format!("Could not inspect local LAN route: {e}"))?;
+    sock.connect((ip, port)).map_err(|_| {
+        format!("Phone address {ip} is not reachable on a local private LAN interface.")
+    })?;
+    let local_ip = match sock.local_addr() {
+        Ok(SocketAddr::V4(v4)) => *v4.ip(),
+        _ => {
+            return Err(
+                "Refusing to connect to LAN handoff target without a local IPv4 route.".into(),
+            )
+        }
+    };
+    if !is_same_lan_subnet(local_ip, ip) {
+        return Err(format!(
+            "Refusing to connect to {ip}: outside local private LAN subnet of {local_ip}. Ensure both devices are on the same Wi-Fi network."
+        ));
+    }
+    Ok(())
+}
 
 /// Discover a local RFC 1918 private IPv4 address via non-sending UDP routing-table lookup.
 /// Returns `None` if this host has no private LAN IPv4 route (e.g., offline or loopback-only).
@@ -142,65 +397,125 @@ impl LanPairingServer {
         let stop_bg = Arc::clone(&stop);
         let received_bg = Arc::clone(&received);
         let err_bg = Arc::clone(&last_error);
-        let existing_set: HashSet<[u8; PK_LEN]> = existing_pubkeys.into_iter().collect();
+        let existing_set: Arc<HashSet<[u8; PK_LEN]>> =
+            Arc::new(existing_pubkeys.into_iter().collect());
+        let conn_slots = ConnSlots::new(MAX_CONCURRENT_PAIR_CONNS, MAX_CONCURRENT_CONNS_PER_IP);
 
         let handle = thread::Builder::new()
             .name("scruple-lan-pair".into())
             .spawn(move || {
-                let mut attempts = 0usize;
-                let mut last_reject = Instant::now() - Duration::from_secs(1);
+                let mut limiter = PerIpRateLimiter::new(
+                    MAX_REQUESTS_PER_PEER_IP,
+                    MAX_TOTAL_REQUESTS_PER_SESSION,
+                    MAX_TRACKED_PEER_IPS,
+                    None,
+                );
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            attempts += 1;
-                            if attempts > MAX_REQUESTS_PER_SESSION {
-                                let _ = write_http_response(
-                                    stream,
-                                    429,
-                                    "Too Many Requests",
-                                    "rate limit exceeded",
-                                );
-                                stop_bg.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            if last_reject.elapsed() < Duration::from_millis(100) {
-                                thread::sleep(Duration::from_millis(100));
-                            }
-                            match handle_pair_connection(
-                                stream,
-                                network,
-                                &session_id,
-                                &initiator_pubkey,
-                                &existing_set,
-                                &stop_bg,
-                            ) {
-                                Ok(resp) => {
-                                    if let Ok(mut slot) = received_bg.lock() {
-                                        *slot = Some(resp);
-                                    }
-                                    if let Ok(mut e) = err_bg.lock() {
-                                        *e = None;
-                                    }
-                                    if let Some(ctx) = &repaint_ctx {
-                                        ctx.request_repaint();
-                                    }
+                        Ok((stream, peer)) => {
+                            let peer_ip = peer.ip();
+                            match limiter.check_and_record(peer_ip) {
+                                RateDecision::GlobalLimited => {
+                                    let _ = write_http_response_until(
+                                        stream,
+                                        429,
+                                        "Too Many Requests",
+                                        "session request limit exceeded",
+                                        Instant::now() + FAST_REJECT_TIMEOUT,
+                                        Some(&stop_bg),
+                                    );
                                     stop_bg.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                Err(msg) => {
-                                    last_reject = Instant::now();
-                                    if let Ok(mut e) = err_bg.lock() {
-                                        *e = Some(msg);
-                                    }
-                                    if let Some(ctx) = &repaint_ctx {
-                                        ctx.request_repaint();
-                                    }
+                                RateDecision::PeerLimited => {
+                                    let _ = write_http_response_until(
+                                        stream,
+                                        429,
+                                        "Too Many Requests",
+                                        "rate limit exceeded for this device",
+                                        Instant::now() + FAST_REJECT_TIMEOUT,
+                                        Some(&stop_bg),
+                                    );
+                                    continue;
                                 }
+                                RateDecision::Allow => {}
                             }
+
+                            let Some(slot_guard) = conn_slots.try_acquire(peer_ip) else {
+                                let _ = write_http_response_until(
+                                    stream,
+                                    429,
+                                    "Too Many Requests",
+                                    "too many concurrent pairing requests",
+                                    Instant::now() + FAST_REJECT_TIMEOUT,
+                                    Some(&stop_bg),
+                                );
+                                continue;
+                            };
+
+                            let stop_w = Arc::clone(&stop_bg);
+                            let received_w = Arc::clone(&received_bg);
+                            let err_w = Arc::clone(&err_bg);
+                            let existing_w = Arc::clone(&existing_set);
+                            let repaint_w = repaint_ctx.clone();
+                            let _ = thread::Builder::new()
+                                .name("scruple-lan-pair-conn".into())
+                                .spawn(move || {
+                                    let _guard = slot_guard;
+                                    match handle_pair_connection(
+                                        stream,
+                                        network,
+                                        &session_id,
+                                        &initiator_pubkey,
+                                        &existing_w,
+                                        &stop_w,
+                                    ) {
+                                        Ok((resp, ok_stream)) => {
+                                            let accepted = if let Ok(mut slot) = received_w.lock() {
+                                                if slot.is_none() {
+                                                    *slot = Some(resp);
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            if accepted {
+                                                if let Ok(mut e) = err_w.lock() {
+                                                    *e = None;
+                                                }
+                                                stop_w.store(true, Ordering::Relaxed);
+                                                let _ =
+                                                    write_http_response(ok_stream, 200, "OK", "OK");
+                                                if let Some(ctx) = &repaint_w {
+                                                    ctx.request_repaint();
+                                                }
+                                            } else {
+                                                let _ = write_http_response(
+                                                    ok_stream,
+                                                    409,
+                                                    "Conflict",
+                                                    "already paired",
+                                                );
+                                            }
+                                        }
+                                        Err(msg) => {
+                                            if !stop_w.load(Ordering::Relaxed) {
+                                                if let Ok(mut e) = err_w.lock() {
+                                                    *e = Some(msg);
+                                                }
+                                                if let Some(ctx) = &repaint_w {
+                                                    ctx.request_repaint();
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
+                            thread::sleep(Duration::from_millis(10));
                         }
                         Err(_) => {
                             break;
@@ -390,7 +705,7 @@ fn handle_pair_connection(
     initiator_pubkey: &[u8; PK_LEN],
     existing_pubkeys: &HashSet<[u8; PK_LEN]>,
     stop: &AtomicBool,
-) -> Result<PairingResponse, String> {
+) -> Result<(PairingResponse, TcpStream), String> {
     handle_pair_connection_with_timeout(
         stream,
         expected_network,
@@ -410,7 +725,7 @@ fn handle_pair_connection_with_timeout(
     existing_pubkeys: &HashSet<[u8; PK_LEN]>,
     stop: &AtomicBool,
     io_timeout: Duration,
-) -> Result<PairingResponse, String> {
+) -> Result<(PairingResponse, TcpStream), String> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(IO_SLICE));
 
@@ -460,11 +775,17 @@ fn handle_pair_connection_with_timeout(
     let path = parts.next().unwrap_or("");
     if method != "POST" {
         let _ = write_http_response(stream, 405, "Method Not Allowed", "expected POST");
-        return Err(format!("unexpected HTTP method {method:?}"));
+        return Err(format!(
+            "unexpected HTTP method {:?}",
+            sanitize_http_error_preview(method)
+        ));
     }
     if path != "/pair" {
         let _ = write_http_response(stream, 404, "Not Found", "expected /pair");
-        return Err(format!("unexpected HTTP path {path:?}"));
+        return Err(format!(
+            "unexpected HTTP path {:?}",
+            sanitize_http_error_preview(path)
+        ));
     }
 
     let mut content_length: Option<usize> = None;
@@ -553,7 +874,8 @@ fn handle_pair_connection_with_timeout(
         }
     };
 
-    if let Err(e) = resp.verify_for_session(expected_network, expected_session_id, initiator_pubkey)
+    if let Err(e) =
+        resp.verify_for_session_compat(expected_network, expected_session_id, initiator_pubkey)
     {
         let _ = write_http_response(stream, 400, "Bad Request", "verification failed");
         return Err(format!("phone pairing verification failed: {e}"));
@@ -564,8 +886,7 @@ fn handle_pair_connection_with_timeout(
         return Err("that device key is already part of this vault".into());
     }
 
-    let _ = write_http_response(stream, 200, "OK", "OK");
-    Ok(resp)
+    Ok((resp, stream))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -614,74 +935,120 @@ impl LanVaultSyncServer {
         let served_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stop_bg = Arc::clone(&stop);
         let served_bg = Arc::clone(&served_count);
+        let conn_slots = ConnSlots::new(MAX_CONCURRENT_PAIR_CONNS, MAX_CONCURRENT_CONNS_PER_IP);
+        let bad_limiter = Arc::new(Mutex::new(PerIpRateLimiter::new(
+            MAX_VAULT_BAD_REQUESTS_PER_PEER_IP,
+            MAX_VAULT_BAD_REQUESTS_TOTAL,
+            MAX_TRACKED_PEER_IPS,
+            Some(VAULT_RATE_WINDOW),
+        )));
+        let expected_path_arc = Arc::new(expected_path);
+        let vault_encoded_arc = Arc::new(final_vault_encoded);
 
         let handle = thread::Builder::new()
             .name("scruple-lan-vault-sync".into())
             .spawn(move || {
-                let mut bad_requests = 0usize;
-                let mut window_start = Instant::now();
                 while !stop_bg.load(Ordering::Relaxed) {
-                    if window_start.elapsed() >= Duration::from_secs(10) {
-                        bad_requests = 0;
-                        window_start = Instant::now();
-                    }
                     match listener.accept() {
-                        Ok((mut stream, _peer)) => {
-                            if bad_requests >= 32 {
-                                let _ = write_http_response(
+                        Ok((stream, peer)) => {
+                            let peer_ip = peer.ip();
+                            let limited = bad_limiter
+                                .lock()
+                                .map(|mut l| l.is_limited(peer_ip) != RateDecision::Allow)
+                                .unwrap_or(false);
+                            if limited {
+                                let _ = write_http_response_until(
                                     stream,
                                     429,
                                     "Too Many Requests",
                                     "rate limit exceeded, retry shortly",
-                                );
-                                thread::sleep(Duration::from_millis(100));
-                                continue;
-                            }
-                            let _ = stream.set_nonblocking(false);
-                            let conn_deadline = Instant::now() + IO_TIMEOUT;
-                            let mut buf = [0u8; 1024];
-                            let n = match read_with_deadline(
-                                &mut stream,
-                                &mut buf,
-                                conn_deadline,
-                                Some(&stop_bg),
-                            ) {
-                                SliceRead::Data(n) => n,
-                                SliceRead::Cancelled => break,
-                                SliceRead::Eof | SliceRead::TimedOut | SliceRead::Failed(_) => 0,
-                            };
-                            if n == 0 {
-                                bad_requests += 1;
-                                continue;
-                            }
-                            let head = String::from_utf8_lossy(&buf[..n]);
-                            let first_line = head.lines().next().unwrap_or("");
-                            let mut parts = first_line.split_whitespace();
-                            let method = parts.next().unwrap_or("");
-                            let path = parts.next().unwrap_or("");
-                            if method == "GET" && path.eq_ignore_ascii_case(&expected_path) {
-                                if write_http_response_until(
-                                    stream,
-                                    200,
-                                    "OK",
-                                    &final_vault_encoded,
-                                    conn_deadline,
+                                    Instant::now() + FAST_REJECT_TIMEOUT,
                                     Some(&stop_bg),
-                                )
-                                .is_ok()
-                                {
-                                    served_bg.fetch_add(1, Ordering::Relaxed);
-                                    if let Some(ctx) = &repaint_ctx {
-                                        ctx.request_repaint();
-                                    }
-                                }
-                            } else {
-                                bad_requests += 1;
-                                let _ = write_http_response(stream, 404, "Not Found", "not found");
+                                );
+                                continue;
                             }
+                            let Some(slot_guard) = conn_slots.try_acquire(peer_ip) else {
+                                let _ = write_http_response_until(
+                                    stream,
+                                    429,
+                                    "Too Many Requests",
+                                    "too many concurrent requests",
+                                    Instant::now() + FAST_REJECT_TIMEOUT,
+                                    Some(&stop_bg),
+                                );
+                                continue;
+                            };
+
+                            let stop_w = Arc::clone(&stop_bg);
+                            let served_w = Arc::clone(&served_bg);
+                            let bad_w = Arc::clone(&bad_limiter);
+                            let expected_w = Arc::clone(&expected_path_arc);
+                            let vault_w = Arc::clone(&vault_encoded_arc);
+                            let repaint_w = repaint_ctx.clone();
+                            let _ = thread::Builder::new()
+                                .name("scruple-lan-vault-conn".into())
+                                .spawn(move || {
+                                    let _guard = slot_guard;
+                                    let mut stream = stream;
+                                    let _ = stream.set_nonblocking(false);
+                                    let conn_deadline = Instant::now() + IO_TIMEOUT;
+                                    let mut buf = [0u8; 1024];
+                                    let n = match read_with_deadline(
+                                        &mut stream,
+                                        &mut buf,
+                                        conn_deadline,
+                                        Some(&stop_w),
+                                    ) {
+                                        SliceRead::Data(n) => n,
+                                        SliceRead::Cancelled => return,
+                                        SliceRead::Eof
+                                        | SliceRead::TimedOut
+                                        | SliceRead::Failed(_) => 0,
+                                    };
+                                    if n == 0 {
+                                        if let Ok(mut l) = bad_w.lock() {
+                                            l.record_event(peer_ip);
+                                        }
+                                        return;
+                                    }
+                                    let head = String::from_utf8_lossy(&buf[..n]);
+                                    let first_line = head.lines().next().unwrap_or("");
+                                    let mut parts = first_line.split_whitespace();
+                                    let method = parts.next().unwrap_or("");
+                                    let path = parts.next().unwrap_or("");
+                                    if method == "GET" && path.eq_ignore_ascii_case(&expected_w) {
+                                        if write_http_response_until(
+                                            stream,
+                                            200,
+                                            "OK",
+                                            &vault_w,
+                                            conn_deadline,
+                                            Some(&stop_w),
+                                        )
+                                        .is_ok()
+                                        {
+                                            served_w.fetch_add(1, Ordering::Relaxed);
+                                            if let Some(ctx) = &repaint_w {
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                    } else {
+                                        if let Ok(mut l) = bad_w.lock() {
+                                            l.record_event(peer_ip);
+                                        }
+                                        let _ = write_http_response_until(
+                                            stream,
+                                            404,
+                                            "Not Found",
+                                            "not found",
+                                            Instant::now() + FAST_REJECT_TIMEOUT,
+                                            Some(&stop_w),
+                                        );
+                                    }
+                                });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
+                            thread::sleep(Duration::from_millis(10));
                         }
                         Err(_) => break,
                     }
@@ -733,11 +1100,16 @@ pub struct PhoneFetchJob {
 impl PhoneFetchJob {
     pub fn spawn(
         ptr: LanHandoffPointer,
+        expected_session_id: [u8; 8],
         repaint_ctx: Option<eframe::egui::Context>,
     ) -> Result<Self, String> {
-        if !is_rfc1918_ipv4(ptr.ip) || ptr.port < 1024 {
-            return Err("Refusing to connect to non-private-LAN phone address".into());
+        if expected_session_id == [0u8; 8] || ptr.session_id != expected_session_id {
+            return Err(
+                "Session mismatch: phone handoff pointer does not match the active pairing session."
+                    .into(),
+            );
         }
+        validate_lan_handoff_target(ptr.ip, ptr.port)?;
         let addr = SocketAddr::from((ptr.ip, ptr.port));
         Self::spawn_addr(ptr, addr, repaint_ctx)
     }
@@ -747,6 +1119,9 @@ impl PhoneFetchJob {
         addr: SocketAddr,
         repaint_ctx: Option<eframe::egui::Context>,
     ) -> Result<Self, String> {
+        if ptr.session_id == [0u8; 8] {
+            return Err("Refusing to fetch phone pairing response with zero session_id".into());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let stop_bg = Arc::clone(&stop);
@@ -789,6 +1164,9 @@ fn fetch_response_from_addr(
     session_id: &[u8; 8],
     stop: Option<&AtomicBool>,
 ) -> Result<String, String> {
+    if *session_id == [0u8; 8] {
+        return Err("Refusing to fetch pairing response for zero session_id".into());
+    }
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).map_err(|e| {
         format!("Could not reach phone at {addr} over Wi-Fi ({e}). Ensure both devices are on the same Wi-Fi network.")
     })?;
@@ -803,7 +1181,7 @@ fn fetch_response_from_addr(
 
     let (status, body) = read_http_response(&mut stream, MAX_BODY_BYTES, deadline, stop)?;
     if status != 200 {
-        let preview = body.trim();
+        let preview = sanitize_http_error_preview(&body);
         return Err(if preview.is_empty() {
             format!("Phone returned HTTP {status}")
         } else {
@@ -814,15 +1192,30 @@ fn fetch_response_from_addr(
     if !trimmed.to_ascii_lowercase().starts_with("xslms1:r:") {
         return Err("Phone did not return a valid xslms1:r: pairing response".into());
     }
-    Ok(trimmed)
+    // Defense-in-depth: validate integrity tag, response structure, and exact session_id match
+    // right at the LAN boundary before handing the payload to the wizard.
+    match MultisigQrMessage::decode(&trimmed) {
+        Ok(MultisigQrMessage::Response(resp)) => {
+            if &resp.session_id != session_id {
+                return Err(
+                    "Session mismatch: phone returned a pairing response for a different session."
+                        .into(),
+                );
+            }
+            Ok(trimmed)
+        }
+        Ok(_) => Err("Phone did not return a valid xslms1:r: pairing response".into()),
+        Err(e) => Err(format!("Phone returned an invalid pairing response: {e}")),
+    }
 }
 
 /// Outbound HTTP `POST /vault?session=<16hex>` pushing the Step-4 Final Vault (`xslms1:v:...`)
 /// directly to the phone's waiting ephemeral LAN server (zero firewall rules, zero Step-4 QR scan!).
 pub fn push_final_vault_to_phone(ptr: &LanHandoffPointer, final_qr: &str) -> Result<(), String> {
-    if !is_rfc1918_ipv4(ptr.ip) || ptr.port < 1024 {
-        return Err("Refusing to push vault to non-private-LAN phone address".into());
+    if ptr.session_id == [0u8; 8] {
+        return Err("Refusing to push vault with zero session_id".into());
     }
+    validate_lan_handoff_target(ptr.ip, ptr.port)?;
     push_final_vault_to_addr(
         SocketAddr::from((ptr.ip, ptr.port)),
         &ptr.session_id,
@@ -856,12 +1249,14 @@ fn push_final_vault_to_addr(
     write_all_with_deadline(&mut stream, &payload, deadline, None)
         .map_err(|e| format!("Failed sending Final Vault to phone: {e}"))?;
 
-    let (status, body) = read_http_response(&mut stream, 4096, deadline, None)?;
+    let (status, body) = read_http_response(&mut stream, MAX_ERROR_BODY_BYTES, deadline, None)?;
     if status != 200 {
-        return Err(format!(
-            "Phone rejected Final Vault push (HTTP {status}): {}",
-            body.trim()
-        ));
+        let preview = sanitize_http_error_preview(&body);
+        return Err(if preview.is_empty() {
+            format!("Phone rejected Final Vault push (HTTP {status})")
+        } else {
+            format!("Phone rejected Final Vault push (HTTP {status}): {preview}")
+        });
     }
     Ok(())
 }
@@ -905,7 +1300,12 @@ fn read_http_response(
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("Malformed HTTP status line from phone: {status_line}"))?;
+        .ok_or_else(|| {
+            format!(
+                "Malformed HTTP status line from phone: {}",
+                sanitize_http_error_preview(status_line)
+            )
+        })?;
 
     let mut content_length: Option<usize> = None;
     for line in head_str.lines().skip(1) {
@@ -915,6 +1315,28 @@ fn read_http_response(
             }
         }
     }
+
+    // For non-200 error responses, read at most MAX_ERROR_BODY_BYTES (never 2 MB!) and truncate cleanly.
+    if status != 200 {
+        let err_cap = max_body.min(MAX_ERROR_BODY_BYTES);
+        let mut body = raw[header_end..].to_vec();
+        if body.len() > err_cap {
+            body.truncate(err_cap);
+        } else {
+            let target = content_length.map_or(err_cap, |cl| cl.min(err_cap));
+            while body.len() < target {
+                let want = (target - body.len()).min(tmp.len());
+                match read_with_deadline(stream, &mut tmp[..want], deadline, stop) {
+                    SliceRead::Data(n) => body.extend_from_slice(&tmp[..n]),
+                    SliceRead::Eof | SliceRead::TimedOut | SliceRead::Failed(_) => break,
+                    SliceRead::Cancelled => return Err("Phone request cancelled".into()),
+                }
+            }
+        }
+        let body_str = String::from_utf8_lossy(&body).into_owned();
+        return Ok((status, body_str));
+    }
+
     if let Some(cl) = content_length {
         if cl > max_body {
             return Err(format!(
@@ -1064,9 +1486,23 @@ mod tests {
 
     #[test]
     fn outbound_phone_handoff_fetch_and_push_roundtrip() {
+        let (pc_pk, _) = generate_keypair_from_seed([0x11u8; 32]);
+        let (phone_pk, phone_sk) = generate_keypair_from_seed([0x22u8; 32]);
         let session_id = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
         let sess_hex = hex::encode(session_id);
-        let fake_resp = "xslms1:r:FAKEPAYLOADFORHANDOFFTEST1234567890";
+        let valid_resp = PairingResponse::create_signed(
+            Network::Mainnet,
+            session_id,
+            &pc_pk,
+            CosignerRole::Phone,
+            "My Phone".into(),
+            phone_pk,
+            &phone_sk,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let valid_resp_srv = valid_resp.clone();
         let fake_final = "xslms1:v:FAKEFINALVAULTFORHANDOFFTEST1234567890";
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1105,7 +1541,7 @@ mod tests {
                 }
                 let req = String::from_utf8_lossy(&raw).to_string();
                 if req.starts_with(&format!("GET /response?session={sess_hex} ")) {
-                    write_http_response(stream, 200, "OK", fake_resp).unwrap();
+                    write_http_response(stream, 200, "OK", &valid_resp_srv).unwrap();
                 } else if req.starts_with(&format!("POST /vault?session={sess_hex} ")) {
                     let body = req.split_once("\r\n\r\n").unwrap().1.trim().to_string();
                     *received_bg.lock().unwrap() = Some(body);
@@ -1117,7 +1553,7 @@ mod tests {
         });
 
         let got = fetch_response_from_addr(addr, &session_id, None).expect("fetch response");
-        assert_eq!(got, fake_resp);
+        assert_eq!(got, valid_resp);
         push_final_vault_to_addr(addr, &session_id, fake_final).expect("push final vault");
         srv.join().unwrap();
         assert_eq!(received_vault.lock().unwrap().as_deref(), Some(fake_final));
@@ -1265,8 +1701,22 @@ mod tests {
 
     #[test]
     fn sec25_phone_fetch_job_runs_off_thread_and_drop_never_blocks() {
+        let (pc_pk, _) = generate_keypair_from_seed([0x11u8; 32]);
+        let (phone_pk, phone_sk) = generate_keypair_from_seed([0x22u8; 32]);
         let session_id = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
-        let fake_resp = "xslms1:r:BACKGROUNDFETCHTESTPAYLOAD";
+        let valid_resp = PairingResponse::create_signed(
+            Network::Mainnet,
+            session_id,
+            &pc_pk,
+            CosignerRole::Phone,
+            "My Phone".into(),
+            phone_pk,
+            &phone_sk,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let valid_resp_srv = valid_resp.clone();
 
         // 1. Successful background fetch.
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1275,7 +1725,7 @@ mod tests {
             let (mut s, _) = listener.accept().unwrap();
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
-            write_http_response(s, 200, "OK", fake_resp).unwrap();
+            write_http_response(s, 200, "OK", &valid_resp_srv).unwrap();
         });
         let job =
             PhoneFetchJob::spawn_addr(handoff_ptr(addr, session_id), addr, None).expect("spawn");
@@ -1290,7 +1740,7 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(res.unwrap(), fake_resp);
+        assert_eq!(res.unwrap(), valid_resp);
         srv.join().unwrap();
 
         // 2. Phone accepts but never answers: spawning and dropping must not block.
@@ -1305,12 +1755,217 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(100));
         drop(silent);
 
-        // 3. Non-private-LAN targets are refused up front.
+        // 3. Non-private-LAN targets and mismatched session_ids are refused up front.
         let public = LanHandoffPointer {
             ip: Ipv4Addr::new(8, 8, 8, 8),
             port: 18334,
             session_id,
         };
-        assert!(PhoneFetchJob::spawn(public, None).is_err());
+        assert!(PhoneFetchJob::spawn(public, session_id, None).is_err());
+
+        let lan_mismatch = LanHandoffPointer {
+            ip: Ipv4Addr::new(192, 168, 1, 50),
+            port: 18334,
+            session_id,
+        };
+        assert!(PhoneFetchJob::spawn(lan_mismatch, [0xff; 8], None).is_err());
+    }
+
+    #[test]
+    fn l4_per_ip_rate_limiter_isolates_abusive_peer_and_concurrent_stalled_peer_does_not_block() {
+        // 0. Ensure LAN POST /pair body cap covers the maximum encoded xslms1:r: response size.
+        const _: () = assert!(MAX_BODY_BYTES >= scruple::multisig_qr::MAX_XSLMS_RESPONSE_CHARS);
+
+        // 1. Unit-test PerIpRateLimiter isolation: abusive peer A gets PeerLimited without
+        //    burning global budget or blocking legitimate peer B.
+        let mut limiter = PerIpRateLimiter::new(4, 10, 64, None);
+        let attacker = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+        let phone = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+        for _ in 0..4 {
+            assert_eq!(limiter.check_and_record(attacker), RateDecision::Allow);
+        }
+        for _ in 0..100 {
+            assert_eq!(
+                limiter.check_and_record(attacker),
+                RateDecision::PeerLimited
+            );
+        }
+        // Legitimate phone still gets full allowance!
+        for _ in 0..4 {
+            assert_eq!(limiter.check_and_record(phone), RateDecision::Allow);
+        }
+
+        // 2. Exhausting one peer's budget on LanPairingServer returns 429 WITHOUT killing the listener.
+        let (pc_pk, _) = generate_keypair_from_seed([0x11u8; 32]);
+        let (phone_pk, phone_sk) = generate_keypair_from_seed([0x22u8; 32]);
+        let session_id = [0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = LanPairingServer::spawn_with_listener(
+            listener,
+            format!("http://192.168.1.50:{port}/pair"),
+            Network::Mainnet,
+            session_id,
+            pc_pk,
+            vec![pc_pk],
+            None,
+        )
+        .unwrap();
+
+        for _ in 0..MAX_REQUESTS_PER_PEER_IP {
+            let r = send_raw_http(port, "POST /wrong HTTP/1.1\r\nContent-Length: 1\r\n\r\nx");
+            assert!(r.starts_with("HTTP/1.1 404"), "got: {r}");
+        }
+        // Next requests from the same peer get 429, and the listener stays alive (does not close).
+        for _ in 0..3 {
+            let r429 = send_raw_http(port, "POST /wrong HTTP/1.1\r\nContent-Length: 1\r\n\r\nx");
+            assert!(
+                r429.starts_with("HTTP/1.1 429"),
+                "expected 429, got: {r429}"
+            );
+        }
+        drop(server);
+
+        // 3. A stalled peer holding a connection open does NOT block a concurrent valid pairing request.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = LanPairingServer::spawn_with_listener(
+            listener2,
+            format!("http://192.168.1.50:{port2}/pair"),
+            Network::Mainnet,
+            session_id,
+            pc_pk,
+            vec![pc_pk],
+            None,
+        )
+        .unwrap();
+
+        let mut stalled = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        stalled.write_all(b"POST /pair HTTP/1.1\r\n").unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        let valid = PairingResponse::create_signed(
+            Network::Mainnet,
+            session_id,
+            &pc_pk,
+            CosignerRole::Phone,
+            "My Phone".into(),
+            phone_pk,
+            &phone_sk,
+        )
+        .unwrap();
+        let valid_str = valid.encode().unwrap();
+        let started = Instant::now();
+        let r200 = send_raw_http(
+            port2,
+            &format!(
+                "POST /pair HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+                valid_str.len(),
+                valid_str
+            ),
+        );
+        assert!(r200.starts_with("HTTP/1.1 200 OK"), "got: {r200}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled peer blocked concurrent valid pairing for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server2.take_response(), Some(valid));
+        drop(stalled);
+    }
+
+    #[test]
+    fn l7_fetch_enforces_session_id_sanitizes_errors_and_checks_lan_subnets() {
+        let (pc_pk, _) = generate_keypair_from_seed([0x11u8; 32]);
+        let (phone_pk, phone_sk) = generate_keypair_from_seed([0x22u8; 32]);
+        let expected_session = [1, 2, 3, 4, 5, 6, 7, 8];
+        let other_session = [8, 7, 6, 5, 4, 3, 2, 1];
+
+        // 1. Phone serving a valid xslms1:r: for a DIFFERENT session_id is rejected at fetch layer.
+        let wrong_resp = PairingResponse::create_signed(
+            Network::Mainnet,
+            other_session,
+            &pc_pk,
+            CosignerRole::Phone,
+            "Other Phone".into(),
+            phone_pk,
+            &phone_sk,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            write_http_response(s, 200, "OK", &wrong_resp).unwrap();
+        });
+        let err = fetch_response_from_addr(addr, &expected_session, None).unwrap_err();
+        srv.join().unwrap();
+        assert!(err.to_lowercase().contains("session mismatch"), "err={err}");
+
+        // 2. Non-200 HTTP response with huge body + control chars/newlines is truncated & sanitized.
+        let huge_dirty_body = format!("\x1b[31mERROR\x07\r\n\t{}\nTAIL", "X".repeat(50_000));
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = write_http_response(s, 500, "Internal Server Error", &huge_dirty_body);
+        });
+        let err2 = fetch_response_from_addr(addr2, &expected_session, None).unwrap_err();
+        srv2.join().unwrap();
+        assert!(err2.contains("HTTP 500"), "err2={err2}");
+        assert!(
+            err2.len() < 200,
+            "error reflection not truncated: len={}",
+            err2.len()
+        );
+        assert!(
+            err2.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+            "control/non-ASCII chars leaked into error: {err2:?}"
+        );
+        assert!(
+            err2.ends_with("..."),
+            "expected ellipsis truncation: {err2}"
+        );
+
+        // 3. Local LAN subnet validation rejects cross-subnet and public targets.
+        assert!(is_same_lan_subnet(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(192, 168, 1, 42)
+        ));
+        assert!(!is_same_lan_subnet(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(192, 168, 2, 42)
+        ));
+        assert!(!is_same_lan_subnet(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(10, 0, 0, 5)
+        ));
+        assert!(is_same_lan_subnet(
+            Ipv4Addr::new(10, 42, 0, 1),
+            Ipv4Addr::new(10, 42, 99, 5)
+        ));
+        assert!(!is_same_lan_subnet(
+            Ipv4Addr::new(10, 42, 0, 1),
+            Ipv4Addr::new(10, 43, 0, 1)
+        ));
+        assert!(is_same_lan_subnet(
+            Ipv4Addr::new(172, 16, 1, 1),
+            Ipv4Addr::new(172, 16, 9, 9)
+        ));
+        assert!(!is_same_lan_subnet(
+            Ipv4Addr::new(172, 16, 1, 1),
+            Ipv4Addr::new(172, 17, 1, 1)
+        ));
+        assert!(!is_same_lan_subnet(
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(8, 8, 8, 9)
+        ));
     }
 }

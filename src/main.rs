@@ -4346,8 +4346,8 @@ mod tests {
         let default_tok = "1".repeat(64);
         let custom_tok = "2".repeat(64);
         let env_tok = "3".repeat(64);
-        fs::write(&default_cookie_path, format!("{default_tok}\n")).unwrap();
-        fs::write(&custom_cookie_path, format!("{custom_tok}\n")).unwrap();
+        scruple::rpc::write_rpc_cookie_file(&default_cookie_path, &default_tok).unwrap();
+        scruple::rpc::write_rpc_cookie_file(&custom_cookie_path, &custom_tok).unwrap();
 
         // 1. Explicit --cookie file path takes precedence over env and records cookie_path.
         let a1 = resolve_rpc_client_auth(

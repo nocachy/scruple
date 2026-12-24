@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,14 +24,17 @@ pub const ACTIVITY_FILE: &str = "activity.json";
 pub const OUTGOING_FILE: &str = "outgoing.enc";
 /// Sidecar advisory OS lock file.
 pub const LOCK_FILE: &str = ".lock";
+/// Persistent crash-recovery journal written during passphrase rekeys.
+pub const REKEY_JOURNAL_FILE: &str = ".rekey-journal.json";
 
 const OUTGOING_ENVELOPE_VERSION: u32 = 1;
 const ARGON2_M_COST: u32 = 19_456; // 19 MiB (OWASP interactive minimum, matching src/wallet.rs)
 const ARGON2_T_COST: u32 = 2;
 const ARGON2_P_COST: u32 = 1;
-const MAX_ARGON2_M_COST: u32 = 1_048_576;
-const MAX_ARGON2_T_COST: u32 = 100;
-const MAX_ARGON2_P_COST: u32 = 16;
+const MAX_ARGON2_M_COST: u32 = 262_144; // 256 MiB upper sanity bound on load
+const MAX_ARGON2_T_COST: u32 = 16;
+const MAX_ARGON2_P_COST: u32 = 8;
+const MAX_ECASH_STORAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 
@@ -168,13 +171,40 @@ pub fn write_file_atomic_0600(path: &Path, contents: &[u8]) -> Result<(), EcashE
 
     #[cfg(unix)]
     {
-        if let Some(parent) = path.parent() {
-            if let Ok(dir_file) = File::open(parent) {
-                let _ = dir_file.sync_all();
-            }
+        let sync_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir_file) = File::open(sync_dir) {
+            let _ = dir_file.sync_all();
         }
     }
     Ok(())
+}
+
+fn read_bounded_bytes_zeroizing(
+    path: &Path,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, EcashError> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_ECASH_STORAGE_FILE_BYTES {
+        return Err(EcashError::Storage(format!(
+            "{label} exceeds maximum allowed size ({} > {MAX_ECASH_STORAGE_FILE_BYTES} bytes)",
+            meta.len()
+        )));
+    }
+    let cap = usize::try_from(MAX_ECASH_STORAGE_FILE_BYTES).unwrap_or(usize::MAX);
+    let initial_cap = usize::try_from(meta.len()).unwrap_or(0).min(cap);
+    let mut buf = Zeroizing::new(Vec::with_capacity(initial_cap));
+    file.take(MAX_ECASH_STORAGE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_ECASH_STORAGE_FILE_BYTES {
+        return Err(EcashError::Storage(format!(
+            "{label} exceeds maximum allowed size (> {MAX_ECASH_STORAGE_FILE_BYTES} bytes)"
+        )));
+    }
+    Ok(buf)
 }
 
 /// Load `meta.json` (returns default when missing).
@@ -183,7 +213,7 @@ pub fn load_meta(dir: &Path) -> Result<EcashMeta, EcashError> {
     if !path.exists() {
         return Ok(EcashMeta::default());
     }
-    let raw = fs::read(&path)?;
+    let raw = read_bounded_bytes_zeroizing(&path, META_FILE)?;
     Ok(serde_json::from_slice(&raw)?)
 }
 
@@ -199,7 +229,7 @@ pub fn load_activity(dir: &Path) -> Result<Vec<EcashActivityRecord>, EcashError>
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let raw = fs::read(&path)?;
+    let raw = read_bounded_bytes_zeroizing(&path, ACTIVITY_FILE)?;
     Ok(serde_json::from_slice(&raw)?)
 }
 
@@ -276,7 +306,7 @@ pub fn load_outgoing(
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let raw = Zeroizing::new(fs::read(&path)?);
+    let raw = read_bounded_bytes_zeroizing(&path, OUTGOING_FILE)?;
     let env: OutgoingFileEnvelope = serde_json::from_slice(&raw)?;
     if env.version != OUTGOING_ENVELOPE_VERSION {
         return Err(EcashError::Storage(format!(
@@ -528,6 +558,42 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["state.json".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_outgoing_rejects_excessive_argon2_costs_and_oversized_files() {
+        let dir = temp_storage_dir("argon2_bounds");
+        save_outgoing(&dir, &[], Some("test-pass")).expect("save encrypted outgoing");
+        let path = dir.join(OUTGOING_FILE);
+        let disk_text = fs::read_to_string(&path).unwrap();
+
+        for (field, bad_val) in [
+            ("kdf_m_cost", MAX_ARGON2_M_COST + 1),
+            ("kdf_t_cost", MAX_ARGON2_T_COST + 1),
+            ("kdf_p_cost", MAX_ARGON2_P_COST + 1),
+        ] {
+            let mut val: serde_json::Value = serde_json::from_str(&disk_text).unwrap();
+            val[field] = serde_json::json!(bad_val);
+            fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+            assert!(
+                matches!(
+                    load_outgoing(&dir, Some("test-pass")),
+                    Err(EcashError::WrongPassphrase)
+                ),
+                "load_outgoing must reject {field}={bad_val}"
+            );
+        }
+
+        // Oversized outgoing.enc rejected before JSON parsing.
+        {
+            let f = File::create(&path).unwrap();
+            f.set_len(MAX_ECASH_STORAGE_FILE_BYTES + 1).unwrap();
+        }
+        let err = load_outgoing(&dir, Some("test-pass"))
+            .expect_err("oversized outgoing.enc must be rejected");
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
 
         let _ = fs::remove_dir_all(&dir);
     }
