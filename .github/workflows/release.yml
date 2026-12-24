@@ -632,10 +632,129 @@ jobs:
         with:
           name: release-windows-x86_64
           path: dist/*
+    build-android:
+    name: Build Android arm64-v8a Pool Miner (.apk)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android
+
+      - name: Patch randomx-rs for Android arm64-v8a
+        run: |
+          cargo fetch --locked
+          cp -r ~/.cargo/registry/src/index.crates.io-*/randomx-rs-* /tmp/randomx-rs-android
+          cat << 'PATCH' > /tmp/randomx-rs-android/build.rs
+          use std::env;
+          fn main() {
+              let target = env::var("TARGET").unwrap_or_default();
+              let mut cfg = cmake::Config::new("RandomX");
+              if target.contains("android") {
+                  cfg.define("ANDROID_ABI", "arm64-v8a")
+                     .define("ANDROID_PLATFORM", "android-28")
+                     .define("ANDROID_STL", "c++_static")
+                     .define("DARCH", "armv8-a+crypto");
+              } else {
+                  cfg.define("DARCH", "native");
+              }
+              let dst = cfg.build();
+              println!("cargo:rustc-link-search=native={}/lib", dst.display());
+              println!("cargo:rustc-link-search=native={}/lib64", dst.display());
+              println!("cargo:rustc-link-lib=static=randomx");
+              if target.contains("android") {
+                  println!("cargo:rustc-link-lib=c++_static");
+                  println!("cargo:rustc-link-lib=c++abi");
+              } else if !target.contains("msvc") {
+                  println!("cargo:rustc-link-lib=stdc++");
+              }
+          }
+          PATCH
+          printf '\n[patch.crates-io]\nrandomx-rs = { path = "/tmp/randomx-rs-android" }\n' >> Cargo.toml
+
+      - name: Cross-compile scruple CLI for Android arm64-v8a
+        run: |
+          export TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
+          export CC_aarch64_linux_android=$TOOLCHAIN/bin/aarch64-linux-android28-clang
+          export CXX_aarch64_linux_android=$TOOLCHAIN/bin/aarch64-linux-android28-clang++
+          export AR_aarch64_linux_android=$TOOLCHAIN/bin/llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
+          export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake
+          export CMAKE_GENERATOR_aarch64_linux_android=Ninja
+          CLANG_RT_DIR=$(dirname $($CC_aarch64_linux_android --print-libgcc-file-name))
+          RUSTFLAGS="-L native=$CLANG_RT_DIR -l static=clang_rt.builtins-aarch64-android" \
+            cargo build --release --bin scruple --offline --target aarch64-linux-android
+
+      - name: Package & sign Android APK
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS=$ANDROID_HOME/build-tools/34.0.0
+          PLATFORM_JAR=$ANDROID_HOME/platforms/android-34/android.jar
+          mkdir -p dist android/assets android/lib/arm64-v8a android/build/gen android/build/classes android/build/dex
+
+          cp target/aarch64-linux-android/release/scruple android/lib/arm64-v8a/libscruple.so
+          curl -fsSL https://curl.se -o android/assets/cacert.pem
+
+          $BUILD_TOOLS/aapt2 link -o android/build/unaligned.apk \
+            --manifest android/AndroidManifest.xml \
+            -I "$PLATFORM_JAR" \
+            --java android/build/gen \
+            -A android/assets
+
+          javac -source 11 -target 11 -classpath "$PLATFORM_JAR" -d android/build/classes \
+            android/src/com/scruple/miner/LogReceiver.java \
+            android/src/com/scruple/miner/MinerService.java \
+            android/src/com/scruple/miner/MainActivity.java
+
+          $BUILD_TOOLS/d8 --lib "$PLATFORM_JAR" --output android/build/dex android/build/classes/com/scruple/miner/*.class
+
+          python3 -c '
+          import zipfile
+          with zipfile.ZipFile("android/build/unaligned.apk", "a") as z:
+              z.write("android/build/dex/classes.dex", "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
+              z.write("android/lib/arm64-v8a/libscruple.so", "lib/arm64-v8a/libscruple.so", compress_type=zipfile.ZIP_STORED)
+          '
+
+          keytool -genkeypair -noprompt -keystore android/debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Scruple,O=Android,C=US"
+
+          $BUILD_TOOLS/zipalign -f 4 android/build/unaligned.apk android/build/aligned.apk
+          $BUILD_TOOLS/apksigner sign --ks android/debug.keystore \
+            --ks-pass pass:android --key-pass pass:android \
+            --out "dist/Scruple-Pool-Miner-${TAG}-android-arm64.apk" android/build/aligned.apk
+
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android-arm64
+          path: dist/*
   publish-draft:
     name: Create Draft GitHub Release
-    needs: [build-linux, build-flatpak, orchard-upload, build-macos, build-windows]
+    needs: [build-linux, build-flatpak, orchard-upload, build-macos, build-windows, build-android]
     if: >-
       always() &&
       needs.build-linux.result == 'success' &&
