@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use redb::{
     backends::InMemoryBackend, Database, ReadableTable, ReadableTableMetadata, TableDefinition,
@@ -38,6 +39,10 @@ const META_BEST_HEADER_HEIGHT: &str = "best_header_height";
 const META_PRUNED_BELOW_HEIGHT: &str = "pruned_below_height";
 const META_TXINDEX_TIP_HASH: &str = "txindex_tip_hash";
 const META_SEEN_ADDRS_TIP_HASH: &str = "seen_addrs_tip_hash";
+const META_SEEN_ADDRS_PRUNED_BELOW: &str = "seen_addrs_pruned_below";
+
+/// Minimum number of recent full blocks a pruned node must retain so normal reorgs remain possible.
+pub const MIN_PRUNE_KEEP: u64 = 288;
 
 /// Bitflags stored on each header entry in `HEADERS_TABLE`.
 pub const FLAG_HAS_BODY: u8 = 0x01;
@@ -62,6 +67,8 @@ pub enum StorageError {
     GenesisMismatch { expected: String, found: String },
     #[error("unsupported storage schema version: found {found}, supported {supported}")]
     UnsupportedSchemaVersion { found: u32, supported: u32 },
+    #[error("prune_keep_blocks ({keep}) is below minimum safe retention ({min} blocks)")]
+    InvalidPruneKeep { keep: u64, min: u64 },
 }
 
 impl From<redb::DatabaseError> for StorageError {
@@ -180,7 +187,72 @@ pub struct BlockCommit<'a> {
 /// Pure-Rust ACID key-value chain storage backed by `redb`.
 /// Works identically on disk (`open_file`) and in memory (`open_in_memory`).
 pub struct ChainStore {
-    db: Database,
+    db: Arc<Database>,
+}
+
+/// Lightweight, cloneable read-only handle into the underlying `redb::Database` so callers
+/// (such as P2P workers) can resolve transaction input UTXOs in a single MVCC read transaction
+/// completely outside the global `ChainState` lock.
+#[derive(Clone)]
+pub struct UtxoReadHandle {
+    db: Arc<Database>,
+}
+
+/// Consistent MVCC UTXO snapshot captured outside the `ChainState` lock alongside the active
+/// `tip_hash` and `tip_height` from the exact same `redb::ReadTransaction`.
+#[derive(Debug, Clone)]
+pub struct UtxoSnapshot {
+    pub tip_hash: Hash32,
+    pub tip_height: u64,
+    pub utxos: Vec<Option<Utxo>>,
+}
+
+impl UtxoReadHandle {
+    /// Resolve `ops` alongside `(tip_hash, tip_height)` inside ONE consistent `redb` read
+    /// transaction (zero `ChainState` lock held). Short-circuits on the first missing UTXO
+    /// (padding remaining entries with `None`) to avoid wasted B-tree lookups on invalid inputs.
+    pub fn resolve_utxos_snapshot(&self, ops: &[OutPoint]) -> Result<UtxoSnapshot, StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        let tip_hash = decode_hash32(
+            meta_tbl
+                .get(META_TIP_HASH)?
+                .ok_or_else(|| StorageError::Corrupt("missing tip_hash".into()))?
+                .value(),
+            META_TIP_HASH,
+        )?;
+        let tip_height = decode_u64(
+            meta_tbl
+                .get(META_TIP_HEIGHT)?
+                .ok_or_else(|| StorageError::Corrupt("missing tip_height".into()))?
+                .value(),
+            META_TIP_HEIGHT,
+        )?;
+        if ops.is_empty() {
+            return Ok(UtxoSnapshot {
+                tip_hash,
+                tip_height,
+                utxos: Vec::new(),
+            });
+        }
+        let tbl = r.open_table(UTXOS_TABLE)?;
+        let mut utxos = Vec::with_capacity(ops.len());
+        for op in ops {
+            let key = encode_outpoint_key(op);
+            match tbl.get(&key)? {
+                Some(guard) => utxos.push(Some(decode_utxo(guard.value())?)),
+                None => {
+                    utxos.resize(ops.len(), None);
+                    break;
+                }
+            }
+        }
+        Ok(UtxoSnapshot {
+            tip_hash,
+            tip_height,
+            utxos,
+        })
+    }
 }
 
 impl ChainStore {
@@ -198,7 +270,7 @@ impl ChainStore {
 
     /// Open or create a persistent `redb` database file on disk.
     pub fn open_file(path: &Path) -> Result<Self, StorageError> {
-        let db = Database::create(path)?;
+        let db = Arc::new(Database::create(path)?);
         let store = Self { db };
         store.create_tables()?;
         Ok(store)
@@ -206,10 +278,18 @@ impl ChainStore {
 
     /// Create an ephemeral in-memory `redb` database (same B-tree & transaction semantics as disk).
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        let db = Database::builder().create_with_backend(InMemoryBackend::new())?;
+        let db = Arc::new(Database::builder().create_with_backend(InMemoryBackend::new())?);
         let store = Self { db };
         store.create_tables()?;
         Ok(store)
+    }
+
+    /// Clone a lightweight read-only handle into the underlying `redb::Database` for lock-free
+    /// MVCC UTXO snapshot lookups outside the `ChainState` mutex.
+    pub fn utxo_read_handle(&self) -> UtxoReadHandle {
+        UtxoReadHandle {
+            db: Arc::clone(&self.db),
+        }
     }
 
     fn create_tables(&self) -> Result<(), StorageError> {
@@ -479,165 +559,222 @@ impl ChainStore {
     /// `META_BEST_HEADER_HASH` / `META_BEST_HEADER_HEIGHT` and `BEST_HEADER_HEIGHT_TABLE`
     /// excluding all invalidated headers and their descendants (preferring body-validated
     /// headers on equal-work ties). Returns the resulting best valid `StoredHeaderEntry`.
+    ///
+    /// Performs any O(all headers) decode/recomputation outside the `redb` write transaction
+    /// using a read-only snapshot, then validates snapshot consistency inside a short write
+    /// transaction before applying updates.
     pub fn mark_header_invalid(&self, hash: &Hash32) -> Result<StoredHeaderEntry, StorageError> {
-        let w = self.db.begin_write()?;
-        let resulting_best: StoredHeaderEntry;
-        {
-            let mut meta_tbl = w.open_table(META_TABLE)?;
-            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
-            let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
-            let mut invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
-            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
-            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+        loop {
+            // Phase 1: read-only snapshot computation (zero redb write lock held).
+            let (
+                snap_meta,
+                snap_hdr_count,
+                snap_invalid_count,
+                best_affected,
+                planned_best,
+                planned_updates,
+            ) = {
+                let r = self.db.begin_read()?;
+                let meta_tbl = r.open_table(META_TABLE)?;
+                let hdr_tbl = r.open_table(HEADERS_TABLE)?;
+                let best_hdr_tbl = r.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+                let invalid_tbl = r.open_table(INVALID_HEADERS_TABLE)?;
 
-            invalid_tbl.insert(hash, 1u8)?;
-            // Evict any staged or persisted body/undo for the newly invalidated block.
-            blk_tbl.remove(hash)?;
-            undo_tbl.remove(hash)?;
-            let cleared_hdr = hdr_tbl
-                .get(hash)?
-                .map(|g| {
-                    let mut e = decode_header_entry(*hash, g.value())?;
-                    e.flags &= !(FLAG_HAS_BODY | FLAG_BODY_VALIDATED);
-                    Ok::<_, StorageError>(encode_header_entry(&e))
-                })
-                .transpose()?;
-            if let Some(bytes) = cleared_hdr {
-                hdr_tbl.insert(hash, bytes.as_slice())?;
-            }
-            let meta = read_meta_from_table(&meta_tbl)?;
+                let meta = read_meta_from_table(&meta_tbl)?;
+                let hdr_count = hdr_tbl.len()?;
+                let invalid_count = invalid_tbl.len()?;
 
-            let mut best_affected = meta.best_header_hash == *hash;
-            if !best_affected {
-                if let Some(h_guard) = hdr_tbl.get(hash)? {
-                    let entry = decode_header_entry(*hash, h_guard.value())?;
-                    if best_hdr_tbl.get(entry.height)?.map(|g| *g.value()) == Some(*hash) {
-                        best_affected = true;
+                let mut affected = meta.best_header_hash == *hash;
+                if !affected {
+                    if let Some(h_guard) = hdr_tbl.get(hash)? {
+                        let entry = decode_header_entry(*hash, h_guard.value())?;
+                        if best_hdr_tbl.get(entry.height)?.map(|g| *g.value()) == Some(*hash) {
+                            affected = true;
+                        }
                     }
                 }
-            }
 
-            if !best_affected {
-                let best_guard = hdr_tbl
-                    .get(&meta.best_header_hash)?
-                    .ok_or_else(|| StorageError::Corrupt("missing best header entry".into()))?;
-                resulting_best = decode_header_entry(meta.best_header_hash, best_guard.value())?;
-            } else {
-                let mut invalid_set: HashSet<Hash32> = HashSet::new();
-                for item in invalid_tbl.iter()? {
-                    let (k, _) = item?;
-                    invalid_set.insert(*k.value());
-                }
-
-                let mut all_headers: HashMap<Hash32, StoredHeaderEntry> =
-                    HashMap::with_capacity(hdr_tbl.len()? as usize);
-                for item in hdr_tbl.iter()? {
-                    let (k, v) = item?;
-                    let h = *k.value();
-                    all_headers.insert(h, decode_header_entry(h, v.value())?);
-                }
-
-                let mut validity: HashMap<Hash32, bool> = HashMap::with_capacity(all_headers.len());
-                let keys: Vec<Hash32> = all_headers.keys().copied().collect();
-                let mut path: Vec<Hash32> = Vec::new();
-                for start in keys {
-                    if validity.contains_key(&start) {
-                        continue;
+                if !affected {
+                    let best_guard = hdr_tbl
+                        .get(&meta.best_header_hash)?
+                        .ok_or_else(|| StorageError::Corrupt("missing best header entry".into()))?;
+                    let cur_best =
+                        decode_header_entry(meta.best_header_hash, best_guard.value())?;
+                    (meta, hdr_count, invalid_count, false, cur_best, Vec::new())
+                } else {
+                    let mut invalid_set: HashSet<Hash32> =
+                        HashSet::with_capacity(invalid_count as usize + 1);
+                    for item in invalid_tbl.iter()? {
+                        let (k, _) = item?;
+                        invalid_set.insert(*k.value());
                     }
-                    path.clear();
-                    let mut cur = start;
-                    let is_valid = loop {
-                        if let Some(&cached) = validity.get(&cur) {
-                            break cached;
+                    invalid_set.insert(*hash);
+
+                    let mut all_headers: HashMap<Hash32, StoredHeaderEntry> =
+                        HashMap::with_capacity(hdr_count as usize);
+                    for item in hdr_tbl.iter()? {
+                        let (k, v) = item?;
+                        let h = *k.value();
+                        let mut entry = decode_header_entry(h, v.value())?;
+                        if h == *hash {
+                            entry.flags &= !(FLAG_HAS_BODY | FLAG_BODY_VALIDATED);
                         }
-                        if invalid_set.contains(&cur) {
-                            break false;
+                        all_headers.insert(h, entry);
+                    }
+
+                    let mut validity: HashMap<Hash32, bool> =
+                        HashMap::with_capacity(all_headers.len());
+                    let keys: Vec<Hash32> = all_headers.keys().copied().collect();
+                    let mut path: Vec<Hash32> = Vec::new();
+                    for start in keys {
+                        if validity.contains_key(&start) {
+                            continue;
                         }
-                        let Some(entry) = all_headers.get(&cur) else {
-                            break false;
+                        path.clear();
+                        let mut cur = start;
+                        let is_valid = loop {
+                            if let Some(&cached) = validity.get(&cur) {
+                                break cached;
+                            }
+                            if invalid_set.contains(&cur) {
+                                break false;
+                            }
+                            let Some(entry) = all_headers.get(&cur) else {
+                                break false;
+                            };
+                            path.push(cur);
+                            if entry.height == 0 {
+                                break true;
+                            }
+                            let prev = entry.header.prev_hash;
+                            if all_headers
+                                .get(&prev)
+                                .map(|p| p.height >= entry.height)
+                                .unwrap_or(false)
+                            {
+                                break false;
+                            }
+                            cur = prev;
                         };
-                        path.push(cur);
+                        for node in &path {
+                            validity.insert(*node, is_valid);
+                        }
+                    }
+
+                    let mut best_opt: Option<&StoredHeaderEntry> = None;
+                    for entry in all_headers.values() {
+                        if !validity.get(&entry.hash).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let better = match best_opt {
+                            None => true,
+                            Some(cur) => {
+                                (
+                                    entry.cum_work,
+                                    entry.is_body_validated(),
+                                    entry.hash == meta.tip_hash,
+                                    entry.height,
+                                    entry.hash,
+                                ) > (
+                                    cur.cum_work,
+                                    cur.is_body_validated(),
+                                    cur.hash == meta.tip_hash,
+                                    cur.height,
+                                    cur.hash,
+                                )
+                            }
+                        };
+                        if better {
+                            best_opt = Some(entry);
+                        }
+                    }
+
+                    let new_best = best_opt
+                        .cloned()
+                        .ok_or_else(|| StorageError::Corrupt("no valid header found".into()))?;
+
+                    let mut updates: Vec<(u64, Hash32)> = Vec::new();
+                    let mut cursor = new_best.hash;
+                    while let Some(entry) = all_headers.get(&cursor) {
+                        if best_hdr_tbl.get(entry.height)?.map(|g| *g.value()) == Some(entry.hash) {
+                            break;
+                        }
+                        updates.push((entry.height, entry.hash));
                         if entry.height == 0 {
-                            break true;
+                            break;
                         }
-                        let prev = entry.header.prev_hash;
-                        if all_headers
-                            .get(&prev)
-                            .map(|p| p.height >= entry.height)
-                            .unwrap_or(false)
-                        {
-                            break false;
+                        cursor = entry.header.prev_hash;
+                    }
+                    updates.reverse();
+
+                    (meta, hdr_count, invalid_count, true, new_best, updates)
+                }
+            };
+
+            // Phase 2: short write transaction verifying consistency before committing.
+            let w = self.db.begin_write()?;
+            let mut retry = false;
+            {
+                let mut meta_tbl = w.open_table(META_TABLE)?;
+                let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
+                let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+                let mut invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
+                let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+                let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+
+                let cur_meta = read_meta_from_table(&meta_tbl)?;
+                let cur_hdr_count = hdr_tbl.len()?;
+                let cur_invalid_count = invalid_tbl.len()?;
+                let consistent = cur_meta.best_header_hash == snap_meta.best_header_hash
+                    && cur_meta.best_header_height == snap_meta.best_header_height
+                    && cur_meta.tip_hash == snap_meta.tip_hash
+                    && cur_hdr_count == snap_hdr_count
+                    && cur_invalid_count == snap_invalid_count
+                    && (!best_affected || hdr_tbl.get(&planned_best.hash)?.is_some());
+
+                if !consistent {
+                    retry = true;
+                } else {
+                    invalid_tbl.insert(hash, 1u8)?;
+                    // Evict any staged or persisted body/undo for the newly invalidated block.
+                    blk_tbl.remove(hash)?;
+                    undo_tbl.remove(hash)?;
+                    let cleared_hdr = hdr_tbl
+                        .get(hash)?
+                        .map(|g| {
+                            let mut e = decode_header_entry(*hash, g.value())?;
+                            e.flags &= !(FLAG_HAS_BODY | FLAG_BODY_VALIDATED);
+                            Ok::<_, StorageError>(encode_header_entry(&e))
+                        })
+                        .transpose()?;
+                    if let Some(bytes) = cleared_hdr {
+                        hdr_tbl.insert(hash, bytes.as_slice())?;
+                    }
+
+                    if best_affected {
+                        for (h, hh) in &planned_updates {
+                            best_hdr_tbl.insert(*h, hh)?;
                         }
-                        cur = prev;
-                    };
-                    for node in &path {
-                        validity.insert(*node, is_valid);
-                    }
-                }
-
-                let mut best_opt: Option<&StoredHeaderEntry> = None;
-                for entry in all_headers.values() {
-                    if !validity.get(&entry.hash).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let better = match best_opt {
-                        None => true,
-                        Some(cur) => {
-                            (
-                                entry.cum_work,
-                                entry.is_body_validated(),
-                                entry.hash == meta.tip_hash,
-                                entry.height,
-                                entry.hash,
-                            ) > (
-                                cur.cum_work,
-                                cur.is_body_validated(),
-                                cur.hash == meta.tip_hash,
-                                cur.height,
-                                cur.hash,
-                            )
+                        if cur_meta.best_header_height > planned_best.height {
+                            for h in (planned_best.height + 1)..=cur_meta.best_header_height {
+                                best_hdr_tbl.remove(h)?;
+                            }
                         }
-                    };
-                    if better {
-                        best_opt = Some(entry);
+                        meta_tbl.insert(META_BEST_HEADER_HASH, planned_best.hash.as_slice())?;
+                        meta_tbl.insert(
+                            META_BEST_HEADER_HEIGHT,
+                            planned_best.height.to_le_bytes().as_slice(),
+                        )?;
                     }
                 }
-
-                let new_best = best_opt
-                    .cloned()
-                    .ok_or_else(|| StorageError::Corrupt("no valid header found".into()))?;
-
-                let mut updates: Vec<(u64, Hash32)> = Vec::new();
-                let mut cursor = new_best.hash;
-                while let Some(entry) = all_headers.get(&cursor) {
-                    if best_hdr_tbl.get(entry.height)?.map(|g| *g.value()) == Some(entry.hash) {
-                        break;
-                    }
-                    updates.push((entry.height, entry.hash));
-                    if entry.height == 0 {
-                        break;
-                    }
-                    cursor = entry.header.prev_hash;
-                }
-                for (h, hh) in updates.into_iter().rev() {
-                    best_hdr_tbl.insert(h, &hh)?;
-                }
-                if meta.best_header_height > new_best.height {
-                    for h in (new_best.height + 1)..=meta.best_header_height {
-                        best_hdr_tbl.remove(h)?;
-                    }
-                }
-
-                meta_tbl.insert(META_BEST_HEADER_HASH, new_best.hash.as_slice())?;
-                meta_tbl.insert(
-                    META_BEST_HEADER_HEIGHT,
-                    new_best.height.to_le_bytes().as_slice(),
-                )?;
-                resulting_best = new_best;
             }
+            if retry {
+                drop(w);
+                continue;
+            }
+            w.commit()?;
+            return Ok(planned_best);
         }
-        w.commit()?;
-        Ok(resulting_best)
     }
 
     pub fn get_undo(&self, hash: &Hash32) -> Result<Option<BlockUndo>, StorageError> {
@@ -766,10 +903,36 @@ impl ChainStore {
                 }
             }
 
+            if meta.pruned_below_height > 1 {
+                let prev_gap = match meta_tbl.get(META_SEEN_ADDRS_PRUNED_BELOW)? {
+                    Some(g) => decode_u64(g.value(), META_SEEN_ADDRS_PRUNED_BELOW)?,
+                    None => 0,
+                };
+                let gap = prev_gap.max(meta.pruned_below_height);
+                meta_tbl.insert(META_SEEN_ADDRS_PRUNED_BELOW, gap.to_le_bytes().as_slice())?;
+            }
+
             meta_tbl.insert(META_SEEN_ADDRS_TIP_HASH, meta.tip_hash.as_slice())?;
         }
         w.commit()?;
         Ok(added)
+    }
+
+    /// If `SEEN_ADDRS_TABLE` was backfilled on an already-pruned database, returns the height
+    /// below which historical spent outputs could not be scanned (`0` when complete).
+    pub fn seen_addrs_pruned_below(&self) -> Result<u64, StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        match meta_tbl.get(META_SEEN_ADDRS_PRUNED_BELOW)? {
+            Some(g) => decode_u64(g.value(), META_SEEN_ADDRS_PRUNED_BELOW),
+            None => Ok(0),
+        }
+    }
+
+    /// Returns `true` if `SEEN_ADDRS_TABLE` was backfilled over pruned history and may omit
+    /// addresses that were fully spent before `seen_addrs_pruned_below()`.
+    pub fn seen_addrs_incomplete(&self) -> Result<bool, StorageError> {
+        Ok(self.seen_addrs_pruned_below()? > 0)
     }
 
     /// Return the subset of `addrs` that have ever appeared as a confirmed output on-chain
@@ -856,6 +1019,46 @@ impl ChainStore {
             Some(guard) => Ok(Some(decode_utxo(guard.value())?)),
             None => Ok(None),
         }
+    }
+
+    /// Resolve a batch of `OutPoint`s inside a single `redb` read transaction and a single
+    /// `UTXOS_TABLE` handle (avoids opening N separate read transactions for multi-input txs).
+    pub fn get_utxos_batch(&self, ops: &[OutPoint]) -> Result<Vec<Option<Utxo>>, StorageError> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(UTXOS_TABLE)?;
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            let key = encode_outpoint_key(op);
+            let entry = match tbl.get(&key)? {
+                Some(guard) => Some(decode_utxo(guard.value())?),
+                None => None,
+            };
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    /// Execute `f` with a read-only UTXO lookup closure backed by ONE `redb::ReadTransaction`
+    /// and ONE opened `UTXOS_TABLE`, allowing callers to short-circuit on the first missing
+    /// or invalid UTXO without opening per-input read transactions.
+    pub fn with_utxo_table<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<StorageError>,
+        F: FnOnce(&mut dyn FnMut(&OutPoint) -> Result<Option<Utxo>, StorageError>) -> Result<T, E>,
+    {
+        let r = self.db.begin_read().map_err(StorageError::from)?;
+        let tbl = r.open_table(UTXOS_TABLE).map_err(StorageError::from)?;
+        let mut lookup = |op: &OutPoint| -> Result<Option<Utxo>, StorageError> {
+            let key = encode_outpoint_key(op);
+            match tbl.get(&key)? {
+                Some(guard) => Ok(Some(decode_utxo(guard.value())?)),
+                None => Ok(None),
+            }
+        };
+        f(&mut lookup)
     }
 
     pub fn utxo_count(&self) -> Result<usize, StorageError> {
@@ -973,9 +1176,35 @@ impl ChainStore {
     }
 
     /// Atomically commit a validated block, optional best-header update, optional active-chain
-    /// extension or reorg (UTXOs + undo logs + active heights), and optional block pruning.
+    /// extension or reorg (UTXOs + undo logs + active heights), and optional block pruning
+    /// (enforcing `MIN_PRUNE_KEEP`).
     /// Returns the resulting `pruned_below_height`.
     pub fn commit_block(&self, commit: BlockCommit<'_>) -> Result<u64, StorageError> {
+        self.commit_block_with_min_prune_keep(commit, MIN_PRUNE_KEEP)
+    }
+
+    /// Explicit opt-in variant of [`Self::commit_block`] allowing `prune_keep_blocks < MIN_PRUNE_KEEP`
+    /// (down to 1) for tests that exercise pruning with tiny block counts.
+    pub fn commit_block_unsafe_small_prune(
+        &self,
+        commit: BlockCommit<'_>,
+    ) -> Result<u64, StorageError> {
+        self.commit_block_with_min_prune_keep(commit, 1)
+    }
+
+    fn commit_block_with_min_prune_keep(
+        &self,
+        commit: BlockCommit<'_>,
+        min_prune_keep: u64,
+    ) -> Result<u64, StorageError> {
+        if let Some(keep) = commit.prune_keep_blocks {
+            if keep < min_prune_keep {
+                return Err(StorageError::InvalidPruneKeep {
+                    keep,
+                    min: min_prune_keep,
+                });
+            }
+        }
         let encoded_entry = encode_header_entry(&commit.entry);
 
         let w = self.db.begin_write()?;
@@ -1077,12 +1306,25 @@ impl ChainStore {
                     seen_tbl.insert(&utxo.output.addr_hash, 1u8)?;
                 }
 
+                let prev_tip_hash = match meta_tbl.get(META_TIP_HASH)? {
+                    Some(g) => Some(decode_hash32(g.value(), META_TIP_HASH)?),
+                    None => None,
+                };
+                let prev_seen_tip = match meta_tbl.get(META_SEEN_ADDRS_TIP_HASH)? {
+                    Some(g) => Some(decode_hash32(g.value(), META_SEEN_ADDRS_TIP_HASH)?),
+                    None => None,
+                };
+                let seen_addrs_was_synced =
+                    prev_tip_hash.is_some() && prev_seen_tip == prev_tip_hash;
+
                 meta_tbl.insert(META_TIP_HASH, active.new_tip_hash.as_slice())?;
                 meta_tbl.insert(
                     META_TIP_HEIGHT,
                     active.new_tip_height.to_le_bytes().as_slice(),
                 )?;
-                meta_tbl.insert(META_SEEN_ADDRS_TIP_HASH, active.new_tip_hash.as_slice())?;
+                if seen_addrs_was_synced {
+                    meta_tbl.insert(META_SEEN_ADDRS_TIP_HASH, active.new_tip_hash.as_slice())?;
+                }
 
                 if let Some((removed_txids, added_txs)) = active.txindex_update {
                     for txid in removed_txids {
@@ -1149,9 +1391,26 @@ impl ChainStore {
     }
 
     /// Prune already-persisted blocks on startup when a node is opened with `prune_keep_blocks`,
-    /// including garbage-collecting stale non-active side-branch entries in `BLOCKS_TABLE`.
+    /// enforcing `MIN_PRUNE_KEEP`, including garbage-collecting stale non-active side-branch
+    /// entries in `BLOCKS_TABLE`.
     pub fn prune_to_keep(&self, keep: u64) -> Result<u64, StorageError> {
-        let keep = keep.max(1);
+        self.prune_to_keep_with_min(keep, MIN_PRUNE_KEEP)
+    }
+
+    /// Explicit opt-in variant of [`Self::prune_to_keep`] allowing `keep < MIN_PRUNE_KEEP`
+    /// (down to 1) for tests that exercise pruning with tiny block counts.
+    pub fn prune_to_keep_unsafe(&self, keep: u64) -> Result<u64, StorageError> {
+        self.prune_to_keep_with_min(keep, 1)
+    }
+
+    fn prune_to_keep_with_min(&self, keep: u64, min_keep: u64) -> Result<u64, StorageError> {
+        if keep < min_keep {
+            return Err(StorageError::InvalidPruneKeep {
+                keep,
+                min: min_keep,
+            });
+        }
+        let keep = keep.max(min_keep);
         let w = self.db.begin_write()?;
         let new_pruned_below: u64;
         {
@@ -1980,5 +2239,304 @@ mod tests {
             matches!(err2, StorageError::Corrupt(_)),
             "expected StorageError::Corrupt, got: {err2:?}"
         );
+    }
+
+    #[test]
+    fn h2_utxo_batch_and_lock_free_snapshot_lookup() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let genesis = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&genesis).unwrap();
+
+        let op1 = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op2 = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 1,
+        };
+        let op_missing = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 99,
+        };
+        let u1 = Utxo {
+            txid: [0x11; 32],
+            output: Output::new_v1([0xAA; 32], 100_000),
+            is_coinbase: true,
+        };
+        let u2 = Utxo {
+            txid: [0x11; 32],
+            output: Output::new_v1([0xBB; 32], 200_000),
+            is_coinbase: false,
+        };
+        let mut h1 = genesis.header.clone();
+        h1.prev_hash = genesis.header.block_hash();
+        h1.timestamp += 300;
+        let h1_hash = h1.block_hash();
+        let entry1 = StoredHeaderEntry {
+            height: 1,
+            hash: h1_hash,
+            cum_work: U256::from_u64(5),
+            header: h1,
+            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+        };
+        store
+            .commit_block(BlockCommit {
+                hash: h1_hash,
+                entry: entry1,
+                raw_block: &[],
+                best_header_update: Some((0, vec![(1, h1_hash)], h1_hash, 1)),
+                active_update: Some(ActiveChainUpdate {
+                    old_tip_height: 0,
+                    new_tip_hash: h1_hash,
+                    new_tip_height: 1,
+                    active_height_updates: vec![(1, h1_hash)],
+                    undo_entries: vec![],
+                    utxos_removed: vec![],
+                    utxos_added: vec![(op1, u1.clone()), (op2, u2.clone())],
+                    txindex_update: None,
+                    validated_side_hashes: vec![],
+                }),
+                prune_keep_blocks: None,
+            })
+            .unwrap();
+
+        // Single-read-txn batch lookup preserves exact ordering and None holes.
+        let batch = store.get_utxos_batch(&[op1, op_missing, op2]).unwrap();
+        assert_eq!(batch, vec![Some(u1.clone()), None, Some(u2.clone())]);
+
+        // with_utxo_table resolves multiple inputs in one read transaction.
+        let sum = store
+            .with_utxo_table::<u64, StorageError, _>(|lookup| {
+                let a = lookup(&op1)?.unwrap().output.amount;
+                let b = lookup(&op2)?.unwrap().output.amount;
+                Ok(a + b)
+            })
+            .unwrap();
+        assert_eq!(sum, 300_000);
+
+        // Lock-free UtxoReadHandle captures consistent tip_hash + utxos and short-circuits on miss.
+        let handle = store.utxo_read_handle();
+        let snap = handle.resolve_utxos_snapshot(&[op1, op2]).unwrap();
+        assert_eq!(snap.tip_hash, h1_hash);
+        assert_eq!(snap.tip_height, 1);
+        assert_eq!(snap.utxos, vec![Some(u1.clone()), Some(u2.clone())]);
+
+        let snap_miss = handle
+            .resolve_utxos_snapshot(&[op1, op_missing, op2])
+            .unwrap();
+        assert_eq!(snap_miss.tip_hash, h1_hash);
+        assert_eq!(snap_miss.utxos, vec![Some(u1), None, None]);
+    }
+
+    #[test]
+    fn l13_mark_header_invalid_non_best_fast_path_and_tiebreak() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let gen = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&gen).unwrap();
+
+        // Active height 1 (validated) -> best header.
+        let mut hdr1 = gen.header.clone();
+        hdr1.prev_hash = gen.header.block_hash();
+        hdr1.timestamp += 300;
+        let e1 = StoredHeaderEntry {
+            height: 1,
+            hash: hdr1.block_hash(),
+            cum_work: U256::from_u64(10),
+            header: hdr1.clone(),
+            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+        };
+        store
+            .put_header(&e1, Some((0, vec![(1, e1.hash)], e1.hash, 1)))
+            .unwrap();
+
+        // Non-best side branch header at height 1.
+        let mut hdr_side = gen.header.clone();
+        hdr_side.prev_hash = gen.header.block_hash();
+        hdr_side.timestamp += 301;
+        hdr_side.nonce = 99;
+        let eside = StoredHeaderEntry {
+            height: 1,
+            hash: hdr_side.block_hash(),
+            cum_work: U256::from_u64(10),
+            header: hdr_side,
+            flags: FLAG_HAS_BODY,
+        };
+        store.put_header(&eside, None).unwrap();
+
+        // Invalidating non-best side header preserves best_header and clears side header flags.
+        let best_after = store.mark_header_invalid(&eside.hash).unwrap();
+        assert_eq!(best_after.hash, e1.hash);
+        assert!(store.is_header_invalid(&eside.hash).unwrap());
+        let cleared = store.get_header_entry(&eside.hash).unwrap().unwrap();
+        assert!(!cleared.has_body() && !cleared.is_body_validated());
+    }
+
+    #[test]
+    fn l14_prune_minimum_and_seen_addrs_sync_guards() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let genesis = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&genesis).unwrap();
+
+        // prune_to_keep strictly enforces MIN_PRUNE_KEEP.
+        assert!(matches!(
+            store.prune_to_keep(MIN_PRUNE_KEEP - 1),
+            Err(StorageError::InvalidPruneKeep {
+                keep,
+                min: MIN_PRUNE_KEEP
+            }) if keep == MIN_PRUNE_KEEP - 1
+        ));
+        assert_eq!(store.prune_to_keep(MIN_PRUNE_KEEP).unwrap(), 0);
+
+        // Commit block 1 and block 2 while META_SEEN_ADDRS_TIP_HASH is missing (unsynced DB):
+        // commit_block MUST NOT falsely stamp META_SEEN_ADDRS_TIP_HASH!
+        let make_cb_block = |height: u64, prev: Hash32, addr: Hash32, ts: u64| {
+            let cb = crate::types::Transaction::new_coinbase(height, addr, 100_000_000);
+            let mut hdr = genesis.header.clone();
+            hdr.prev_hash = prev;
+            hdr.merkle_root = Block::compute_merkle_root(std::slice::from_ref(&cb));
+            hdr.timestamp = ts;
+            Block {
+                header: hdr,
+                transactions: vec![cb],
+            }
+        };
+
+        let addr1 = [0x11; 32];
+        let b1 = make_cb_block(
+            1,
+            genesis.header.block_hash(),
+            addr1,
+            genesis.header.timestamp + 300,
+        );
+        let h1 = b1.header.block_hash();
+        let raw1 = b1.to_bytes();
+
+        // commit_block rejects unsafe small prune_keep_blocks < MIN_PRUNE_KEEP.
+        assert!(matches!(
+            store.commit_block(BlockCommit {
+                hash: h1,
+                entry: StoredHeaderEntry {
+                    height: 1,
+                    hash: h1,
+                    cum_work: U256::from_u64(10),
+                    header: b1.header.clone(),
+                    flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+                },
+                raw_block: &raw1,
+                best_header_update: None,
+                active_update: None,
+                prune_keep_blocks: Some(3),
+            }),
+            Err(StorageError::InvalidPruneKeep {
+                keep: 3,
+                min: MIN_PRUNE_KEEP
+            })
+        ));
+
+        // Clear META_SEEN_ADDRS_TIP_HASH to simulate an unsynced upgraded database.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl.remove(META_SEEN_ADDRS_TIP_HASH).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        // Committing block 1 when seen_addrs was NOT synced must NOT mark META_SEEN_ADDRS_TIP_HASH!
+        store
+            .commit_block(BlockCommit {
+                hash: h1,
+                entry: StoredHeaderEntry {
+                    height: 1,
+                    hash: h1,
+                    cum_work: U256::from_u64(10),
+                    header: b1.header.clone(),
+                    flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+                },
+                raw_block: &raw1,
+                best_header_update: Some((0, vec![(1, h1)], h1, 1)),
+                active_update: Some(ActiveChainUpdate {
+                    old_tip_height: 0,
+                    new_tip_hash: h1,
+                    new_tip_height: 1,
+                    active_height_updates: vec![(1, h1)],
+                    undo_entries: vec![(h1, BlockUndo::default())],
+                    utxos_removed: vec![],
+                    utxos_added: vec![],
+                    txindex_update: None,
+                    validated_side_hashes: vec![],
+                }),
+                prune_keep_blocks: None,
+            })
+            .unwrap();
+        {
+            let r = store.db.begin_read().unwrap();
+            let meta_tbl = r.open_table(META_TABLE).unwrap();
+            assert!(
+                meta_tbl.get(META_SEEN_ADDRS_TIP_HASH).unwrap().is_none(),
+                "commit_block must not stamp META_SEEN_ADDRS_TIP_HASH when previously unsynced"
+            );
+        }
+
+        // Now backfill on an unpruned DB -> incomplete flag stays false and addr1 is indexed.
+        let added = store.ensure_seen_addrs_synced().unwrap();
+        assert_eq!(added, 1);
+        assert!(!store.seen_addrs_incomplete().unwrap());
+        assert_eq!(store.seen_addrs_pruned_below().unwrap(), 0);
+        assert_eq!(store.seen_addresses(&[addr1]).unwrap(), vec![addr1]);
+
+        // Commit block 2 & block 3 with unsafe small prune keep=1 so height 1..=2 are pruned.
+        let addr2 = [0x22; 32];
+        let b2 = make_cb_block(2, h1, addr2, b1.header.timestamp + 300);
+        let h2 = b2.header.block_hash();
+        let raw2 = b2.to_bytes();
+        let pruned_below = store
+            .commit_block_unsafe_small_prune(BlockCommit {
+                hash: h2,
+                entry: StoredHeaderEntry {
+                    height: 2,
+                    hash: h2,
+                    cum_work: U256::from_u64(20),
+                    header: b2.header.clone(),
+                    flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+                },
+                raw_block: &raw2,
+                best_header_update: Some((1, vec![(2, h2)], h2, 2)),
+                active_update: Some(ActiveChainUpdate {
+                    old_tip_height: 1,
+                    new_tip_hash: h2,
+                    new_tip_height: 2,
+                    active_height_updates: vec![(2, h2)],
+                    undo_entries: vec![(h2, BlockUndo::default())],
+                    utxos_removed: vec![],
+                    utxos_added: vec![],
+                    txindex_update: None,
+                    validated_side_hashes: vec![],
+                }),
+                prune_keep_blocks: Some(1),
+            })
+            .unwrap();
+        assert_eq!(pruned_below, 2);
+
+        // Simulate upgrading an already-pruned DB that had no META_SEEN_ADDRS_TIP_HASH yet.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl.remove(META_SEEN_ADDRS_TIP_HASH).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        store.ensure_seen_addrs_synced().unwrap();
+        assert!(store.seen_addrs_incomplete().unwrap());
+        assert_eq!(store.seen_addrs_pruned_below().unwrap(), 2);
     }
 }

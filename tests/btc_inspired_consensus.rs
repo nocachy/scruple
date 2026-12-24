@@ -1577,7 +1577,7 @@ fn pruning_exact_reorg_boundary_txindex_toggle_corrupt_db_and_legacy_migration()
     let mut chain_blocks = Vec::new();
     {
         let mut chain =
-            ChainState::open_with_options(params, &dir_prune, Some(3), &mut pow).unwrap();
+            ChainState::open_with_unsafe_small_prune(params, &dir_prune, 3, &mut pow).unwrap();
         for _ in 0..6 {
             let (b, _, _) = chain.mine_one_block(miner_a, &mut pow).unwrap();
             chain_blocks.push(b);

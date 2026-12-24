@@ -41,6 +41,8 @@ use crate::webcam_qr::{list_cameras, CameraDeviceInfo, WebcamQrScanner};
 /// Label returned by [`SetupWizardState::submit_pasted_device_code`] when a phone Wi-Fi
 /// handoff QR started a background fetch (result arrives via `poll_lan_pairing`).
 pub const PHONE_FETCH_PENDING_LABEL: &str = "phone (fetching over Wi-Fi\u{2026})";
+/// Strict byte cap enforced before parsing untrusted `PartialTx` JSON payloads (M-9).
+pub const MAX_PARTIAL_TX_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Guided "Create Shared Vault" Wizard Types
@@ -979,7 +981,7 @@ impl SetupWizardState {
         if trimmed.is_empty() {
             return Err("Paste the code shown on your phone first.".into());
         }
-        let pc_pk = self.local_pc_pubkey()?;
+        let _ = self.local_pc_pubkey()?;
 
         if LanHandoffPointer::is_handoff_qr(trimmed) {
             let ptr = LanHandoffPointer::decode(trimmed)
@@ -996,9 +998,10 @@ impl SetupWizardState {
                         .into(),
                 );
             }
-            // SEC-25: the outbound LAN fetch (up to ~4 s connect + 5 s I/O) runs on a
-            // background worker; `poll_lan_pairing` verifies and accepts the result.
-            self.phone_fetch_job = Some(PhoneFetchJob::spawn(ptr, repaint_ctx)?);
+            // SEC-25 / L-7: the outbound LAN fetch (up to ~4 s connect + 5 s I/O) runs on a
+            // background worker with session_id enforced at the transport boundary;
+            // `poll_lan_pairing` verifies and accepts the result.
+            self.phone_fetch_job = Some(PhoneFetchJob::spawn(ptr, self.session_id, repaint_ctx)?);
             return Ok(PHONE_FETCH_PENDING_LABEL.into());
         }
 
@@ -1007,8 +1010,6 @@ impl SetupWizardState {
                 .map_err(|e| format!("Could not read pairing code: {e}"))?;
             match msg {
                 MultisigQrMessage::Response(resp) => {
-                    resp.verify_for_session(self.network, &self.session_id, &pc_pk)
-                        .map_err(|e| format!("Phone response verification failed: {e}"))?;
                     self.accept_verified_response(resp, repaint_ctx)
                 }
                 MultisigQrMessage::KeyShare(ks) => {
@@ -1054,17 +1055,15 @@ impl SetupWizardState {
         fetched: &str,
         repaint_ctx: Option<eframe::egui::Context>,
     ) -> Result<String, String> {
-        let pc_pk = self.local_pc_pubkey()?;
         let msg = MultisigQrMessage::decode(fetched)
             .map_err(|e| format!("Could not verify response fetched from phone: {e}"))?;
         match msg {
             MultisigQrMessage::Response(resp) => {
-                resp.verify_for_session(self.network, &self.session_id, &pc_pk)
-                    .map_err(|e| format!("Phone response verification failed: {e}"))?;
+                let label = self.accept_verified_response(resp, repaint_ctx)?;
                 if !self.paired_phone_handoffs.contains(&ptr) {
                     self.paired_phone_handoffs.push(ptr);
                 }
-                self.accept_verified_response(resp, repaint_ctx)
+                Ok(label)
             }
             _ => Err("Phone Wi-Fi endpoint did not return a valid pairing response.".into()),
         }
@@ -3066,7 +3065,9 @@ impl MultisigState {
     }
 
     /// Load and validate a `PartialTx` from a file path.
+    /// Load a `PartialTx` from disk, enforcing `MAX_PARTIAL_TX_JSON_BYTES` before reading.
     pub fn load_partial_file(&mut self, path: &Path) -> Result<(), String> {
+        check_partial_tx_file_size(path)?;
         let partial = PartialTx::load(path).map_err(|e| e.to_string())?;
         let pretty = serde_json::to_string_pretty(&partial).map_err(|e| e.to_string())?;
         self.partial_json_input = pretty;
@@ -3140,6 +3141,7 @@ impl MultisigState {
 
     /// Merge cosigner signatures from another `PartialTx` file on disk.
     pub fn merge_file(&mut self, path: &Path) -> Result<usize, String> {
+        check_partial_tx_file_size(path)?;
         let other = PartialTx::load(path).map_err(|e| e.to_string())?;
         if self.partial_tx.is_none() {
             return Err("Load a base PartialTx first".to_string());
@@ -3315,6 +3317,19 @@ impl MultisigState {
     }
 }
 
+/// Check file metadata size before loading a `PartialTx` file from disk (M-9).
+fn check_partial_tx_file_size(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("failed to inspect file: {e}"))?;
+    if meta.len() > MAX_PARTIAL_TX_JSON_BYTES as u64 {
+        return Err(format!(
+            "PartialTx file size {} exceeds max {} bytes",
+            meta.len(),
+            MAX_PARTIAL_TX_JSON_BYTES
+        ));
+    }
+    Ok(())
+}
+
 /// Parse either an `xslms1:p:...` QR cosign payload or raw `PartialTx` JSON.
 pub fn parse_partial_tx_input(
     raw: &str,
@@ -3345,6 +3360,13 @@ pub fn parse_partial_tx_input(
             ),
         }
     } else {
+        if trimmed.len() > MAX_PARTIAL_TX_JSON_BYTES {
+            return Err(format!(
+                "PartialTx JSON size {} exceeds max {} bytes",
+                trimmed.len(),
+                MAX_PARTIAL_TX_JSON_BYTES
+            ));
+        }
         let partial: PartialTx =
             serde_json::from_str(trimmed).map_err(|e| format!("invalid PartialTx JSON: {e}"))?;
         partial.validate().map_err(|e| e.to_string())?;
@@ -4220,5 +4242,71 @@ mod tests {
             cel.recipient_display.as_deref(),
             Some(expected_attacker.as_str())
         );
+    }
+
+    #[test]
+    fn l3_m9_wizard_rejects_tampered_role_label_and_oversized_partial_json() {
+        let (mut pc_wallet, _) = Wallet::create_new();
+        let (phone_wallet, _) = Wallet::create_new();
+        let pc_pk = pc_wallet
+            .ensure_primary_cosigner_key()
+            .unwrap()
+            .pubkey_bytes()
+            .unwrap();
+        let phone_pk = phone_wallet.keys[0].pubkey_bytes().unwrap();
+        let phone_sk = phone_wallet.keys[0].secret_key_bytes().unwrap();
+
+        let mut wiz = SetupWizardState::default();
+        wiz.start(Network::Mainnet);
+        wiz.begin_from_preset(Network::Mainnet, pc_pk, None)
+            .unwrap();
+        let invite = match MultisigQrMessage::decode(wiz.invite_qr.as_deref().unwrap()).unwrap() {
+            MultisigQrMessage::Invite(i) => i,
+            other => panic!("expected Invite, got {other:?}"),
+        };
+
+        let resp = PairingResponse::create_signed(
+            Network::Mainnet,
+            invite.session_id,
+            &invite.initiator_pubkey,
+            CosignerRole::Phone,
+            "My Phone".into(),
+            phone_pk,
+            &phone_sk,
+        )
+        .unwrap();
+
+        // Tampering cosigner_label (with recomputed BLAKE3 tag via encode) must be rejected.
+        let mut tampered_label = resp.clone();
+        tampered_label.cosigner_label = "Spoofed Hardware".into();
+        let err_lbl = wiz
+            .submit_pasted_device_code(&tampered_label.encode().unwrap(), None)
+            .unwrap_err();
+        assert!(
+            err_lbl.to_lowercase().contains("proof-of-possession"),
+            "err_lbl={err_lbl}"
+        );
+
+        // Tampering cosigner_role (with recomputed BLAKE3 tag via encode) must be rejected.
+        let mut tampered_role = resp.clone();
+        tampered_role.cosigner_role = CosignerRole::OfflineBackup;
+        let err_role = wiz
+            .submit_pasted_device_code(&tampered_role.encode().unwrap(), None)
+            .unwrap_err();
+        assert!(
+            err_role.to_lowercase().contains("proof-of-possession"),
+            "err_role={err_role}"
+        );
+
+        // Unmodified response still succeeds!
+        let accepted = wiz
+            .submit_pasted_device_code(&resp.encode().unwrap(), None)
+            .expect("valid v3 response accepted");
+        assert_eq!(accepted, "My Phone");
+
+        // M-9: oversized raw PartialTx JSON is rejected before serde_json parsing.
+        let huge_json = format!("{{{}}}", " ".repeat(MAX_PARTIAL_TX_JSON_BYTES));
+        let err_json = parse_partial_tx_input(&huge_json, None).unwrap_err();
+        assert!(err_json.contains("exceeds max"), "err_json={err_json}");
     }
 }

@@ -26,8 +26,9 @@ use crate::pow::{
 };
 use crate::storage::{
     ActiveChainUpdate, BlockCommit, BlockUndo, ChainStore, StorageError, StoredHeaderEntry,
-    FLAG_BODY_VALIDATED, FLAG_HAS_BODY,
+    UtxoReadHandle, UtxoSnapshot, FLAG_BODY_VALIDATED, FLAG_HAS_BODY,
 };
+pub use crate::storage::MIN_PRUNE_KEEP;
 use crate::types::{
     rbf_shrink_sighash, Block, BlockHeader, DoubleSpendProof, OutPoint, Output, RbfShrinkProof,
     Transaction, TxAuth, TxBump, Utxo, MAX_RBF_SHRINK_PROOFS,
@@ -253,6 +254,9 @@ pub enum RbfBumpPreflight {
     },
 }
 
+/// Parsed structural details from `check_tx_structural_details`: `(encoded_len, total_out, auth_addrs)`.
+type TxStructuralDetails = (usize, u64, Vec<(u8, Hash32)>);
+
 /// Shared non-signature evaluation result for an RBF bump conflicting with mempool transactions.
 struct RbfBumpPlan<'a> {
     size: usize,
@@ -430,6 +434,125 @@ impl TipWatch {
     }
 }
 
+/// Lightweight metadata summary of a mempool transaction (avoids cloning `Transaction` or `spent_utxos`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MempoolTxSummary {
+    pub txid: Hash32,
+    pub fee: u64,
+    pub size: usize,
+    pub inputs: usize,
+    pub outputs: usize,
+}
+
+/// Bounded touch-on-hit LRU set of `Hash32` keys (O(1) amortized lookup/insert/touch).
+/// Prevents replayed invalid multisig addresses or `wtxid`s from being cycled out by FIFO flooding.
+struct BoundedLruSet {
+    capacity: usize,
+    clock: u64,
+    entries: HashMap<Hash32, u64>,
+    order: VecDeque<(Hash32, u64)>,
+}
+
+impl BoundedLruSet {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        if self.clock == 0 {
+            self.compact();
+            self.clock = self.entries.len() as u64 + 1;
+        }
+        self.clock
+    }
+
+    fn compact(&mut self) {
+        let mut items: Vec<(Hash32, u64)> = self.entries.iter().map(|(&k, &t)| (k, t)).collect();
+        items.sort_unstable_by_key(|&(_, t)| t);
+        self.order.clear();
+        self.entries.clear();
+        for (idx, (k, _)) in items.into_iter().enumerate() {
+            let new_tick = (idx as u64) + 1;
+            self.entries.insert(k, new_tick);
+            self.order.push_back((k, new_tick));
+        }
+        self.clock = self.entries.len() as u64;
+    }
+
+    fn contains_and_touch(&mut self, key: &Hash32) -> bool {
+        if !self.entries.contains_key(key) {
+            return false;
+        }
+        let tick = self.next_tick();
+        self.entries.insert(*key, tick);
+        self.order.push_back((*key, tick));
+        if self.order.len() > self.capacity.saturating_mul(4) {
+            self.compact();
+        }
+        true
+    }
+
+    fn insert(&mut self, key: Hash32) {
+        let tick = self.next_tick();
+        self.entries.insert(key, tick);
+        self.order.push_back((key, tick));
+        while self.entries.len() > self.capacity {
+            if let Some((old_k, old_t)) = self.order.pop_front() {
+                if self.entries.get(&old_k) == Some(&old_t) {
+                    self.entries.remove(&old_k);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.order.len() > self.capacity.saturating_mul(4) {
+            self.compact();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.clock = 0;
+    }
+}
+
+fn varint_encoded_len(mut v: u64) -> usize {
+    let mut len = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn outpoint_encoded_len(op: &OutPoint) -> usize {
+    varint_encoded_len(op.height)
+        .saturating_add(varint_encoded_len(op.tx_index as u64))
+        .saturating_add(varint_encoded_len(op.out_index as u64))
+}
+
+fn output_encoded_len(out: &Output) -> usize {
+    1usize
+        .saturating_add(32)
+        .saturating_add(varint_encoded_len(out.amount))
+}
+
 /// Complete single-node chain state backed by pure-Rust `redb` ACID storage:
 /// bounded RAM (no full-chain or full-UTXO copy in RAM), instant restarts (no replay from genesis),
 /// fast undo-log reorgs, optional block pruning, headers-first sync, and DoS-hardened mempool.
@@ -437,7 +560,9 @@ pub struct ChainState {
     pub params: NetworkParams,
     store: ChainStore,
     prune_keep_blocks: Option<u64>,
+    allow_unsafe_small_prune: bool,
     txindex: bool,
+    seen_addrs_pruned_below: u64,
     tip_entry: BlockIndexEntry,
     tip_watch: Arc<TipWatch>,
     best_header_entry: BlockIndexEntry,
@@ -454,10 +579,8 @@ pub struct ChainState {
     pending_dsproofs: Vec<DoubleSpendProof>,
     rbf_superseded: HashSet<Hash32>,
     rbf_superseded_order: VecDeque<Hash32>,
-    rejected_nonstandard_wtxids: HashSet<Hash32>,
-    rejected_nonstandard_wtxid_order: VecDeque<Hash32>,
-    rejected_nonstandard_multisig_addrs: HashSet<Hash32>,
-    rejected_nonstandard_multisig_addr_order: VecDeque<Hash32>,
+    rejected_nonstandard_wtxids: Mutex<BoundedLruSet>,
+    rejected_nonstandard_multisig_addrs: Mutex<BoundedLruSet>,
     clock_skew_warnings: u64,
     reorg_requeued_txs: Vec<Transaction>,
     newly_confirmed_txids: Vec<Hash32>,
@@ -470,7 +593,7 @@ impl ChainState {
     /// exercising the exact same ACID storage engine as disk-backed nodes).
     pub fn new_in_memory(params: NetworkParams) -> Self {
         let store = ChainStore::open_in_memory().expect("in-memory redb");
-        Self::from_store(params, store, None, false).expect("init in-memory chain")
+        Self::from_store_inner(params, store, None, false, false).expect("init in-memory chain")
     }
 
     /// Open or initialize a persistent `redb`-backed chain directory (`chain.redb`),
@@ -485,8 +608,9 @@ impl ChainState {
 
     /// Open or initialize a persistent `redb`-backed chain directory with optional block pruning.
     ///
-    /// - `prune_keep_blocks: Some(N)` retains the most recent `N` full blocks (plus genesis)
-    ///   while preserving all block headers and the complete active UTXO set.
+    /// - `prune_keep_blocks: Some(N)` retains the most recent `N` full blocks (plus genesis,
+    ///   requiring `N >= MIN_PRUNE_KEEP`) while preserving all block headers and the complete
+    ///   active UTXO set.
     /// - On restart, metadata & UTXOs load directly from `chain.redb` in O(1) without replaying
     ///   from genesis.
     pub fn open_with_options(
@@ -506,12 +630,44 @@ impl ChainState {
         )
     }
 
+    /// Explicit opt-in escape hatch for tests that exercise pruning with tiny retention windows
+    /// (`1 <= prune_keep_blocks < MIN_PRUNE_KEEP`). Production callers MUST use `open_with_config`
+    /// or `open_with_options`, which strictly enforce `MIN_PRUNE_KEEP`.
+    pub fn open_with_unsafe_small_prune(
+        params: NetworkParams,
+        data_dir: &Path,
+        prune_keep_blocks: u64,
+        pow: &mut RandomXEngine,
+    ) -> Result<Self, ChainError> {
+        Self::open_with_config_inner(
+            params,
+            data_dir,
+            ChainConfig {
+                prune_keep_blocks: Some(prune_keep_blocks),
+                txindex: false,
+            },
+            true,
+            pow,
+        )
+    }
+
     /// Open or initialize a persistent `redb`-backed chain directory with full `ChainConfig`
-    /// (optional block pruning or optional persistent `--txindex`; mutually exclusive).
+    /// (optional block pruning with `keep >= MIN_PRUNE_KEEP`, or optional persistent `--txindex`;
+    /// mutually exclusive).
     pub fn open_with_config(
         params: NetworkParams,
         data_dir: &Path,
         config: ChainConfig,
+        pow: &mut RandomXEngine,
+    ) -> Result<Self, ChainError> {
+        Self::open_with_config_inner(params, data_dir, config, false, pow)
+    }
+
+    fn open_with_config_inner(
+        params: NetworkParams,
+        data_dir: &Path,
+        config: ChainConfig,
+        allow_unsafe_small_prune: bool,
         pow: &mut RandomXEngine,
     ) -> Result<Self, ChainError> {
         if config.txindex && config.prune_keep_blocks.is_some() {
@@ -519,12 +675,30 @@ impl ChainState {
                 "--txindex cannot be combined with --prune".into(),
             ));
         }
+        let min_prune_keep = if allow_unsafe_small_prune {
+            1
+        } else {
+            MIN_PRUNE_KEEP
+        };
+        if let Some(keep) = config.prune_keep_blocks {
+            if keep < min_prune_keep {
+                return Err(ChainError::InvalidConfig(format!(
+                    "prune_keep_blocks ({keep}) is too small: must be >= {min_prune_keep} blocks (deeper reorgs would be impossible)"
+                )));
+            }
+        }
 
         fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join("chain.redb");
         let is_fresh_db = !db_path.exists();
         let store = ChainStore::open_file(&db_path)?;
-        let mut state = Self::from_store(params, store, config.prune_keep_blocks, config.txindex)?;
+        let mut state = Self::from_store_inner(
+            params,
+            store,
+            config.prune_keep_blocks,
+            allow_unsafe_small_prune,
+            config.txindex,
+        )?;
 
         // One-time migration from legacy v0.1-alpha `blocks.dat` if upgrading an existing data dir.
         let legacy_path = data_dir.join("blocks.dat");
@@ -534,7 +708,11 @@ impl ChainState {
 
         // If reopened with a tighter pruning window, prune now.
         if let Some(keep) = config.prune_keep_blocks {
-            state.pruned_below_height = state.store.prune_to_keep(keep)?;
+            state.pruned_below_height = if allow_unsafe_small_prune {
+                state.store.prune_to_keep_unsafe(keep)?
+            } else {
+                state.store.prune_to_keep(keep)?
+            };
         }
 
         if state.height() > 0 {
@@ -550,16 +728,29 @@ impl ChainState {
         Ok(state)
     }
 
-    fn from_store(
+    fn from_store_inner(
         params: NetworkParams,
         store: ChainStore,
         prune_keep_blocks: Option<u64>,
+        allow_unsafe_small_prune: bool,
         txindex: bool,
     ) -> Result<Self, ChainError> {
         if txindex && prune_keep_blocks.is_some() {
             return Err(ChainError::InvalidConfig(
                 "--txindex cannot be combined with --prune".into(),
             ));
+        }
+        let min_prune_keep = if allow_unsafe_small_prune {
+            1
+        } else {
+            MIN_PRUNE_KEEP
+        };
+        if let Some(keep) = prune_keep_blocks {
+            if keep < min_prune_keep {
+                return Err(ChainError::InvalidConfig(format!(
+                    "prune_keep_blocks ({keep}) is too small: must be >= {min_prune_keep} blocks (deeper reorgs would be impossible)"
+                )));
+            }
         }
         let gen = genesis_block(&params);
         let meta = store.ensure_initialized(&gen)?;
@@ -585,6 +776,12 @@ impl ChainState {
                 meta.tip_height
             );
         }
+        let seen_addrs_pruned_below = store.seen_addrs_pruned_below()?;
+        if seen_addrs_pruned_below > 0 {
+            eprintln!(
+                "[chain] WARNING: seen_addrs index was backfilled over pruned history (below height {seen_addrs_pruned_below}); addresses fully spent prior to pruning may be omitted from seen_addresses"
+            );
+        }
         let tip_stored = store
             .get_header_entry(&meta.tip_hash)?
             .ok_or_else(|| StorageError::Corrupt("missing tip header entry".into()))?;
@@ -599,7 +796,9 @@ impl ChainState {
             params,
             store,
             prune_keep_blocks,
+            allow_unsafe_small_prune,
             txindex,
+            seen_addrs_pruned_below,
             tip_entry: tip_stored.into(),
             tip_watch,
             best_header_entry: best_hdr_stored.into(),
@@ -616,10 +815,12 @@ impl ChainState {
             pending_dsproofs: Vec::new(),
             rbf_superseded: HashSet::new(),
             rbf_superseded_order: VecDeque::new(),
-            rejected_nonstandard_wtxids: HashSet::new(),
-            rejected_nonstandard_wtxid_order: VecDeque::new(),
-            rejected_nonstandard_multisig_addrs: HashSet::new(),
-            rejected_nonstandard_multisig_addr_order: VecDeque::new(),
+            rejected_nonstandard_wtxids: Mutex::new(BoundedLruSet::new(
+                MAX_REJECTED_NONSTANDARD_WTXIDS,
+            )),
+            rejected_nonstandard_multisig_addrs: Mutex::new(BoundedLruSet::new(
+                MAX_REJECTED_NONSTANDARD_MULTISIG_ADDRS,
+            )),
             clock_skew_warnings: 0,
             reorg_requeued_txs: Vec::new(),
             newly_confirmed_txids: Vec::new(),
@@ -724,6 +925,24 @@ impl ChainState {
 
     pub fn prune_keep_blocks(&self) -> Option<u64> {
         self.prune_keep_blocks
+    }
+
+    /// If `seen_addrs` had to be backfilled over pruned history, returns the height below which
+    /// historical spent outputs could not be scanned (`0` when complete).
+    pub fn seen_addrs_pruned_below(&self) -> u64 {
+        self.seen_addrs_pruned_below
+    }
+
+    /// Returns `true` if `seen_addrs` was backfilled over pruned history and may omit addresses
+    /// fully spent before `seen_addrs_pruned_below()`.
+    pub fn seen_addrs_incomplete(&self) -> bool {
+        self.seen_addrs_pruned_below > 0
+    }
+
+    /// Clone a lightweight read-only `redb` handle for lock-free MVCC UTXO snapshot lookups
+    /// outside the `ChainState` mutex.
+    pub fn utxo_read_handle(&self) -> UtxoReadHandle {
+        self.store.utxo_read_handle()
     }
 
     pub fn txindex_enabled(&self) -> bool {
@@ -1195,6 +1414,63 @@ impl ChainState {
         self.mempool.values().cloned().collect()
     }
 
+    /// Paginated lightweight snapshot of the mempool without cloning any `Transaction` or
+    /// `spent_utxos`. Returns `(total_count, total_bytes, page)` sorted deterministically by
+    /// fee-per-byte descending, then `txid` ascending.
+    pub fn mempool_summaries(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, usize, Vec<MempoolTxSummary>) {
+        let total_count = self.mempool.len();
+        let total_bytes = self.mempool_bytes;
+        if limit == 0 || offset >= total_count {
+            return (total_count, total_bytes, Vec::new());
+        }
+        let mut summaries: Vec<MempoolTxSummary> = self
+            .mempool
+            .iter()
+            .map(|(&txid, e)| MempoolTxSummary {
+                txid,
+                fee: e.fee,
+                size: e.size,
+                inputs: e.tx.inputs.len(),
+                outputs: e.tx.outputs.len(),
+            })
+            .collect();
+        summaries.sort_unstable_by(|a, b| {
+            let lhs = (b.fee as u128) * (a.size.max(1) as u128);
+            let rhs = (a.fee as u128) * (b.size.max(1) as u128);
+            lhs.cmp(&rhs).then_with(|| a.txid.cmp(&b.txid))
+        });
+        let end = offset.saturating_add(limit).min(summaries.len());
+        let page = summaries.drain(offset..end).collect();
+        (total_count, total_bytes, page)
+    }
+
+    /// Return only mempool entries whose outputs OR resolved spent UTXOs touch any address hash
+    /// in `wanted`, avoiding cloning unrelated mempool transactions under the chain lock.
+    pub fn mempool_entries_matching(&self, wanted: &HashSet<Hash32>) -> Vec<MempoolEntry> {
+        if wanted.is_empty() || self.mempool.is_empty() {
+            return Vec::new();
+        }
+        self.mempool
+            .values()
+            .filter(|entry| {
+                entry
+                    .tx
+                    .outputs
+                    .iter()
+                    .any(|o| wanted.contains(&o.addr_hash))
+                    || entry
+                        .spent_utxos
+                        .iter()
+                        .any(|u| wanted.contains(&u.output.addr_hash))
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn mempool_len(&self) -> usize {
         self.mempool.len()
     }
@@ -1226,9 +1502,50 @@ impl ChainState {
         );
     }
 
-    /// Return all active 0-conf double-spend proofs currently tracked for unspent outpoints.
+    /// Returns `true` iff `self.dsproofs` holds a live proof for `op` whose `original_txid`
+    /// matches the current mempool transaction spending `op`.
+    fn has_active_dsproof_for(&self, op: &OutPoint, original_txid: &Hash32) -> bool {
+        self.mempool_spent.get(op) == Some(original_txid)
+            && self
+                .dsproofs
+                .get(op)
+                .is_some_and(|s| s.proof.original_txid == *original_txid)
+    }
+
+    /// Remove any 0-conf double-spend proofs (and pending relays) tied to a mempool transaction
+    /// that was evicted, expired, or replaced via FSS-RBF.
+    fn cleanup_dsproofs_for_removed_tx(&mut self, removed_txid: &Hash32, inputs: &[OutPoint]) {
+        if self.dsproofs.is_empty() && self.pending_dsproofs.is_empty() {
+            return;
+        }
+        let mut removed_any = false;
+        for op in inputs {
+            if self
+                .dsproofs
+                .get(op)
+                .is_some_and(|s| s.proof.original_txid == *removed_txid)
+            {
+                self.dsproofs.remove(op);
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            let dsproofs = &self.dsproofs;
+            self.dsproof_order.retain(|op| dsproofs.contains_key(op));
+        }
+        if !self.pending_dsproofs.is_empty() {
+            self.pending_dsproofs
+                .retain(|p| !(p.original_txid == *removed_txid && inputs.contains(&p.outpoint)));
+        }
+    }
+
+    /// Return all active 0-conf double-spend proofs currently tracked for live mempool spends.
     pub fn dsproofs(&self) -> Vec<DoubleSpendProof> {
-        self.dsproofs.values().map(|s| s.proof.clone()).collect()
+        self.dsproofs
+            .values()
+            .filter(|s| self.mempool_spent.get(&s.proof.outpoint) == Some(&s.proof.original_txid))
+            .map(|s| s.proof.clone())
+            .collect()
     }
 
     /// Returns `true` if any active double-spend proof targets `txid` or any of its mempool inputs.
@@ -1238,14 +1555,15 @@ impl ChainState {
                 .tx
                 .inputs
                 .iter()
-                .any(|op| self.dsproofs.contains_key(op))
+                .any(|op| self.has_active_dsproof_for(op, txid))
             {
                 return true;
             }
         }
-        self.dsproofs
-            .values()
-            .any(|s| s.proof.original_txid == *txid || s.proof.conflicting_tx.txid() == *txid)
+        self.dsproofs.values().any(|s| {
+            self.mempool_spent.get(&s.proof.outpoint) == Some(&s.proof.original_txid)
+                && (s.proof.original_txid == *txid || s.proof.conflicting_tx.txid() == *txid)
+        })
     }
 
     /// Drain newly generated double-spend proofs waiting for P2P broadcast.
@@ -1273,8 +1591,12 @@ impl ChainState {
         spent_utxos: Vec<Utxo>,
         queue_relay: bool,
     ) -> bool {
-        if self.dsproofs.contains_key(&proof.outpoint) {
+        if self.has_active_dsproof_for(&proof.outpoint, &proof.original_txid) {
             return false;
+        }
+        if self.dsproofs.remove(&proof.outpoint).is_some() {
+            let op = proof.outpoint;
+            self.dsproof_order.retain(|o| *o != op);
         }
         while self.dsproofs.len() >= MAX_DSPROOFS {
             if let Some(oldest) = self.dsproof_order.pop_front() {
@@ -1314,6 +1636,7 @@ impl ChainState {
                 for op in &entry.tx.inputs {
                     self.mempool_spent.remove(op);
                 }
+                self.cleanup_dsproofs_for_removed_tx(&id, &entry.tx.inputs);
                 removed += 1;
             }
         }
@@ -2181,60 +2504,100 @@ impl ChainState {
     }
 
     /// Verify every compressed SQIsign Round-3 signature (single-sig and M-of-N multisig) over
-    /// the reorg-safe sighash.
+    /// the reorg-safe sighash, catching any panic inside the crypto verifier.
     fn verify_tx_sigs(tx: &Transaction, spent_utxos: &[Utxo]) -> Result<(), ChainError> {
-        let sighash = tx.sighash(spent_utxos);
-        for a in &tx.auth {
-            match a {
-                TxAuth::SingleSig { pubkey, sig } => {
-                    verify_signature(pubkey, &sighash, sig).map_err(|e| {
-                        ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))
-                    })?;
-                }
-                TxAuth::Multisig {
-                    threshold,
-                    pubkeys,
-                    sigs,
-                } => {
-                    if *threshold == 0
-                        || pubkeys.is_empty()
-                        || pubkeys.len() > MAX_MULTISIG_KEYS
-                        || (*threshold as usize) > pubkeys.len()
-                        || sigs.len() != *threshold as usize
-                    {
-                        return Err(ChainError::InvalidTx(
-                            "invalid multisig auth structure".into(),
-                        ));
+        Self::catch_sig_verify_panic(|| {
+            let sighash = tx.sighash(spent_utxos);
+            for a in &tx.auth {
+                match a {
+                    TxAuth::SingleSig { pubkey, sig } => {
+                        verify_signature(pubkey, &sighash, sig).map_err(|e| {
+                            ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))
+                        })?;
                     }
-                    for (signer_idx, sig) in sigs {
-                        let pk = pubkeys.get(*signer_idx as usize).ok_or_else(|| {
-                            ChainError::InvalidTx(format!(
-                                "multisig signer index {signer_idx} out of bounds"
-                            ))
-                        })?;
-                        verify_signature(pk, &sighash, sig).map_err(|e| {
-                            ChainError::InvalidTx(format!(
-                                "SQIsign multisig verification failed for signer {signer_idx}: {e}"
-                            ))
-                        })?;
+                    TxAuth::Multisig {
+                        threshold,
+                        pubkeys,
+                        sigs,
+                    } => {
+                        if *threshold == 0
+                            || pubkeys.is_empty()
+                            || pubkeys.len() > MAX_MULTISIG_KEYS
+                            || (*threshold as usize) > pubkeys.len()
+                            || sigs.len() != *threshold as usize
+                        {
+                            return Err(ChainError::InvalidTx(
+                                "invalid multisig auth structure".into(),
+                            ));
+                        }
+                        for (signer_idx, sig) in sigs {
+                            let pk = pubkeys.get(*signer_idx as usize).ok_or_else(|| {
+                                ChainError::InvalidTx(format!(
+                                    "multisig signer index {signer_idx} out of bounds"
+                                ))
+                            })?;
+                            verify_signature(pk, &sighash, sig).map_err(|e| {
+                                ChainError::InvalidTx(format!(
+                                    "SQIsign multisig verification failed for signer {signer_idx}: {e}"
+                                ))
+                            })?;
+                        }
                     }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
-    /// All consensus transaction checks EXCEPT the (expensive) SQIsign verification.
-    /// Returns `(fee, spent_utxos)`; callers must run `verify_tx_sigs` before accepting the tx.
-    fn check_tx_without_sigs<F>(
-        params: &NetworkParams,
+    /// Exact zero-allocation serialized wire length of `tx` (matches `tx.to_bytes().len()`).
+    fn tx_encoded_len(tx: &Transaction) -> usize {
+        let mut len = 1usize; // coinbase / normal flag
+        match tx.coinbase_height {
+            Some(h) => {
+                len = len.saturating_add(varint_encoded_len(h));
+            }
+            None => {
+                len = len.saturating_add(varint_encoded_len(tx.inputs.len() as u64));
+                for inp in &tx.inputs {
+                    len = len.saturating_add(outpoint_encoded_len(inp));
+                }
+            }
+        }
+        len = len.saturating_add(varint_encoded_len(tx.outputs.len() as u64));
+        for out in &tx.outputs {
+            len = len.saturating_add(output_encoded_len(out));
+        }
+        if !tx.is_coinbase() {
+            len = len.saturating_add(varint_encoded_len(tx.auth.len() as u64));
+            for a in &tx.auth {
+                len = len.saturating_add(a.encoded_len());
+            }
+        }
+        len
+    }
+
+    /// Exact zero-allocation serialized wire length of `block` (matches `block.to_bytes().len()`).
+    fn block_encoded_len(block: &Block) -> usize {
+        let mut len = BlockHeader::BYTE_LEN
+            .saturating_add(varint_encoded_len(block.transactions.len() as u64));
+        for tx in &block.transactions {
+            len = len.saturating_add(Self::tx_encoded_len(tx));
+        }
+        len
+    }
+
+    /// Stateless, lock-free consensus structural checks on a non-coinbase transaction:
+    /// counts, exact wire size `<= MAX_TX_SIZE`, input/output canonical sorting, output
+    /// validity/overflow, and `auth` structural + strict ascending order.
+    /// Returns the exact encoded wire length on success.
+    pub fn check_tx_structural(tx: &Transaction) -> Result<usize, ChainError> {
+        let (encoded_len, _total_out, _auth_addrs) = Self::check_tx_structural_details(tx)?;
+        Ok(encoded_len)
+    }
+
+    fn check_tx_structural_details(
         tx: &Transaction,
-        spend_height: u64,
-        mut lookup: F,
-    ) -> Result<(u64, Vec<Utxo>), ChainError>
-    where
-        F: FnMut(&OutPoint) -> Result<Option<Utxo>, ChainError>,
-    {
+    ) -> Result<TxStructuralDetails, ChainError> {
         if tx.is_coinbase() {
             return Err(ChainError::InvalidTx("unexpected coinbase tx".into()));
         }
@@ -2247,7 +2610,7 @@ impl ChainState {
         if tx.auth.is_empty() || tx.auth.len() > tx.inputs.len() {
             return Err(ChainError::InvalidTx("invalid auth count".into()));
         }
-        let encoded_len = tx.to_bytes().len();
+        let encoded_len = Self::tx_encoded_len(tx);
         if encoded_len > MAX_TX_SIZE {
             return Err(ChainError::InvalidTx(format!(
                 "tx size {encoded_len} exceeds max {MAX_TX_SIZE}"
@@ -2294,6 +2657,37 @@ impl ChainState {
                 .ok_or_else(|| ChainError::InvalidTx("output sum overflow".into()))?;
         }
 
+        // Validate auth structural invariants and canonical strict ascending order BEFORE touching
+        // UTXO storage so malformed/unsorted auth fails in O(auth) with zero database reads.
+        let mut auth_addrs: Vec<(u8, Hash32)> = Vec::with_capacity(tx.auth.len());
+        for a in &tx.auth {
+            a.validate_structure().map_err(ChainError::InvalidTx)?;
+            auth_addrs.push((a.addr_version(), a.addr_hash()));
+        }
+        for w in auth_addrs.windows(2) {
+            if w[0] >= w[1] {
+                return Err(ChainError::InvalidTx(
+                    "auth entries must be strictly sorted by (addr_version, addr_hash)".into(),
+                ));
+            }
+        }
+
+        Ok((encoded_len, total_out, auth_addrs))
+    }
+
+    /// All consensus transaction checks EXCEPT the (expensive) SQIsign verification.
+    /// Returns `(fee, spent_utxos)`; callers must run `verify_tx_sigs` before accepting the tx.
+    fn check_tx_without_sigs<F>(
+        params: &NetworkParams,
+        tx: &Transaction,
+        spend_height: u64,
+        mut lookup: F,
+    ) -> Result<(u64, Vec<Utxo>), ChainError>
+    where
+        F: FnMut(&OutPoint) -> Result<Option<Utxo>, ChainError>,
+    {
+        let (_encoded_len, total_out, auth_addrs) = Self::check_tx_structural_details(tx)?;
+
         // Resolve UTXOs, check maturity, sum inputs, collect required signer (addr_version, addr_hash) pairs.
         let mut spent_utxos = Vec::with_capacity(tx.inputs.len());
         let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
@@ -2328,20 +2722,6 @@ impl ChainState {
             )));
         }
 
-        // Validate auth structural invariants, canonical strict ascending order by (addr_version, addr_hash),
-        // and exact 1-to-1 match with required signer addresses.
-        let mut auth_addrs: Vec<(u8, Hash32)> = Vec::with_capacity(tx.auth.len());
-        for a in &tx.auth {
-            a.validate_structure().map_err(ChainError::InvalidTx)?;
-            auth_addrs.push((a.addr_version(), a.addr_hash()));
-        }
-        for w in auth_addrs.windows(2) {
-            if w[0] >= w[1] {
-                return Err(ChainError::InvalidTx(
-                    "auth entries must be strictly sorted by (addr_version, addr_hash)".into(),
-                ));
-            }
-        }
         let expected_addrs: Vec<(u8, Hash32)> = required_addrs.into_iter().collect();
         if auth_addrs != expected_addrs {
             return Err(ChainError::InvalidTx(
@@ -2352,9 +2732,35 @@ impl ChainState {
         Ok((total_in - total_out, spent_utxos))
     }
 
+    /// Run `check_tx_without_sigs` against either a matching off-lock [`UtxoSnapshot`] (zero redb
+    /// I/O under lock) or a single batched `redb` read transaction (short-circuiting on first miss),
+    /// always running cheap structural checks before touching storage.
+    fn check_tx_without_sigs_in_store(
+        &self,
+        tx: &Transaction,
+        spend_height: u64,
+        snapshot: Option<&UtxoSnapshot>,
+    ) -> Result<(u64, Vec<Utxo>), ChainError> {
+        let _ = Self::check_tx_structural(tx)?;
+        if let Some(snap) = snapshot {
+            if snap.tip_hash == self.tip_hash() && snap.utxos.len() == tx.inputs.len() {
+                let mut idx = 0usize;
+                return Self::check_tx_without_sigs(&self.params, tx, spend_height, |_op| {
+                    let u = snap.utxos.get(idx).and_then(|o| o.clone());
+                    idx += 1;
+                    Ok(u)
+                });
+            }
+        }
+        self.store.with_utxo_table(|lookup| {
+            Self::check_tx_without_sigs(&self.params, tx, spend_height, |op| Ok(lookup(op)?))
+        })
+    }
+
     /// Cheap re-check that every input in `inputs` still resolves to the exact `Utxo` (same
     /// `txid` and `Output`) it was validated against and that coinbase maturity still holds at
     /// `spend_height` (a reorg to a heavier-but-shorter chain can lower the height).
+    /// Resolves all inputs inside a single `redb` read transaction.
     fn tx_inputs_match_recorded(
         &self,
         inputs: &[OutPoint],
@@ -2365,17 +2771,23 @@ impl ChainState {
             return false;
         }
         for (op, rec) in inputs.iter().zip(recorded.iter()) {
-            match self.store.get_utxo(op) {
-                Ok(Some(cur)) if cur == *rec => {}
-                _ => return false,
-            }
             if rec.is_coinbase
                 && spend_height < op.height.saturating_add(self.params.coinbase_maturity)
             {
                 return false;
             }
         }
-        true
+        self.store
+            .with_utxo_table::<bool, StorageError, _>(|lookup| {
+                for (op, rec) in inputs.iter().zip(recorded.iter()) {
+                    match lookup(op)? {
+                        Some(cur) if cur == *rec => {}
+                        _ => return Ok(false),
+                    }
+                }
+                Ok(true)
+            })
+            .unwrap_or(false)
     }
 
     /// Cheap re-check of an already-admitted mempool entry against the current UTXO set.
@@ -2463,106 +2875,127 @@ impl ChainState {
     /// Runs **before** `verify_tx_sigs` so an attacker cannot pack a 100 KB transaction full of
     /// valid SQIsign signatures alongside one invalid non-signing cosigner pubkey to amplify CPU
     /// load with zero ban score. Rejected `wtxid`s and offending multisig `addr_hash`es are also
-    /// cached in bounded tip-scoped sets so replays short-circuit with zero cryptographic work.
+    /// cached in bounded tip-scoped LRU sets so replays short-circuit with zero cryptographic work.
     fn check_mempool_multisig_pubkeys(tx: &Transaction) -> Result<(), ChainError> {
-        for a in &tx.auth {
-            if let TxAuth::Multisig { pubkeys, sigs, .. } = a {
-                for (idx, pk) in pubkeys.iter().enumerate() {
-                    if sigs
-                        .iter()
-                        .any(|(signer_idx, _)| *signer_idx as usize == idx)
-                    {
-                        continue;
+        Self::catch_sig_verify_panic(|| {
+            for a in &tx.auth {
+                if let TxAuth::Multisig { pubkeys, sigs, .. } = a {
+                    for (idx, pk) in pubkeys.iter().enumerate() {
+                        if sigs
+                            .iter()
+                            .any(|(signer_idx, _)| *signer_idx as usize == idx)
+                        {
+                            continue;
+                        }
+                        validate_public_key_curve(pk).map_err(|_| {
+                            ChainError::InvalidTx(format!(
+                                "non-standard tx: invalid SQIsign curve in cosigner pubkey #{idx} for {}",
+                                hex::encode(a.addr_hash())
+                            ))
+                        })?;
                     }
-                    validate_public_key_curve(pk).map_err(|_| {
-                        ChainError::InvalidTx(format!(
-                            "non-standard tx: invalid SQIsign curve in cosigner pubkey #{idx} for {}",
-                            hex::encode(a.addr_hash())
-                        ))
-                    })?;
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Record a rejected non-standard transaction (`wtxid` and, when applicable, offending
-    /// multisig `addr_hash`) in bounded caches cleared on tip change.
+    /// multisig `addr_hash`) in bounded touch-on-hit LRU caches cleared on tip change.
     pub fn record_rejected_nonstandard(&mut self, wtxid: Hash32, err_msg: &str) {
         if !err_msg.starts_with("non-standard tx:") {
             return;
         }
-        if self.rejected_nonstandard_wtxids.insert(wtxid) {
-            self.rejected_nonstandard_wtxid_order.push_back(wtxid);
-            while self.rejected_nonstandard_wtxid_order.len() > MAX_REJECTED_NONSTANDARD_WTXIDS {
-                if let Some(old) = self.rejected_nonstandard_wtxid_order.pop_front() {
-                    self.rejected_nonstandard_wtxids.remove(&old);
-                }
-            }
-        }
+        self.rejected_nonstandard_wtxids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(wtxid);
         if let Some(hex_part) = err_msg.rsplit(" for ").next() {
             if hex_part.len() == 64 {
                 if let Ok(bytes) = hex::decode(hex_part) {
                     if let Ok(addr_hash) = Hash32::try_from(bytes.as_slice()) {
-                        if self.rejected_nonstandard_multisig_addrs.insert(addr_hash) {
-                            self.rejected_nonstandard_multisig_addr_order
-                                .push_back(addr_hash);
-                            while self.rejected_nonstandard_multisig_addr_order.len()
-                                > MAX_REJECTED_NONSTANDARD_MULTISIG_ADDRS
-                            {
-                                if let Some(old) =
-                                    self.rejected_nonstandard_multisig_addr_order.pop_front()
-                                {
-                                    self.rejected_nonstandard_multisig_addrs.remove(&old);
-                                }
-                            }
-                        }
+                        self.rejected_nonstandard_multisig_addrs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(addr_hash);
                     }
                 }
             }
         }
     }
 
+    fn has_cached_nonstandard_wtxid(&self, wtxid: &Hash32) -> bool {
+        let mut cache = self
+            .rejected_nonstandard_wtxids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.contains_and_touch(wtxid)
+    }
+
     fn has_cached_nonstandard_multisig(&self, spent_utxos: &[Utxo]) -> bool {
-        !self.rejected_nonstandard_multisig_addrs.is_empty()
-            && spent_utxos.iter().any(|u| {
-                u.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
-                    && self
-                        .rejected_nonstandard_multisig_addrs
-                        .contains(&u.output.addr_hash)
-            })
+        let mut cache = self
+            .rejected_nonstandard_multisig_addrs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.is_empty() {
+            return false;
+        }
+        let mut hit = false;
+        for u in spent_utxos {
+            if u.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                && cache.contains_and_touch(&u.output.addr_hash)
+            {
+                hit = true;
+            }
+        }
+        hit
     }
 
     /// Verify a single `TxAuth` entry (`SingleSig` or `Multisig`) against an arbitrary 32-byte digest.
     fn verify_single_auth(a: &TxAuth, digest: &Hash32) -> Result<(), ChainError> {
-        Self::check_auth_sig_hints(a)?;
-        match a {
-            TxAuth::SingleSig { pubkey, sig } => verify_signature(pubkey, digest, sig)
-                .map_err(|e| ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))),
-            TxAuth::Multisig { pubkeys, sigs, .. } => {
-                for (signer_idx, sig) in sigs {
-                    let pk = pubkeys.get(*signer_idx as usize).ok_or_else(|| {
-                        ChainError::InvalidTx(format!(
-                            "multisig signer index {signer_idx} out of bounds"
-                        ))
-                    })?;
-                    verify_signature(pk, digest, sig).map_err(|e| {
-                        ChainError::InvalidTx(format!(
-                            "SQIsign multisig verification failed for signer {signer_idx}: {e}"
-                        ))
-                    })?;
+        Self::catch_sig_verify_panic(|| {
+            Self::check_auth_sig_hints(a)?;
+            match a {
+                TxAuth::SingleSig { pubkey, sig } => verify_signature(pubkey, digest, sig)
+                    .map_err(|e| {
+                        ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))
+                    }),
+                TxAuth::Multisig { pubkeys, sigs, .. } => {
+                    for (signer_idx, sig) in sigs {
+                        let pk = pubkeys.get(*signer_idx as usize).ok_or_else(|| {
+                            ChainError::InvalidTx(format!(
+                                "multisig signer index {signer_idx} out of bounds"
+                            ))
+                        })?;
+                        verify_signature(pk, digest, sig).map_err(|e| {
+                            ChainError::InvalidTx(format!(
+                                "SQIsign multisig verification failed for signer {signer_idx}: {e}"
+                            ))
+                        })?;
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
-        }
+        })
     }
 
     /// Cheap, read-only mempool preflight intended to run under a brief lock before running
     /// expensive SQIsign verification outside the lock via [`Self::verify_preverified_tx`].
     pub fn preflight_mempool_tx(&self, tx: &Transaction) -> Result<MempoolTxPreflight, ChainError> {
+        self.preflight_mempool_tx_with_snapshot(tx, None)
+    }
+
+    /// Snapshot-aware mempool preflight: when `snapshot` was captured at the current `tip_hash`
+    /// via [`UtxoReadHandle::resolve_utxos_snapshot`], runs with ZERO `redb` I/O under the
+    /// `ChainState` lock; otherwise falls back to a single batched `redb` read transaction.
+    pub fn preflight_mempool_tx_with_snapshot(
+        &self,
+        tx: &Transaction,
+        snapshot: Option<&UtxoSnapshot>,
+    ) -> Result<MempoolTxPreflight, ChainError> {
         let txid = tx.txid();
         let wtxid = tx.wtxid();
-        if self.rejected_nonstandard_wtxids.contains(&wtxid) {
+        if self.has_cached_nonstandard_wtxid(&wtxid) {
             return Err(ChainError::InvalidTx(
                 "non-standard tx: cached rejected transaction".into(),
             ));
@@ -2580,9 +3013,8 @@ impl ChainState {
                 ));
             }
             let next_height = self.height() + 1;
-            let (_fee, spent) = Self::check_tx_without_sigs(&self.params, tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
+            let (_fee, spent) =
+                self.check_tx_without_sigs_in_store(tx, next_height, snapshot)?;
             Self::check_mempool_sig_hints(tx)?;
             return Ok(MempoolTxPreflight::NeedsVerify {
                 spent_utxos: spent,
@@ -2600,17 +3032,15 @@ impl ChainState {
             if self.rbf_superseded.contains(&txid)
                 || conflicts
                     .iter()
-                    .all(|(op, _)| self.dsproofs.contains_key(op))
-                || tx.to_bytes().len() > MAX_TX_SIZE
+                    .all(|(op, orig)| self.has_active_dsproof_for(op, orig))
+                || Self::tx_encoded_len(tx) > MAX_TX_SIZE
             {
                 return Err(ChainError::InvalidTx(
                     "double-spend conflict in mempool".into(),
                 ));
             }
             if let Ok((_fee, spent)) =
-                Self::check_tx_without_sigs(&self.params, tx, next_height, |op| {
-                    Ok(self.store.get_utxo(op)?)
-                })
+                self.check_tx_without_sigs_in_store(tx, next_height, snapshot)
             {
                 Self::check_mempool_sig_hints(tx)?;
                 return Ok(MempoolTxPreflight::NeedsVerify {
@@ -2623,14 +3053,12 @@ impl ChainState {
             ));
         }
 
-        let size = tx.to_bytes().len();
+        let size = Self::tx_encoded_len(tx);
         if size > self.max_mempool_bytes {
             return Err(ChainError::MempoolFull);
         }
         let (fee, spent_utxos) =
-            Self::check_tx_without_sigs(&self.params, tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
+            self.check_tx_without_sigs_in_store(tx, next_height, snapshot)?;
         if self.has_cached_nonstandard_multisig(&spent_utxos) {
             return Err(ChainError::InvalidTx(
                 "non-standard tx: cached invalid multisig cosigner curve".into(),
@@ -2651,7 +3079,7 @@ impl ChainState {
     }
 
     /// Run expensive SQIsign verification (and optional non-signing multisig curve validation)
-    /// completely outside the `ChainState` lock.
+    /// completely outside the `ChainState` lock, wrapped in `catch_sig_verify_panic`.
     ///
     /// `spent_utxos` must correspond 1-to-1 with `tx.inputs` (as returned by
     /// [`Self::preflight_mempool_tx`], [`Self::preflight_rbf_bump`], or
@@ -2666,11 +3094,13 @@ impl ChainState {
                 "spent_utxos length does not match transaction inputs".into(),
             ));
         }
-        Self::check_mempool_sig_hints(tx)?;
-        if check_multisig_curves {
-            Self::check_mempool_multisig_pubkeys(tx)?;
-        }
-        Self::verify_tx_sigs(tx, &spent_utxos)?;
+        Self::catch_sig_verify_panic(|| {
+            Self::check_mempool_sig_hints(tx)?;
+            if check_multisig_curves {
+                Self::check_mempool_multisig_pubkeys(tx)?;
+            }
+            Self::verify_tx_sigs(tx, &spent_utxos)
+        })?;
         Ok(PreverifiedTx {
             wtxid: tx.wtxid(),
             spent_utxos,
@@ -2687,17 +3117,16 @@ impl ChainState {
         bump: &'a TxBump,
         new_txid: Hash32,
         conflicted_ids: &[Hash32],
+        snapshot: Option<&UtxoSnapshot>,
     ) -> Result<RbfBumpPlan<'a>, ChainError> {
-        let size = bump.tx.to_bytes().len();
+        let size = Self::tx_encoded_len(&bump.tx);
         if size > self.max_mempool_bytes {
             return Err(ChainError::MempoolFull);
         }
 
         let next_height = self.height() + 1;
         let (fee, spent_utxos) =
-            Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
+            self.check_tx_without_sigs_in_store(&bump.tx, next_height, snapshot)?;
         Self::check_mempool_policy(&bump.tx)?;
 
         let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
@@ -2818,6 +3247,16 @@ impl ChainState {
 
     /// Cheap, read-only preflight for `MSG_TX_BUMP` so SQIsign verification runs outside the lock.
     pub fn preflight_rbf_bump(&self, bump: &TxBump) -> Result<RbfBumpPreflight, ChainError> {
+        self.preflight_rbf_bump_with_snapshot(bump, None)
+    }
+
+    /// Snapshot-aware preflight for `MSG_TX_BUMP` (zero `redb` I/O under lock when `snapshot`
+    /// matches `self.tip_hash()`, falling back to a single batched `redb` read transaction).
+    pub fn preflight_rbf_bump_with_snapshot(
+        &self,
+        bump: &TxBump,
+        snapshot: Option<&UtxoSnapshot>,
+    ) -> Result<RbfBumpPreflight, ChainError> {
         if bump.shrink_proofs.len() > MAX_RBF_SHRINK_PROOFS {
             return Err(ChainError::InvalidTx(format!(
                 "too many RBF shrink proofs ({} > {MAX_RBF_SHRINK_PROOFS})",
@@ -2826,7 +3265,7 @@ impl ChainState {
         }
         let new_txid = bump.tx.txid();
         let new_wtxid = bump.tx.wtxid();
-        if self.rejected_nonstandard_wtxids.contains(&new_wtxid) {
+        if self.has_cached_nonstandard_wtxid(&new_wtxid) {
             return Err(ChainError::InvalidTx(
                 "non-standard tx: cached rejected transaction".into(),
             ));
@@ -2845,9 +3284,7 @@ impl ChainState {
             }
             let next_height = self.height() + 1;
             let (_fee, spent) =
-                Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
-                    Ok(self.store.get_utxo(op)?)
-                })?;
+                self.check_tx_without_sigs_in_store(&bump.tx, next_height, snapshot)?;
             Self::check_mempool_sig_hints(&bump.tx)?;
             return Ok(RbfBumpPreflight::NeedsVerify {
                 spent_utxos: spent,
@@ -2868,7 +3305,7 @@ impl ChainState {
             }
         }
         if conflicted_ids.is_empty() {
-            return match self.preflight_mempool_tx(&bump.tx)? {
+            return match self.preflight_mempool_tx_with_snapshot(&bump.tx, snapshot)? {
                 MempoolTxPreflight::AlreadyKnown { txid, fee } => {
                     Ok(RbfBumpPreflight::AlreadyKnown { txid, fee })
                 }
@@ -2883,7 +3320,8 @@ impl ChainState {
             };
         }
 
-        let plan = self.evaluate_rbf_bump_policy(bump, new_txid, &conflicted_ids)?;
+        let plan =
+            self.evaluate_rbf_bump_policy(bump, new_txid, &conflicted_ids, snapshot)?;
         let missing_or_bad_shrink = plan.first_shrink_err.is_some();
         if missing_or_bad_shrink {
             // Mirror `preflight_mempool_tx`: when this unauthorized bump was already superseded
@@ -2892,7 +3330,7 @@ impl ChainState {
             let all_unauthorized_dsproofed = conflicts
                 .iter()
                 .filter(|(_, orig)| plan.unauthorized_old_ids.contains(orig))
-                .all(|(op, _)| self.dsproofs.contains_key(op));
+                .all(|(op, orig)| self.has_active_dsproof_for(op, orig));
             if self.rbf_superseded.contains(&new_txid) || all_unauthorized_dsproofed {
                 return Err(plan.first_shrink_err.unwrap());
             }
@@ -2926,7 +3364,8 @@ impl ChainState {
         })
     }
 
-    /// Run expensive SQIsign verification for an RBF bump and its shrink proofs outside the lock.
+    /// Run expensive SQIsign verification for an RBF bump and its shrink proofs outside the lock,
+    /// catching any crypto verification panic cleanly.
     pub fn verify_preverified_rbf_bump(
         bump: &TxBump,
         spent_utxos: Vec<Utxo>,
@@ -2936,7 +3375,8 @@ impl ChainState {
         let mut verified_shrinks = Vec::with_capacity(shrink_checks.len());
         let mut any_shrink_failed = false;
         for (old_txid, auth, digest) in shrink_checks {
-            let res = match Self::verify_single_auth(&auth, &digest) {
+            let res = match Self::catch_sig_verify_panic(|| Self::verify_single_auth(&auth, &digest))
+            {
                 Ok(()) => Ok(()),
                 Err(ChainError::InvalidTx(msg)) => {
                     any_shrink_failed = true;
@@ -2975,10 +3415,20 @@ impl ChainState {
         &self,
         proof: &DoubleSpendProof,
     ) -> Result<Option<Vec<Utxo>>, ChainError> {
-        if self.dsproofs.contains_key(&proof.outpoint) {
+        self.preflight_dsproof_with_snapshot(proof, None)
+    }
+
+    /// Snapshot-aware preflight for `MSG_DSPROOF` (zero `redb` I/O under lock when `snapshot`
+    /// matches `self.tip_hash()`, falling back to a single batched `redb` read transaction).
+    pub fn preflight_dsproof_with_snapshot(
+        &self,
+        proof: &DoubleSpendProof,
+        snapshot: Option<&UtxoSnapshot>,
+    ) -> Result<Option<Vec<Utxo>>, ChainError> {
+        if self.has_active_dsproof_for(&proof.outpoint, &proof.original_txid) {
             return Ok(None);
         }
-        if proof.conflicting_tx.to_bytes().len() > MAX_TX_SIZE {
+        if Self::tx_encoded_len(&proof.conflicting_tx) > MAX_TX_SIZE {
             return Err(ChainError::InvalidTx("dsproof tx exceeds max size".into()));
         }
         if proof.conflicting_tx.txid() == proof.original_txid {
@@ -2986,14 +3436,16 @@ impl ChainState {
                 "dsproof conflicting_tx has same txid as original".into(),
             ));
         }
-        if !proof.conflicting_tx.inputs.contains(&proof.outpoint) {
+        let Some(outpoint_idx) = proof
+            .conflicting_tx
+            .inputs
+            .iter()
+            .position(|op| *op == proof.outpoint)
+        else {
             return Err(ChainError::InvalidTx(
                 "dsproof conflicting_tx does not spend declared outpoint".into(),
             ));
-        }
-        if self.store.get_utxo(&proof.outpoint)?.is_none() {
-            return Ok(None);
-        }
+        };
         let Some(&mem_txid) = self.mempool_spent.get(&proof.outpoint) else {
             return Ok(None);
         };
@@ -3004,11 +3456,29 @@ impl ChainState {
         if self.rbf_superseded.contains(&conflicting_txid) {
             return Ok(None);
         }
+        let snap_valid = snapshot.filter(|s| {
+            s.tip_hash == self.tip_hash() && s.utxos.len() == proof.conflicting_tx.inputs.len()
+        });
+        let outpoint_live = if let Some(s) = snap_valid {
+            if s.utxos[outpoint_idx].is_some() {
+                true
+            } else if s.utxos[..outpoint_idx].iter().all(|u| u.is_some()) {
+                false
+            } else {
+                self.store.get_utxo(&proof.outpoint)?.is_some()
+            }
+        } else {
+            self.store.get_utxo(&proof.outpoint)?.is_some()
+        };
+        if !outpoint_live {
+            return Ok(None);
+        }
         let next_height = self.height() + 1;
-        let (_fee, spent) =
-            Self::check_tx_without_sigs(&self.params, &proof.conflicting_tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
+        let (_fee, spent) = self.check_tx_without_sigs_in_store(
+            &proof.conflicting_tx,
+            next_height,
+            snap_valid,
+        )?;
         Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
         Ok(Some(spent))
     }
@@ -3073,18 +3543,16 @@ impl ChainState {
         let missing: Vec<(OutPoint, Hash32)> = conflicts
             .iter()
             .copied()
-            .filter(|(op, _)| !self.dsproofs.contains_key(op))
+            .filter(|(op, orig)| !self.has_active_dsproof_for(op, orig))
             .collect();
         if missing.is_empty() {
             return Ok(());
         }
-        if conflicting_tx.to_bytes().len() > MAX_TX_SIZE {
+        if Self::tx_encoded_len(conflicting_tx) > MAX_TX_SIZE {
             return Ok(());
         }
         if let Ok((_fee, spent)) =
-            Self::check_tx_without_sigs(&self.params, conflicting_tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })
+            self.check_tx_without_sigs_in_store(conflicting_tx, next_height, None)
         {
             Self::check_mempool_sig_hints(conflicting_tx)?;
             let wtxid = conflicting_tx.wtxid();
@@ -3125,7 +3593,7 @@ impl ChainState {
         let missing: Vec<(OutPoint, Hash32)> = conflicts
             .iter()
             .copied()
-            .filter(|(op, _)| !self.dsproofs.contains_key(op))
+            .filter(|(op, orig)| !self.has_active_dsproof_for(op, orig))
             .collect();
         if missing.is_empty() {
             return Ok(());
@@ -3189,10 +3657,7 @@ impl ChainState {
             // the verified alternate `wtxid` (capped at MAX_ALT_AUTH_RECHECKS_PER_TX).
             let existing_fee = existing.fee;
             let next_height = self.height() + 1;
-            let (_fee, spent) =
-                Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
-                    Ok(self.store.get_utxo(op)?)
-                })?;
+            let (_fee, spent) = self.check_tx_without_sigs_in_store(&tx, next_height, None)?;
             Self::check_mempool_sig_hints(&tx)?;
             let already_ok = preverified
                 .as_ref()
@@ -3230,7 +3695,7 @@ impl ChainState {
             ));
         }
 
-        let size = tx.to_bytes().len();
+        let size = Self::tx_encoded_len(&tx);
         if size > self.max_mempool_bytes {
             return Err(ChainError::MempoolFull);
         }
@@ -3238,10 +3703,7 @@ impl ChainState {
         // Cheap consensus structural/UTXO checks first (so consensus-invalid 0-grain/malformed
         // txs report consensus errors rather than benign dust-floor policy errors), then relay
         // dust & fee checks; expensive SQIsign verification runs only after the tx fits in mempool.
-        let (fee, spent_utxos) =
-            Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
+        let (fee, spent_utxos) = self.check_tx_without_sigs_in_store(&tx, next_height, None)?;
         Self::check_mempool_policy(&tx)?;
 
         // Enforce minimum relay fee rate (anti-spam / mempool DoS protection).
@@ -3275,6 +3737,7 @@ impl ChainState {
                 for op in &evicted.tx.inputs {
                     self.mempool_spent.remove(op);
                 }
+                self.cleanup_dsproofs_for_removed_tx(&vid, &evicted.tx.inputs);
             }
         }
 
@@ -3348,9 +3811,7 @@ impl ChainState {
             let existing_fee = existing.fee;
             let next_height = self.height() + 1;
             let (_fee, spent) =
-                Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
-                    Ok(self.store.get_utxo(op)?)
-                })?;
+                self.check_tx_without_sigs_in_store(&bump.tx, next_height, None)?;
             Self::check_mempool_sig_hints(&bump.tx)?;
             let already_ok =
                 preverified_tx.is_some_and(|pv| pv.wtxid == new_wtxid && pv.spent_utxos == spent);
@@ -3394,7 +3855,7 @@ impl ChainState {
             proofs_to_verify,
             first_shrink_err,
             unauthorized_old_ids,
-        } = self.evaluate_rbf_bump_policy(&bump, new_txid, &conflicted_ids)?;
+        } = self.evaluate_rbf_bump_policy(&bump, new_txid, &conflicted_ids, None)?;
         if let Some(err) = first_shrink_err {
             // Unauthorized output modification attempt: record 0-conf DSProofs for ALL affected
             // conflicted outpoints if the spend signatures on `bump.tx` are actually valid!
@@ -3484,6 +3945,7 @@ impl ChainState {
                 for op in &old.tx.inputs {
                     self.mempool_spent.remove(op);
                 }
+                self.cleanup_dsproofs_for_removed_tx(old_id, &old.tx.inputs);
                 self.record_rbf_superseded(*old_id);
             }
         }
@@ -3493,6 +3955,7 @@ impl ChainState {
                 for op in &evicted.tx.inputs {
                     self.mempool_spent.remove(op);
                 }
+                self.cleanup_dsproofs_for_removed_tx(&vid, &evicted.tx.inputs);
             }
         }
         for op in &bump.tx.inputs {
@@ -3528,10 +3991,10 @@ impl ChainState {
         proof: DoubleSpendProof,
         preverified: Option<PreverifiedTx>,
     ) -> Result<bool, ChainError> {
-        if self.dsproofs.contains_key(&proof.outpoint) {
+        if self.has_active_dsproof_for(&proof.outpoint, &proof.original_txid) {
             return Ok(false);
         }
-        if proof.conflicting_tx.to_bytes().len() > MAX_TX_SIZE {
+        if Self::tx_encoded_len(&proof.conflicting_tx) > MAX_TX_SIZE {
             return Err(ChainError::InvalidTx("dsproof tx exceeds max size".into()));
         }
         if proof.conflicting_tx.txid() == proof.original_txid {
@@ -3543,10 +4006,6 @@ impl ChainState {
             return Err(ChainError::InvalidTx(
                 "dsproof conflicting_tx does not spend declared outpoint".into(),
             ));
-        }
-        // Outpoint must still be live in the active UTXO set (otherwise already confirmed/resolved).
-        if self.store.get_utxo(&proof.outpoint)?.is_none() {
-            return Ok(false);
         }
         // Require a live mempool transaction spending `proof.outpoint` whose txid exactly matches
         // `proof.original_txid`. Returning `Ok(false)` (not `Err`) avoids penalizing honest P2P
@@ -3562,11 +4021,13 @@ impl ChainState {
         if self.rbf_superseded.contains(&conflicting_txid) {
             return Ok(false);
         }
+        // Outpoint must still be live in the active UTXO set (otherwise already confirmed/resolved).
+        if self.store.get_utxo(&proof.outpoint)?.is_none() {
+            return Ok(false);
+        }
         let next_height = self.height() + 1;
         let (_fee, spent) =
-            Self::check_tx_without_sigs(&self.params, &proof.conflicting_tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
+            self.check_tx_without_sigs_in_store(&proof.conflicting_tx, next_height, None)?;
         Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
         let wtxid = proof.conflicting_tx.wtxid();
         let already_ok = preverified
@@ -3686,14 +4147,10 @@ impl ChainState {
     /// Cheap, zero-RandomX preflight for `add_block` intended to run under a brief `ChainState`
     /// lock so P2P can run RandomX PoW off-lock using `VerifiedPowCache`.
     ///
-    /// Evaluates size bounds, invalidation flags, duplicate/parent checks, version/MTP/LWMA
-    /// checks, and the O(1)-bounded `LowWorkSideBranch` gate strictly BEFORE returning
-    /// `Some(PreparedHeader)`. Returns `Ok(None)` when the header is already stored.
+    /// Evaluates invalidation flags, duplicate/parent checks, version/MTP/LWMA checks, the
+    /// O(1)-bounded `LowWorkSideBranch` gate, and zero-allocation serialized size bounds strictly
+    /// BEFORE returning `Some(PreparedHeader)`. Returns `Ok(None)` when the header is already stored.
     pub fn prepare_block_pow(&self, block: &Block) -> Result<Option<PreparedHeader>, ChainError> {
-        let raw_bytes_len = block.to_bytes().len();
-        if raw_bytes_len > MAX_BLOCK_SIZE {
-            return Err(ChainError::BlockTooLarge(raw_bytes_len));
-        }
         let hash = block.header.block_hash();
 
         if self.invalid_headers.contains(&hash) {
@@ -3732,6 +4189,10 @@ impl ChainState {
                     "block builds on an invalidated ancestor".into(),
                 ));
             }
+            let raw_bytes_len = Self::block_encoded_len(block);
+            if raw_bytes_len > MAX_BLOCK_SIZE {
+                return Err(ChainError::BlockTooLarge(raw_bytes_len));
+            }
             return Ok(None);
         }
 
@@ -3742,6 +4203,10 @@ impl ChainState {
             return Err(ChainError::InvalidBlock(
                 "block builds on an invalidated ancestor".into(),
             ));
+        }
+        let raw_bytes_len = Self::block_encoded_len(block);
+        if raw_bytes_len > MAX_BLOCK_SIZE {
+            return Err(ChainError::BlockTooLarge(raw_bytes_len));
         }
 
         Ok(Some(PreparedHeader {
@@ -3775,10 +4240,6 @@ impl ChainState {
         verified_pow: Option<(Hash32, Hash32)>,
         pow: Option<&mut RandomXEngine>,
     ) -> Result<(u64, bool), ChainError> {
-        let raw_bytes = block.to_bytes();
-        if raw_bytes.len() > MAX_BLOCK_SIZE {
-            return Err(ChainError::BlockTooLarge(raw_bytes.len()));
-        }
         let hash = block.header.block_hash();
 
         if self.invalid_headers.contains(&hash) {
@@ -3809,7 +4270,8 @@ impl ChainState {
         }
 
         // Evaluate cheap header checks AND the O(1)-bounded `LowWorkSideBranch` gate strictly
-        // BEFORE running full ancestor scans, RandomX PoW, Merkle root hashing, or `find_reorg_path`.
+        // BEFORE full block serialization, ancestor scans, RandomX PoW, Merkle root hashing,
+        // or `find_reorg_path`.
         let (height, cum_work, pow_seed_to_verify) = if let Some(ref e) = existing {
             // Header was already validated via `add_header` (exact 85-byte header match).
             if e.header != block.header {
@@ -3827,6 +4289,11 @@ impl ChainState {
             return Err(ChainError::InvalidBlock(
                 "block builds on an invalidated ancestor".into(),
             ));
+        }
+
+        let raw_bytes_len = Self::block_encoded_len(&block);
+        if raw_bytes_len > MAX_BLOCK_SIZE {
+            return Err(ChainError::BlockTooLarge(raw_bytes_len));
         }
 
         if let Some(seed) = pow_seed_to_verify {
@@ -4085,14 +4552,24 @@ impl ChainState {
             None
         };
 
-        let new_pruned_below = self.store.commit_block(BlockCommit {
+        // Serialize the validated block ONCE right before atomic persistence.
+        let raw_bytes = block.to_bytes();
+        if raw_bytes.len() > MAX_BLOCK_SIZE {
+            return Err(ChainError::BlockTooLarge(raw_bytes.len()));
+        }
+        let commit = BlockCommit {
             hash,
             entry: stored_entry.clone(),
             raw_block: &raw_bytes,
             best_header_update,
             active_update,
             prune_keep_blocks: self.prune_keep_blocks,
-        })?;
+        };
+        let new_pruned_below = if self.allow_unsafe_small_prune {
+            self.store.commit_block_unsafe_small_prune(commit)?
+        } else {
+            self.store.commit_block(commit)?
+        };
 
         self.pruned_below_height = new_pruned_below;
         if became_best_header {
@@ -4103,10 +4580,14 @@ impl ChainState {
         }
         if became_tip {
             self.tip_entry = stored_entry.into();
-            self.rejected_nonstandard_wtxids.clear();
-            self.rejected_nonstandard_wtxid_order.clear();
-            self.rejected_nonstandard_multisig_addrs.clear();
-            self.rejected_nonstandard_multisig_addr_order.clear();
+            self.rejected_nonstandard_wtxids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.rejected_nonstandard_multisig_addrs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             for txid in confirmed_txids {
                 if self.newly_confirmed_txids.len() >= MAX_CONFIRMED_TXIDS_QUEUE {
                     let drop_count = MAX_CONFIRMED_TXIDS_QUEUE / 2;
@@ -4320,23 +4801,32 @@ impl ChainState {
             self.reorg_requeued_txs
                 .retain(|tx| mempool.contains_key(&tx.txid()));
         }
-        // Drop any 0-conf double-spend proofs whose conflicting_tx inputs no longer resolve to the
-        // exact verified UTXOs (txid + output + coinbase maturity) — reorg-safe for positional OutPoints.
+        // Drop any 0-conf double-spend proofs whose original mempool tx is no longer spending
+        // `op` OR whose conflicting_tx inputs no longer resolve to the exact verified UTXOs
+        // (txid + output + coinbase maturity) — reorg-safe for positional OutPoints.
         if !self.dsproofs.is_empty() {
             let keep_ops: HashSet<OutPoint> = self
                 .dsproofs
                 .iter()
-                .filter(|(_, stored)| {
-                    self.tx_inputs_match_recorded(
-                        &stored.proof.conflicting_tx.inputs,
-                        &stored.spent_utxos,
-                        next_height,
-                    )
+                .filter(|(op, stored)| {
+                    self.mempool_spent.get(op) == Some(&stored.proof.original_txid)
+                        && self.tx_inputs_match_recorded(
+                            &stored.proof.conflicting_tx.inputs,
+                            &stored.spent_utxos,
+                            next_height,
+                        )
                 })
                 .map(|(op, _)| *op)
                 .collect();
             self.dsproofs.retain(|op, _| keep_ops.contains(op));
             self.dsproof_order.retain(|op| keep_ops.contains(op));
+        }
+        if !self.pending_dsproofs.is_empty() {
+            self.pending_dsproofs.retain(|p| {
+                self.dsproofs
+                    .get(&p.outpoint)
+                    .is_some_and(|s| s.proof.original_txid == p.original_txid)
+            });
         }
     }
 
@@ -4661,8 +5151,9 @@ mod tests {
 
         let tip_hash;
         {
-            // Prune keeping last 3 full blocks.
-            let mut chain = ChainState::open_with_options(params, &dir, Some(3), &mut pow).unwrap();
+            // Prune keeping last 3 full blocks (explicit test escape hatch below MIN_PRUNE_KEEP).
+            let mut chain =
+                ChainState::open_with_unsafe_small_prune(params, &dir, 3, &mut pow).unwrap();
             for i in 1..=6 {
                 let addr = if i % 2 == 0 { miner_b } else { miner_a };
                 let (_b, h, _) = chain.mine_one_block(addr, &mut pow).unwrap();
@@ -4688,7 +5179,8 @@ mod tests {
 
         // Restart node from disk: loads directly from redb without replaying genesis.
         {
-            let chain = ChainState::open_with_options(params, &dir, Some(3), &mut pow).unwrap();
+            let chain =
+                ChainState::open_with_unsafe_small_prune(params, &dir, 3, &mut pow).unwrap();
             assert_eq!(chain.height(), 6);
             assert_eq!(chain.tip_hash(), tip_hash);
             assert_eq!(chain.pruned_below_height(), 4);
@@ -5881,5 +6373,486 @@ mod tests {
         chain.add_to_mempool(tx2).unwrap();
         let (blk, _, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
         assert_eq!(blk.transactions.len(), 3); // coinbase + 2 signed txs (< 4 jobs)
+    }
+
+    #[test]
+    fn h2_snapshot_preflight_and_structural_checks_before_utxo_io() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x44; 32];
+
+        for _ in 0..4 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+
+        // Structural auth error (duplicate/unsorted auth or bad multisig structure) is caught
+        // BEFORE UTXO lookup even when the referenced input does not exist on-chain!
+        let bad_auth_tx = Transaction {
+            coinbase_height: None,
+            inputs: vec![
+                OutPoint {
+                    height: 999,
+                    tx_index: 0,
+                    out_index: 0,
+                },
+                OutPoint {
+                    height: 999,
+                    tx_index: 0,
+                    out_index: 1,
+                },
+            ],
+            outputs: vec![Output::new_v1(bob_hash, 10_000)],
+            auth: vec![TxAuth::Multisig {
+                threshold: 0,
+                pubkeys: Vec::new(),
+                sigs: Vec::new(),
+            }],
+        };
+        let err = ChainState::check_tx_structural(&bad_auth_tx)
+            .expect_err("malformed multisig auth must fail structurally");
+        assert!(
+            matches!(err, ChainError::InvalidTx(ref msg) if msg.contains("multisig")),
+            "expected structural multisig error, got: {err:?}"
+        );
+        let pre_err = chain
+            .preflight_mempool_tx(&bad_auth_tx)
+            .expect_err("preflight must reject malformed auth before missing-UTXO lookup");
+        assert!(
+            matches!(pre_err, ChainError::InvalidTx(ref msg) if msg.contains("multisig")),
+            "expected structural multisig error before UTXO miss, got: {pre_err:?}"
+        );
+
+        // Lock-free UtxoReadHandle snapshot works cleanly with preflight_mempool_tx_with_snapshot,
+        // and stale snapshots (wrong tip_hash) seamlessly fall back to batched redb lookup.
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+        let tx = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        assert_eq!(ChainState::check_tx_structural(&tx).unwrap(), tx.to_bytes().len());
+
+        let handle = chain.utxo_read_handle();
+        let snap = handle.resolve_utxos_snapshot(&tx.inputs).unwrap();
+        assert_eq!(snap.tip_hash, chain.tip_hash());
+        let pre = chain
+            .preflight_mempool_tx_with_snapshot(&tx, Some(&snap))
+            .unwrap();
+        let MempoolTxPreflight::NeedsVerify {
+            spent_utxos,
+            check_multisig_curves,
+        } = pre
+        else {
+            panic!("expected NeedsVerify");
+        };
+        assert_eq!(spent_utxos.len(), 1);
+        let pv = ChainState::verify_preverified_tx(&tx, spent_utxos, check_multisig_curves)
+            .unwrap();
+
+        // Stale snapshot (mismatched tip_hash) still succeeds via fallback.
+        let mut stale_snap = snap;
+        stale_snap.tip_hash[0] ^= 0xff;
+        stale_snap.utxos = vec![None];
+        assert!(matches!(
+            chain.preflight_mempool_tx_with_snapshot(&tx, Some(&stale_snap)),
+            Ok(MempoolTxPreflight::NeedsVerify { .. })
+        ));
+
+        let (txid, fee) = chain.add_to_mempool_preverified(tx, Some(pv)).unwrap();
+        assert_eq!(fee, 100_000);
+        assert!(chain.mempool_contains(&txid));
+    }
+
+    #[test]
+    fn m4_stale_dsproofs_cleared_on_ttl_eviction_and_rbf() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x44; 32];
+        let carol_hash = [0x55; 32];
+        let dave_hash = [0x66; 32];
+
+        for _ in 0..5 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+
+        // --- Case 1: TTL expiry cleans up DSProof so a subsequent tx spending the same UTXO is clean ---
+        let tx1 = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        let tx1_id = tx1.txid();
+        let tx1_conflict = alice
+            .build_and_sign_tx(&[utxos[0].clone()], carol_hash, 40_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(tx1.clone()).unwrap();
+        assert!(chain.add_to_mempool(tx1_conflict).is_err());
+        assert!(chain.has_dsproof_for_tx(&tx1_id));
+        assert_eq!(chain.dsproofs().len(), 1);
+
+        chain.set_mempool_ttl(Duration::from_secs(0));
+        assert_eq!(chain.prune_expired_mempool(), 1);
+        chain.set_mempool_ttl(Duration::from_secs(DEFAULT_MEMPOOL_TTL_SECS));
+        assert!(chain.dsproofs().is_empty());
+        assert!(!chain.has_dsproof_for_tx(&tx1_id));
+        assert!(chain.take_pending_dsproofs().is_empty());
+
+        // New tx spending the same outpoint must NOT be flagged by the old expired DSProof,
+        // AND a fresh conflict against it MUST generate a new DSProof!
+        let tx2 = alice
+            .build_and_sign_tx(&[utxos[0].clone()], dave_hash, 30_000_000, 100_000)
+            .unwrap();
+        let tx2_id = tx2.txid();
+        chain.add_to_mempool(tx2).unwrap();
+        assert!(!chain.has_dsproof_for_tx(&tx2_id));
+        let tx2_conflict = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 25_000_000, 100_000)
+            .unwrap();
+        assert!(chain.add_to_mempool(tx2_conflict).is_err());
+        assert!(chain.has_dsproof_for_tx(&tx2_id));
+        let active_proofs = chain.dsproofs();
+        assert_eq!(active_proofs.len(), 1);
+        assert_eq!(active_proofs[0].original_txid, tx2_id);
+
+        // --- Case 2: Capacity eviction cleans up DSProof ---
+        let tx2_size = tx2_id; // just keep tx2_id handy
+        let _ = tx2_size;
+        let high_fee_tx = alice
+            .build_and_sign_tx(&[utxos[1].clone()], bob_hash, 40_000_000, 500_000)
+            .unwrap();
+        let high_size = high_fee_tx.to_bytes().len();
+        // Cap mempool to fit only ONE transaction so high_fee_tx evicts tx2!
+        chain.set_max_mempool_bytes(high_size + 32);
+        chain.add_to_mempool(high_fee_tx).unwrap();
+        assert!(!chain.mempool_contains(&tx2_id));
+        assert!(
+            chain.dsproofs().is_empty(),
+            "capacity eviction must clear evicted tx's DSProof"
+        );
+        assert!(!chain.has_dsproof_for_tx(&tx2_id));
+        chain.set_max_mempool_bytes(MAX_MEMPOOL_BYTES);
+
+        // --- Case 3: Legitimate FSS-RBF replacement clears replaced tx's stale DSProof ---
+        let orig = alice
+            .build_and_sign_tx(&[utxos[2].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        let orig_id = orig.txid();
+        let orig_conflict = alice
+            .build_and_sign_tx(&[utxos[2].clone()], carol_hash, 40_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(orig.clone()).unwrap();
+        assert!(chain.add_to_mempool(orig_conflict).is_err());
+        assert!(chain.has_dsproof_for_tx(&orig_id));
+        let _ = chain.take_pending_dsproofs();
+
+        // Build a valid FSS-RBF fee bump preserving bob's 40_000_000 output and shrinking Alice's change.
+        let bump_tx = alice
+            .build_and_sign_tx(&[utxos[2].clone()], bob_hash, 40_000_000, 500_000)
+            .unwrap();
+        let bump_id = bump_tx.txid();
+        let orig_change_addr = orig
+            .outputs
+            .iter()
+            .find(|o| o.addr_hash != bob_hash)
+            .expect("orig change output")
+            .addr_hash;
+        let orig_change_key = alice
+            .keys
+            .iter()
+            .find(|k| k.addr_hash().unwrap() == orig_change_addr)
+            .expect("alice owns orig change key");
+        let shrink_digest = rbf_shrink_sighash(&orig_id, &bump_id);
+        let chg_pk = orig_change_key.pubkey_bytes().unwrap();
+        let chg_sk = orig_change_key.secret_key_bytes().unwrap();
+        let shrink_sig = crate::crypto::sign_message(&chg_sk, &shrink_digest).unwrap();
+        let shrink_proof = RbfShrinkProof {
+            old_txid: orig_id,
+            auth: TxAuth::single_sig(chg_pk, shrink_sig),
+        };
+        let bump = TxBump {
+            tx: bump_tx,
+            shrink_proofs: vec![shrink_proof],
+        };
+        let rbf_pre = chain.preflight_rbf_bump(&bump).unwrap();
+        let RbfBumpPreflight::NeedsVerify {
+            spent_utxos: rbf_spent,
+            check_multisig_curves: rbf_check_ms,
+            shrink_checks,
+        } = rbf_pre
+        else {
+            panic!("expected NeedsVerify for RBF bump");
+        };
+        let pv_rbf = ChainState::verify_preverified_rbf_bump(
+            &bump,
+            rbf_spent,
+            rbf_check_ms,
+            shrink_checks,
+        )
+        .unwrap();
+        let (accepted_id, _, replaced) =
+            chain.add_rbf_bump_preverified(bump, Some(pv_rbf)).unwrap();
+        assert_eq!(accepted_id, bump_id);
+        assert_eq!(replaced, vec![orig_id]);
+        assert!(
+            chain.dsproofs().is_empty(),
+            "RBF replacement must clear replaced tx's stale DSProof"
+        );
+        assert!(!chain.has_dsproof_for_tx(&bump_id));
+
+        // A NEW unauthorized conflict against bump_id MUST now be detected & recorded!
+        let new_conflict = alice
+            .build_and_sign_tx(&[utxos[2].clone()], dave_hash, 40_000_000, 200_000)
+            .unwrap();
+        assert!(chain.add_to_mempool(new_conflict).is_err());
+        assert!(chain.has_dsproof_for_tx(&bump_id));
+        let proofs = chain.dsproofs();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].original_txid, bump_id);
+    }
+
+    #[test]
+    fn m6_mempool_summaries_pagination_and_matching_filter() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x44; 32];
+        let carol_hash = [0x55; 32];
+        let dave_hash = [0x66; 32];
+
+        for _ in 0..5 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+
+        let tx_low = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        let tx_mid = alice
+            .build_and_sign_tx(&[utxos[1].clone()], carol_hash, 40_000_000, 300_000)
+            .unwrap();
+        let tx_high = alice
+            .build_and_sign_tx(&[utxos[2].clone()], dave_hash, 40_000_000, 900_000)
+            .unwrap();
+        let id_low = tx_low.txid();
+        let id_mid = tx_mid.txid();
+        let id_high = tx_high.txid();
+
+        chain.add_to_mempool(tx_low).unwrap();
+        chain.add_to_mempool(tx_mid).unwrap();
+        chain.add_to_mempool(tx_high).unwrap();
+
+        let expected_bytes = chain.mempool_bytes();
+        let (cnt, bytes, page1) = chain.mempool_summaries(0, 2);
+        assert_eq!(cnt, 3);
+        assert_eq!(bytes, expected_bytes);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].txid, id_high);
+        assert_eq!(page1[0].fee, 900_000);
+        assert_eq!(page1[1].txid, id_mid);
+        assert_eq!(page1[1].fee, 300_000);
+
+        let (cnt2, bytes2, page2) = chain.mempool_summaries(2, 2);
+        assert_eq!((cnt2, bytes2), (3, expected_bytes));
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].txid, id_low);
+
+        // Out-of-bounds offset and limit=0 return empty page with exact totals.
+        assert_eq!(chain.mempool_summaries(10, 5), (3, expected_bytes, vec![]));
+        assert_eq!(chain.mempool_summaries(0, 0), (3, expected_bytes, vec![]));
+
+        // mempool_entries_matching filters strictly to matching outputs or spent UTXOs.
+        let mut wanted_carol = HashSet::new();
+        wanted_carol.insert(carol_hash);
+        let matched_carol = chain.mempool_entries_matching(&wanted_carol);
+        assert_eq!(matched_carol.len(), 1);
+        assert_eq!(matched_carol[0].tx.txid(), id_mid);
+
+        let mut wanted_alice = HashSet::new();
+        wanted_alice.insert(alice_hash);
+        assert_eq!(chain.mempool_entries_matching(&wanted_alice).len(), 3);
+
+        let mut wanted_none = HashSet::new();
+        wanted_none.insert([0x99; 32]);
+        assert!(chain.mempool_entries_matching(&wanted_none).is_empty());
+    }
+
+    #[test]
+    fn l14_chain_enforces_min_prune_keep_and_exposes_seen_addrs_incomplete() {
+        let dir = temp_dir("l14_min_prune");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut pow = RandomXEngine::new();
+
+        // Standard APIs must reject prune_keep_blocks < MIN_PRUNE_KEEP.
+        assert!(matches!(
+            ChainState::open_with_options(params, &dir, Some(MIN_PRUNE_KEEP - 1), &mut pow),
+            Err(ChainError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            ChainState::open_with_config(
+                params,
+                &dir,
+                ChainConfig {
+                    prune_keep_blocks: Some(10),
+                    txindex: false,
+                },
+                &mut pow,
+            ),
+            Err(ChainError::InvalidConfig(_))
+        ));
+
+        // Exactly MIN_PRUNE_KEEP succeeds and starts with complete seen_addrs.
+        let chain =
+            ChainState::open_with_options(params, &dir, Some(MIN_PRUNE_KEEP), &mut pow).unwrap();
+        assert!(!chain.seen_addrs_incomplete());
+        assert_eq!(chain.seen_addrs_pruned_below(), 0);
+        drop(chain);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l16_zero_alloc_encoded_len_exact_and_cheap_reject_before_size() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x44; 32];
+
+        let (b1, _, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        assert_eq!(ChainState::block_encoded_len(&b1), b1.to_bytes().len());
+        assert_eq!(
+            ChainState::tx_encoded_len(&b1.transactions[0]),
+            b1.transactions[0].to_bytes().len()
+        );
+        for _ in 0..2 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+        let tx = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        assert_eq!(ChainState::tx_encoded_len(&tx), tx.to_bytes().len());
+        chain.add_to_mempool(tx).unwrap();
+        let (b4, _, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        assert_eq!(ChainState::block_encoded_len(&b4), b4.to_bytes().len());
+
+        // Oversized block with an UNKNOWN parent must return UnknownParent (cheap header check),
+        // NOT BlockTooLarge, proving size check runs after cheap header/parent rejections.
+        let big_outputs = vec![Output::new_v1([0x22; 32], 100_000); 1_024];
+        let dummy = Transaction {
+            coinbase_height: None,
+            inputs: vec![OutPoint {
+                height: 1,
+                tx_index: 0,
+                out_index: 0,
+            }],
+            outputs: big_outputs,
+            auth: vec![],
+        };
+        let mut txs = vec![Transaction::new_coinbase(5, alice_hash, BLOCK_REWARD)];
+        for _ in 0..30 {
+            txs.push(dummy.clone());
+        }
+        let mut unknown_parent_hdr = chain.build_block_template(alice_hash).0.header;
+        unknown_parent_hdr.prev_hash = [0xFE; 32];
+        let oversized_orphan = Block {
+            header: unknown_parent_hdr,
+            transactions: txs.clone(),
+        };
+        assert!(ChainState::block_encoded_len(&oversized_orphan) > MAX_BLOCK_SIZE);
+        assert!(matches!(
+            chain.prepare_block_pow(&oversized_orphan),
+            Err(ChainError::UnknownParent)
+        ));
+        assert!(matches!(
+            chain.add_block(oversized_orphan, &mut pow),
+            Err(ChainError::UnknownParent)
+        ));
+
+        // Oversized block building on the active tip fails with BlockTooLarge in both methods.
+        let oversized_tip = Block {
+            header: chain.build_block_template(alice_hash).0.header,
+            transactions: txs,
+        };
+        assert!(matches!(
+            chain.prepare_block_pow(&oversized_tip),
+            Err(ChainError::BlockTooLarge(_))
+        ));
+        assert!(matches!(
+            chain.add_block(oversized_tip, &mut pow),
+            Err(ChainError::BlockTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn l17_rejected_nonstandard_lru_resists_fifo_eviction_cycling() {
+        // Direct BoundedLruSet test: touching a hot entry prevents newer cold entries from evicting it.
+        let mut lru = BoundedLruSet::new(4);
+        let hot = [0xAA; 32];
+        lru.insert(hot);
+        for i in 1u8..=4 {
+            assert!(lru.contains_and_touch(&hot));
+            lru.insert([i; 32]);
+        }
+        assert_eq!(lru.len(), 4);
+        assert!(
+            lru.contains_and_touch(&hot),
+            "touched hot key must survive beyond capacity insertions"
+        );
+        // Flood many more cold keys while touching `hot` periodically.
+        for i in 5u8..=40 {
+            if i % 3 == 0 {
+                assert!(lru.contains_and_touch(&hot));
+            }
+            lru.insert([i; 32]);
+        }
+        assert!(lru.len() <= 4);
+        assert!(lru.contains_and_touch(&hot));
+
+        // ChainState integration: hot multisig addr_hash survives flooding > capacity cold entries.
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let hot_addr = [0x77; 32];
+        let hot_utxo = vec![Utxo {
+            txid: [0x11; 32],
+            output: Output::new_v2(hot_addr, 100_000),
+            is_coinbase: false,
+        }];
+        chain.record_rejected_nonstandard(
+            [0x01; 32],
+            &format!(
+                "non-standard tx: invalid SQIsign curve in cosigner pubkey #1 for {}",
+                hex::encode(hot_addr)
+            ),
+        );
+        for i in 0..(MAX_REJECTED_NONSTANDARD_MULTISIG_ADDRS + 256) {
+            if i % 512 == 0 {
+                assert!(chain.has_cached_nonstandard_multisig(&hot_utxo));
+            }
+            let mut cold_addr = [0u8; 32];
+            cold_addr[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            cold_addr[31] = 0xEE;
+            chain.record_rejected_nonstandard(
+                cold_addr,
+                &format!(
+                    "non-standard tx: invalid SQIsign curve in cosigner pubkey #1 for {}",
+                    hex::encode(cold_addr)
+                ),
+            );
+        }
+        assert!(
+            chain.has_cached_nonstandard_multisig(&hot_utxo),
+            "frequently replayed invalid multisig addr must not be cycled out by FIFO flooding"
+        );
     }
 }

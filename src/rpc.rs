@@ -40,12 +40,35 @@ const MAX_COOKIE_RELOAD_RETRIES: u32 = 5;
 pub const MAX_RPC_BODY_LEN: usize = MAX_BLOCK_SIZE * 2 + 65_536;
 pub const MAX_RPC_HEADER_LINES: usize = 64;
 pub const MAX_RPC_HEADER_LINE_LEN: usize = 8 * 1024;
+/// Tighter header-read timeout enforced before authentication succeeds, preventing
+/// unauthenticated slowloris clients from occupying pre-auth slots for the full read timeout.
+pub const RPC_PREAUTH_READ_TIMEOUT: Duration = Duration::from_secs(3);
 pub const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RPC_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 pub const MAX_CONCURRENT_RPC_CONNS: usize = 64;
+/// Maximum concurrent unauthenticated (pre-auth) RPC connections across all peers.
+/// Sized at 32 so bursty local loopback workloads (e.g., 32 simultaneous CLI/GUI/miner calls)
+/// never spuriously hit pre-auth rejection under CPU load, while still reserving 32 of 64
+/// `MAX_CONCURRENT_RPC_CONNS` slots for already-authenticated requests.
+pub const MAX_PREAUTH_RPC_CONNS: usize = 32;
+/// Maximum concurrent unauthenticated (pre-auth) RPC connections across all non-loopback peers
+/// combined, guaranteeing remote/LAN floods can never exhaust loopback pre-auth headroom or
+/// authenticated connection slots.
+pub const MAX_PREAUTH_RPC_CONNS_NON_LOOPBACK: usize = 16;
+/// Maximum concurrent unauthenticated (pre-auth) RPC connections from a single non-loopback IP.
+pub const MAX_PREAUTH_RPC_CONNS_PER_IP: usize = 8;
 /// Maximum concurrent RPC connections permitted from a single non-loopback IP address.
+///
+/// Reverse-proxy guidance: if placing a reverse proxy (nginx/Caddy/HAProxy) in front of the
+/// RPC server, all proxied clients share the proxy's peer IP and are counted against this cap
+/// (or `MAX_CONCURRENT_RPC_CONNS_LOOPBACK` for a local proxy). Terminate TLS, enforce auth, and
+/// rate-limit per client at the proxy rather than exposing plaintext HTTP RPC directly.
 pub const MAX_CONCURRENT_RPC_CONNS_PER_IP: usize = 16;
+/// Maximum concurrent RPC connections permitted from a single loopback IP address
+/// (`127.0.0.1` or `::1`), sized for normal local CLI/GUI/miner + `wait_tip` concurrency
+/// while preventing a runaway local client from starving all `MAX_CONCURRENT_RPC_CONNS` slots.
+pub const MAX_CONCURRENT_RPC_CONNS_LOOPBACK: usize = 48;
 pub const MAX_WAIT_TIP_TIMEOUT_MS: u64 = RPC_REQUEST_DEADLINE.as_millis() as u64;
 /// Maximum concurrent `wait_tip` waiters in total.
 pub const MAX_WAIT_TIP_WAITERS: usize = MAX_CONCURRENT_RPC_CONNS / 2;
@@ -53,12 +76,20 @@ pub const MAX_WAIT_TIP_WAITERS: usize = MAX_CONCURRENT_RPC_CONNS / 2;
 pub const MAX_WAIT_TIP_WAITERS_PER_IP: usize = MAX_CONCURRENT_RPC_CONNS_PER_IP / 2;
 /// Maximum HTTP response size accepted by the RPC client (`call_rpc` / `call_rpc_with_timeout`).
 pub const MAX_RPC_CLIENT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum serialized JSON-RPC response body emitted by the RPC server (`write_http_json`).
+pub const MAX_RPC_SERVER_RESPONSE_BYTES: usize = MAX_RPC_CLIENT_RESPONSE_BYTES;
 /// Maximum number of address hashes accepted in a single `utxos` / `address_history` RPC call.
 pub const MAX_ADDR_HASH_FILTER: usize = 1_000;
 /// Default page size returned by `address_history` when `limit` is omitted.
 pub const DEFAULT_ADDRESS_HISTORY_LIMIT: usize = 100;
 /// Maximum page size allowed by `address_history`.
 pub const MAX_ADDRESS_HISTORY_LIMIT: usize = 1_000;
+/// Maximum pagination offset allowed by `address_history`, bounding scan depth per request.
+pub const MAX_ADDRESS_HISTORY_OFFSET: usize = 100_000;
+/// Default page size returned by `mempool` when `limit` is omitted.
+pub const DEFAULT_MEMPOOL_RPC_LIMIT: usize = 1_000;
+/// Maximum page size allowed by `mempool`.
+pub const MAX_MEMPOOL_RPC_LIMIT: usize = 10_000;
 /// Number of blocks fetched per `chain` mutex acquisition during `address_history`.
 const ADDRESS_HISTORY_LOCK_BATCH: u64 = 128;
 
@@ -233,29 +264,36 @@ pub fn looks_like_file_path(raw: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn warn_if_cookie_file_permissive(path: &Path) {
+fn check_cookie_file_permissions(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::metadata(path) {
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            eprintln!(
-                "[warn] RPC token/cookie file {} has permissive mode {:04o}; recommend `chmod 600 {}`",
-                path.display(),
-                mode,
-                path.display()
-            );
-        }
+    let meta = fs::metadata(path).map_err(|e| {
+        format!(
+            "failed to inspect RPC token/cookie file {}: {e}",
+            path.display()
+        )
+    })?;
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "RPC token/cookie file {} has overly permissive mode {:04o} (group/world accessible); run `chmod 600 {}`",
+            path.display(),
+            mode,
+            path.display()
+        ));
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn warn_if_cookie_file_permissive(_path: &Path) {}
+fn check_cookie_file_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 /// Shared file-or-literal resolver for RPC credentials.
 ///
 /// Returns `(token, Some(path))` if `raw` points to an existing file, or `(raw, None)` if it is a
-/// literal token. Rejects values that look like missing file paths or contain whitespace/control
-/// bytes.
+/// literal token. Rejects values that look like missing file paths, contain whitespace/control
+/// bytes, or (on Unix) have group/world-accessible file permissions (`mode & 0o077 != 0`).
 fn resolve_file_or_literal_credential(
     raw: &str,
     source_label: &str,
@@ -266,7 +304,6 @@ fn resolve_file_or_literal_credential(
     }
     let candidate = Path::new(trimmed);
     if candidate.is_file() {
-        warn_if_cookie_file_permissive(candidate);
         let token = read_rpc_cookie_file(candidate)?;
         return Ok((token, Some(candidate.to_path_buf())));
     }
@@ -283,9 +320,14 @@ fn resolve_file_or_literal_credential(
 /// Resolve an optional node-side static RPC token from `--rpc-token` (highest priority) or
 /// `$SCRUPLE_RPC_TOKEN` (`env_val`).
 ///
-/// Each source may be either a path to an existing file containing the token or a literal token
-/// string. Returns `Ok(Some((validated_token, passed_inline_on_cli)))` when configured, or
+/// Each source may be either a path to an existing `0600` file containing the token or a literal
+/// token string. Returns `Ok(Some((validated_token, passed_inline_on_cli)))` when configured, or
 /// `Ok(None)` when neither source is set (falling back to a fresh random `.cookie`).
+///
+/// Security note: unlike the default ephemeral `.cookie` (which rotates on every restart), a
+/// static RPC token persists across restarts until manually rotated. Prefer storing it in a
+/// `chmod 600` file or `$SCRUPLE_RPC_TOKEN`, rotate it periodically, and never expose plaintext
+/// HTTP RPC to untrusted networks.
 pub fn resolve_static_rpc_token(
     cli_arg: Option<&str>,
     env_val: Option<&str>,
@@ -330,7 +372,6 @@ pub fn resolve_rpc_client_auth(
         }
     }
     let path = data_dir.join(RPC_COOKIE_FILENAME);
-    warn_if_cookie_file_permissive(&path);
     let token = read_rpc_cookie_file(&path)?;
     Ok(ResolvedRpcAuth {
         token,
@@ -406,7 +447,11 @@ pub fn generate_rpc_cookie(data_dir: &Path) -> std::io::Result<String> {
 }
 
 /// Read and validate a trimmed non-empty RPC cookie/token from an explicit file path.
+///
+/// On Unix, rejects files with group or world permission bits set (`mode & 0o077 != 0`) so
+/// accidentally world-readable credential files fail closed rather than silently authenticating.
 pub fn read_rpc_cookie_file(path: &Path) -> Result<String, String> {
+    check_cookie_file_permissions(path)?;
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read RPC cookie {}: {e}", path.display()))?;
     validate_rpc_cookie_chars(&raw, &format!("RPC cookie file {}", path.display()))
@@ -550,38 +595,102 @@ pub fn start_rpc_with_addr(
     start_rpc_with_addr_and_token(ctx, bind_addr, data_dir, None)
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RpcConnReject {
     GlobalLimit,
+    PreAuthLimit,
     PerIpLimit,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct IpConnCounts {
+    total: usize,
+    preauth: usize,
 }
 
 #[derive(Debug)]
 struct RpcConnTracker {
     active: AtomicUsize,
-    per_ip: Mutex<HashMap<IpAddr, usize>>,
+    preauth: AtomicUsize,
+    preauth_non_loopback: AtomicUsize,
+    per_ip: Mutex<HashMap<IpAddr, IpConnCounts>>,
 }
 
 struct ConnSlotGuard {
     tracker: Arc<RpcConnTracker>,
     tracked_ip: Option<IpAddr>,
+    holding_preauth: bool,
+    holding_non_loopback_preauth: bool,
+    tracked_preauth_ip: Option<IpAddr>,
 }
 
-impl Drop for ConnSlotGuard {
-    fn drop(&mut self) {
-        if let Some(ip) = self.tracked_ip {
+impl ConnSlotGuard {
+    /// Release the pre-auth slot immediately after authentication succeeds while retaining
+    /// the global and per-IP connection slot until the request completes.
+    fn promote_authenticated(&mut self) {
+        if let Some(ip) = self.tracked_preauth_ip.take() {
             let mut map = self
                 .tracker
                 .per_ip
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(count) = map.get_mut(&ip) {
-                if *count <= 1 {
+            if let Some(entry) = map.get_mut(&ip) {
+                entry.preauth = entry.preauth.saturating_sub(1);
+                if entry.total == 0 && entry.preauth == 0 {
                     map.remove(&ip);
-                } else {
-                    *count -= 1;
                 }
             }
+        }
+        if self.holding_non_loopback_preauth {
+            self.holding_non_loopback_preauth = false;
+            self.tracker
+                .preauth_non_loopback
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        if self.holding_preauth {
+            self.holding_preauth = false;
+            self.tracker.preauth.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        let preauth_ip = self.tracked_preauth_ip.take();
+        let total_ip = self.tracked_ip.take();
+        if preauth_ip.is_some() || total_ip.is_some() {
+            let mut map = self
+                .tracker
+                .per_ip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ip) = preauth_ip {
+                if let Some(entry) = map.get_mut(&ip) {
+                    entry.preauth = entry.preauth.saturating_sub(1);
+                    if entry.total == 0 && entry.preauth == 0 {
+                        map.remove(&ip);
+                    }
+                }
+            }
+            if let Some(ip) = total_ip {
+                if let Some(entry) = map.get_mut(&ip) {
+                    entry.total = entry.total.saturating_sub(1);
+                    if entry.total == 0 && entry.preauth == 0 {
+                        map.remove(&ip);
+                    }
+                }
+            }
+        }
+        if self.holding_non_loopback_preauth {
+            self.holding_non_loopback_preauth = false;
+            self.tracker
+                .preauth_non_loopback
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        if self.holding_preauth {
+            self.holding_preauth = false;
+            self.tracker.preauth.fetch_sub(1, Ordering::AcqRel);
         }
         self.tracker.active.fetch_sub(1, Ordering::AcqRel);
     }
@@ -591,6 +700,8 @@ impl RpcConnTracker {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             active: AtomicUsize::new(0),
+            preauth: AtomicUsize::new(0),
+            preauth_non_loopback: AtomicUsize::new(0),
             per_ip: Mutex::new(HashMap::new()),
         })
     }
@@ -601,10 +712,20 @@ impl RpcConnTracker {
     }
 
     #[cfg(test)]
+    fn preauth_count(&self) -> usize {
+        self.preauth.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn preauth_non_loopback_count(&self) -> usize {
+        self.preauth_non_loopback.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn ip_count(&self, ip: IpAddr) -> usize {
         let canonical = ip.to_canonical();
         let map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&canonical).copied().unwrap_or(0)
+        map.get(&canonical).map(|c| c.total).unwrap_or(0)
     }
 
     fn try_acquire(
@@ -617,6 +738,9 @@ impl RpcConnTracker {
         let mut guard = ConnSlotGuard {
             tracker: Arc::clone(self),
             tracked_ip: None,
+            holding_preauth: false,
+            holding_non_loopback_preauth: false,
+            tracked_preauth_ip: None,
         };
         if prev >= max_total {
             return Err(RpcConnReject::GlobalLimit);
@@ -624,12 +748,79 @@ impl RpcConnTracker {
         let canonical = peer_ip.to_canonical();
         if !canonical.is_loopback() {
             let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = map.entry(canonical).or_insert(0);
-            if *entry >= max_per_ip {
+            let entry = map.entry(canonical).or_default();
+            if entry.total >= max_per_ip {
+                if entry.total == 0 && entry.preauth == 0 {
+                    map.remove(&canonical);
+                }
                 return Err(RpcConnReject::PerIpLimit);
             }
-            *entry += 1;
+            entry.total += 1;
             guard.tracked_ip = Some(canonical);
+        }
+        Ok(guard)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_acquire_preauth(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        max_total: usize,
+        max_per_ip: usize,
+        max_per_loopback_ip: usize,
+        max_preauth: usize,
+        max_preauth_non_loopback: usize,
+        max_preauth_per_ip: usize,
+    ) -> Result<ConnSlotGuard, RpcConnReject> {
+        let prev = self.active.fetch_add(1, Ordering::AcqRel);
+        let mut guard = ConnSlotGuard {
+            tracker: Arc::clone(self),
+            tracked_ip: None,
+            holding_preauth: false,
+            holding_non_loopback_preauth: false,
+            tracked_preauth_ip: None,
+        };
+        if prev >= max_total {
+            return Err(RpcConnReject::GlobalLimit);
+        }
+        let prev_preauth = self.preauth.fetch_add(1, Ordering::AcqRel);
+        guard.holding_preauth = true;
+        if prev_preauth >= max_preauth {
+            return Err(RpcConnReject::PreAuthLimit);
+        }
+        let canonical = peer_ip.to_canonical();
+        let is_loopback = canonical.is_loopback();
+        if !is_loopback {
+            let prev_non_loop = self.preauth_non_loopback.fetch_add(1, Ordering::AcqRel);
+            guard.holding_non_loopback_preauth = true;
+            if prev_non_loop >= max_preauth_non_loopback {
+                return Err(RpcConnReject::PreAuthLimit);
+            }
+        }
+        let ip_cap = if is_loopback {
+            max_per_loopback_ip
+        } else {
+            max_per_ip
+        };
+        let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(canonical).or_default();
+        if entry.total >= ip_cap {
+            if entry.total == 0 && entry.preauth == 0 {
+                map.remove(&canonical);
+            }
+            return Err(RpcConnReject::PerIpLimit);
+        }
+        if !is_loopback && entry.preauth >= max_preauth_per_ip {
+            if entry.total == 0 && entry.preauth == 0 {
+                map.remove(&canonical);
+            }
+            return Err(RpcConnReject::PreAuthLimit);
+        }
+        entry.total += 1;
+        guard.tracked_ip = Some(canonical);
+        if !is_loopback {
+            entry.preauth += 1;
+            guard.tracked_preauth_ip = Some(canonical);
         }
         Ok(guard)
     }
@@ -671,6 +862,9 @@ fn start_rpc_inner(
             "[rpc] listening on http://{local_addr} (static token auth; mirrored to {})",
             data_dir.join(RPC_COOKIE_FILENAME).display()
         );
+        eprintln!(
+            "[rpc] NOTE: static --rpc-token persists across node restarts (does not auto-rotate like ephemeral .cookie); rotate it periodically, keep its file mode 0600, and avoid exposing plaintext HTTP RPC on untrusted networks."
+        );
     } else {
         eprintln!(
             "[rpc] listening on http://{local_addr} (cookie auth: {})",
@@ -697,16 +891,19 @@ fn start_rpc_inner(
                         break;
                     }
                     let _ = stream.set_nodelay(true);
-                    let slot_guard = match tracker_for_loop.try_acquire(
+                    let slot_guard = match tracker_for_loop.try_acquire_preauth(
                         peer.ip(),
                         MAX_CONCURRENT_RPC_CONNS,
                         MAX_CONCURRENT_RPC_CONNS_PER_IP,
+                        MAX_CONCURRENT_RPC_CONNS_LOOPBACK,
+                        MAX_PREAUTH_RPC_CONNS,
+                        MAX_PREAUTH_RPC_CONNS_NON_LOOPBACK,
+                        MAX_PREAUTH_RPC_CONNS_PER_IP,
                     ) {
                         Ok(guard) => guard,
                         Err(reject) => {
-                            let mut s = stream;
-                            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
-                            let _ = write_conn_reject(&mut s, reject);
+                            // Never block the accept loop synchronously writing 503 to a stalled peer.
+                            write_conn_reject_best_effort(stream, reject);
                             continue;
                         }
                     };
@@ -716,11 +913,12 @@ fn start_rpc_inner(
                     let req_waiters = Arc::clone(&waiter_tracker);
                     let peer_ip = peer.ip();
                     if let Err(e) = thread::Builder::new().spawn(move || {
-                        let _slot_guard = slot_guard;
                         let _ = handle_http(
                             req_ctx,
                             stream,
                             peer_ip,
+                            local_addr,
+                            slot_guard,
                             &req_cookie,
                             &req_mine_lock,
                             &req_waiters,
@@ -871,28 +1069,109 @@ fn read_exact_with_deadline<R: Read>(
     Ok(())
 }
 
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "RPC response exceeds maximum size",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_rpc_response_bounded(
+    resp: &RpcResponse,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut writer = BoundedVecWriter::new(max_bytes);
+    match serde_json::to_writer(&mut writer, resp) {
+        Ok(()) => Ok(writer.buf),
+        Err(_) if writer.exceeded => Err("RPC response exceeds maximum size"),
+        Err(_) => Ok(b"{\"ok\":false}".to_vec()),
+    }
+}
+
+fn write_http_json_with_limit(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_header: Option<&str>,
+    resp: &RpcResponse,
+    max_bytes: usize,
+) -> std::io::Result<()> {
+    let (actual_status, actual_extra, body) = match serialize_rpc_response_bounded(resp, max_bytes) {
+        Ok(buf) => (status, extra_header.unwrap_or(""), buf),
+        Err(_) => {
+            let err_body = serde_json::to_vec(&RpcResponse {
+                ok: false,
+                result: None,
+                error: Some(format!(
+                    "RPC response exceeds maximum size ({max_bytes} bytes); narrow your query or use pagination"
+                )),
+            })
+            .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"RPC response too large\"}".to_vec());
+            ("500 Internal Server Error", "", err_body)
+        }
+    };
+    let header = format!(
+        "HTTP/1.1 {actual_status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{actual_extra}Connection: close\r\n\r\n",
+        body.len()
+    );
+    // Write headers and JSON payload sequentially to avoid double-copying large responses.
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()
+}
+
 fn write_http_json(
     stream: &mut TcpStream,
     status: &str,
     extra_header: Option<&str>,
     resp: &RpcResponse,
 ) -> std::io::Result<()> {
-    let json = serde_json::to_string(resp).unwrap_or_else(|_| "{\"ok\":false}".into());
-    let extra = extra_header.unwrap_or("");
-    let http = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{}",
-        json.len(),
-        json
-    );
-    stream.write_all(http.as_bytes())?;
-    stream.flush()
+    write_http_json_with_limit(
+        stream,
+        status,
+        extra_header,
+        resp,
+        MAX_RPC_SERVER_RESPONSE_BYTES,
+    )
+}
+
+fn conn_reject_message(reject: RpcConnReject) -> &'static str {
+    match reject {
+        RpcConnReject::GlobalLimit => "too many concurrent RPC connections",
+        RpcConnReject::PreAuthLimit => {
+            "too many concurrent RPC connections (unauthenticated limit reached)"
+        }
+        RpcConnReject::PerIpLimit => "too many concurrent RPC connections from this IP",
+    }
 }
 
 fn write_conn_reject(stream: &mut TcpStream, reject: RpcConnReject) -> std::io::Result<()> {
-    let msg = match reject {
-        RpcConnReject::GlobalLimit => "too many concurrent RPC connections",
-        RpcConnReject::PerIpLimit => "too many concurrent RPC connections from this IP",
-    };
     write_http_json(
         stream,
         "503 Service Unavailable",
@@ -900,9 +1179,28 @@ fn write_conn_reject(stream: &mut TcpStream, reject: RpcConnReject) -> std::io::
         &RpcResponse {
             ok: false,
             result: None,
-            error: Some(msg.into()),
+            error: Some(conn_reject_message(reject).into()),
         },
     )
+}
+
+/// Best-effort non-blocking 503 rejection used directly on the accept loop thread so a stalled
+/// or zero-window peer can never block new incoming connections.
+fn write_conn_reject_best_effort(mut stream: TcpStream, reject: RpcConnReject) {
+    let _ = stream.set_nonblocking(true);
+    let body = serde_json::to_string(&RpcResponse {
+        ok: false,
+        result: None,
+        error: Some(conn_reject_message(reject).into()),
+    })
+    .unwrap_or_else(|_| "{\"ok\":false}".into());
+    let http = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write(http.as_bytes());
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn try_acquire_wait_tip_slot(
@@ -912,29 +1210,157 @@ fn try_acquire_wait_tip_slot(
     waiters.try_acquire(peer_ip, MAX_WAIT_TIP_WAITERS, MAX_WAIT_TIP_WAITERS_PER_IP)
 }
 
+fn is_json_content_type(val: &str) -> bool {
+    let media_type = val.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+fn is_valid_host_header(host: &str, local_addr: SocketAddr) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || !(0x21..0x7f).contains(&b))
+    {
+        return false;
+    }
+    let (host_part, port_opt): (&str, Option<u16>) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let ipv6_str = &rest[..end];
+        if ipv6_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            match p_str.parse::<u16>() {
+                Ok(p) if p > 0 => Some(p),
+                _ => return false,
+            }
+        } else {
+            return false;
+        };
+        (ipv6_str, port)
+    } else {
+        match trimmed.matches(':').count() {
+            0 => (trimmed, None),
+            1 => {
+                let (h, p_str) = trimmed.split_once(':').unwrap();
+                match p_str.parse::<u16>() {
+                    Ok(p) if p > 0 => (h, Some(p)),
+                    _ => return false,
+                }
+            }
+            _ => {
+                if trimmed.parse::<std::net::Ipv6Addr>().is_err() {
+                    return false;
+                }
+                (trimmed, None)
+            }
+        }
+    };
+
+    if let Some(port) = port_opt {
+        if port != local_addr.port() {
+            return false;
+        }
+    }
+
+    let bound_ip = local_addr.ip().to_canonical();
+    if bound_ip.is_loopback() {
+        if host_part.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        host_part
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    } else if bound_ip.is_unspecified() {
+        if host_part.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        host_part.parse::<IpAddr>().is_ok()
+    } else {
+        host_part
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical() == bound_ip)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_http(
     ctx: Arc<NodeContext>,
     mut stream: TcpStream,
     peer_ip: IpAddr,
+    local_addr: SocketAddr,
+    mut slot_guard: ConnSlotGuard,
     expected_cookie: &str,
     mine_lock: &std::sync::Mutex<()>,
     waiters: &Arc<RpcConnTracker>,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(RPC_READ_TIMEOUT))?;
+    // Enforce tighter pre-auth read timeout while reading headers so unauthenticated peers
+    // cannot hold pre-auth slots for the full request timeout.
+    stream.set_read_timeout(Some(RPC_PREAUTH_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT))?;
-    let deadline = Instant::now() + RPC_REQUEST_DEADLINE;
+    let now = Instant::now();
+    let deadline = now + RPC_REQUEST_DEADLINE;
+    let preauth_deadline = (now + RPC_PREAUTH_READ_TIMEOUT).min(deadline);
     let mut reader = BufReader::new(stream.try_clone()?);
 
-    let parsed = parse_http_headers(&mut reader, deadline);
-    let (header_cookie, auth_header, content_len) = match parsed {
+    let parsed = match parse_http_headers(&mut reader, preauth_deadline) {
         Ok(v) => v,
         Err(err) => return write_http_parse_error(&mut stream, err),
     };
 
+    // Browser CSRF & DNS-rebinding defenses: reject Origin, cross-site Sec-Fetch-Site, and
+    // mismatched/non-local Host headers before reading any request body.
+    if parsed.origin.is_some() {
+        return write_http_json(
+            &mut stream,
+            "403 Forbidden",
+            None,
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some("forbidden: Origin header is not permitted on RPC requests".into()),
+            },
+        );
+    }
+    if parsed.sec_fetch_site.as_deref().is_some_and(|v| {
+        v.eq_ignore_ascii_case("cross-site") || v.eq_ignore_ascii_case("same-site")
+    }) {
+        return write_http_json(
+            &mut stream,
+            "403 Forbidden",
+            None,
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some("forbidden: cross-site browser requests are not permitted".into()),
+            },
+        );
+    }
+    if let Some(ref host) = parsed.host {
+        if !is_valid_host_header(host, local_addr) {
+            return write_http_json(
+                &mut stream,
+                "403 Forbidden",
+                None,
+                &RpcResponse {
+                    ok: false,
+                    result: None,
+                    error: Some("forbidden: invalid Host header".into()),
+                },
+            );
+        }
+    }
+
     if !verify_auth(
         expected_cookie,
-        header_cookie.as_deref(),
-        auth_header.as_deref(),
+        parsed.header_cookie.as_deref(),
+        parsed.auth_header.as_deref(),
     ) {
         return write_http_json(
             &mut stream,
@@ -948,8 +1374,32 @@ fn handle_http(
         );
     }
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
+    if !parsed
+        .content_type
+        .as_deref()
+        .is_some_and(is_json_content_type)
+    {
+        return write_http_json(
+            &mut stream,
+            "415 Unsupported Media Type",
+            None,
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some(
+                    "unsupported media type: Content-Type must be application/json".into(),
+                ),
+            },
+        );
+    }
+
+    // Authentication and header checks succeeded: release the pre-auth slot immediately and
+    // widen the socket read timeout for large authenticated bodies (e.g., 1 MB `submit_block`).
+    slot_guard.promote_authenticated();
+    stream.set_read_timeout(Some(RPC_READ_TIMEOUT))?;
+
+    let mut body = vec![0u8; parsed.content_length];
+    if parsed.content_length > 0 {
         if let Err(err) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
             return write_http_parse_error(&mut stream, err);
         }
@@ -1029,10 +1479,20 @@ fn write_http_parse_error(stream: &mut TcpStream, err: HttpParseError) -> std::i
     }
 }
 
+struct ParsedHttpHeaders {
+    header_cookie: Option<String>,
+    auth_header: Option<String>,
+    content_length: usize,
+    content_type: Option<String>,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+}
+
 fn parse_http_headers<R: BufRead>(
     reader: &mut R,
     deadline: Instant,
-) -> Result<(Option<String>, Option<String>, usize), HttpParseError> {
+) -> Result<ParsedHttpHeaders, HttpParseError> {
     let request_line = read_line_bounded(reader, MAX_RPC_HEADER_LINE_LEN, deadline)?;
     if request_line.is_empty() || !request_line.ends_with('\n') {
         return Err(HttpParseError::BadRequest(
@@ -1059,6 +1519,10 @@ fn parse_http_headers<R: BufRead>(
     let mut content_length: Option<usize> = None;
     let mut header_cookie: Option<String> = None;
     let mut auth_header: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
 
     for i in 0..=MAX_RPC_HEADER_LINES {
         let line = read_line_bounded(reader, MAX_RPC_HEADER_LINE_LEN, deadline)?;
@@ -1100,10 +1564,40 @@ fn parse_http_headers<R: BufRead>(
             header_cookie = Some(val.to_string());
         } else if key.eq_ignore_ascii_case("authorization") {
             auth_header = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(HttpParseError::BadRequest("duplicate Content-Type header"));
+            }
+            content_type = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                return Err(HttpParseError::BadRequest("duplicate Host header"));
+            }
+            host = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("origin") {
+            if origin.is_some() {
+                return Err(HttpParseError::BadRequest("duplicate Origin header"));
+            }
+            origin = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+            if sec_fetch_site.is_some() {
+                return Err(HttpParseError::BadRequest(
+                    "duplicate Sec-Fetch-Site header",
+                ));
+            }
+            sec_fetch_site = Some(val.to_string());
         }
     }
 
-    Ok((header_cookie, auth_header, content_length.unwrap_or(0)))
+    Ok(ParsedHttpHeaders {
+        header_cookie,
+        auth_header,
+        content_length: content_length.unwrap_or(0),
+        content_type,
+        host,
+        origin,
+        sec_fetch_site,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,7 +1624,11 @@ fn err_resp(msg: impl Into<String>) -> RpcResponse {
 /// and return paginated transactions touching any of the supplied address hashes.
 ///
 /// Compared to a genesis-forward replay, reverse scanning:
-/// - Terminates early once `offset + limit` matching transactions are collected (O(matched), not O(chain)).
+/// - Terminates early once `offset + limit` matching transactions are observed, while streaming
+///   skipped entries (`< offset`) without allocating `AddressHistoryEntry` structs so memory
+///   stays strictly O(`limit`) instead of O(`offset + limit`).
+/// - Enforces the caller's request `deadline` on every batch so deep scans fail cleanly with a
+///   timeout error rather than running unboundedly.
 /// - Resolves spent inputs accurately on pruned nodes for all unpruned blocks via `BlockUndo`
 ///   (never misreporting Sent txs spending pre-prune UTXOs as `"received"`).
 /// - Uses zero global UTXO RAM map and checks `tip_hash` consistency against mid-scan reorgs.
@@ -1140,19 +1638,31 @@ fn build_address_history(
     include_mempool: bool,
     limit: usize,
     offset: usize,
+    deadline: Instant,
 ) -> Result<Vec<AddressHistoryEntry>, String> {
     if addr_hashes.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    if Instant::now() > deadline {
+        return Err("address_history request timed out".into());
+    }
 
     let wanted: HashSet<Hash32> = addr_hashes.iter().copied().collect();
-    let target_len = offset.saturating_add(limit);
+    let mut page: Vec<AddressHistoryEntry> = Vec::with_capacity(limit.min(64));
+    let mut mempool_match_count: usize = 0;
 
-    // 1. Collect matching unconfirmed mempool entries first (always sorted to the top).
-    let mut mempool_entries: Vec<AddressHistoryEntry> = Vec::new();
+    // 1. Collect matching unconfirmed mempool entries first (always sorted to the top by txid).
+    //    Only matching entries are cloned from `ChainState`, and only `[offset, offset + limit)`
+    //    are expanded into full `AddressHistoryEntry` structs.
     if include_mempool {
-        let mem_snapshot = ctx.chain.lock().unwrap().mempool_entries();
-        for mem in mem_snapshot {
+        let mut mem_snapshot = ctx.chain.lock().unwrap().mempool_entries_matching(&wanted);
+        if Instant::now() > deadline {
+            return Err("address_history request timed out".into());
+        }
+        mem_snapshot.sort_by_key(|m| m.tx.txid());
+        mempool_match_count = mem_snapshot.len();
+
+        for mem in mem_snapshot.into_iter().skip(offset).take(limit) {
             let tx = &mem.tx;
             let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
             let mut input_total: u64 = 0;
@@ -1217,7 +1727,7 @@ fn build_address_history(
                 } else {
                     input_total.saturating_sub(output_total)
                 };
-                mempool_entries.push(AddressHistoryEntry {
+                page.push(AddressHistoryEntry {
                     txid: hex::encode(tx.txid()),
                     direction: direction.to_string(),
                     amount,
@@ -1233,22 +1743,26 @@ fn build_address_history(
                 });
             }
         }
-        mempool_entries.sort_by(|a, b| a.txid.cmp(&b.txid));
     }
 
-    if mempool_entries.len() >= target_len {
-        return Ok(mempool_entries
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect());
+    if page.len() >= limit {
+        return Ok(page);
     }
+
+    let remaining_needed = limit - page.len();
+    let confirmed_offset = offset.saturating_sub(mempool_match_count);
 
     // 2. Scan confirmed blocks newest-to-oldest using BlockUndo prevouts, verifying tip_hash
     // consistency across lock batches (retry up to 2 times if a reorg occurred mid-scan).
-    let mut confirmed_entries: Vec<AddressHistoryEntry> = Vec::new();
+    // Entries below `confirmed_offset` are counted and skipped without allocating structs.
+    let mut confirmed_page: Vec<AddressHistoryEntry> = Vec::with_capacity(remaining_needed.min(64));
     for _attempt in 0..3 {
-        confirmed_entries.clear();
+        if Instant::now() > deadline {
+            return Err("address_history request timed out".into());
+        }
+        confirmed_page.clear();
+        let mut skipped: usize = 0;
+
         let (tip, tip_hash, min_h) = {
             let c = ctx.chain.lock().unwrap();
             (c.height(), c.tip_hash(), c.pruned_below_height())
@@ -1259,6 +1773,9 @@ fn build_address_history(
         loop {
             if ctx.is_shutdown() {
                 return Err("node is shutting down".into());
+            }
+            if Instant::now() > deadline {
+                return Err("address_history request timed out".into());
             }
             let cur_low = cur_high
                 .saturating_sub(ADDRESS_HISTORY_LOCK_BATCH - 1)
@@ -1293,6 +1810,22 @@ fn build_address_history(
             for (height, block, prevouts) in batch {
                 for tx in block.transactions.iter().rev() {
                     let coinbase = tx.is_coinbase();
+                    let touches_output = tx.outputs.iter().any(|o| wanted.contains(&o.addr_hash));
+                    let touches_input = !coinbase
+                        && tx.inputs.iter().any(|op| {
+                            prevouts
+                                .get(op)
+                                .is_some_and(|prev| wanted.contains(&prev.addr_hash))
+                        });
+                    if !touches_output && !touches_input {
+                        continue;
+                    }
+                    // Skip entries below `confirmed_offset` in O(1) memory without formatting.
+                    if skipped < confirmed_offset {
+                        skipped += 1;
+                        continue;
+                    }
+
                     let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
                     let mut input_total: u64 = 0;
                     let mut all_inputs_resolved = true;
@@ -1334,68 +1867,54 @@ fn build_address_history(
                     let wallet_out_sum: u64 = wallet_outputs.iter().map(|o| o.amount).sum();
 
                     let direction = if coinbase {
-                        if wallet_outputs.is_empty() {
-                            None
-                        } else {
-                            Some("mined")
-                        }
+                        "mined"
                     } else if !wallet_inputs.is_empty() {
                         if external_outputs.is_empty() {
-                            Some("self")
+                            "self"
                         } else {
-                            Some("sent")
+                            "sent"
                         }
-                    } else if !wallet_outputs.is_empty() {
-                        Some("received")
                     } else {
-                        None
+                        "received"
                     };
 
-                    if let Some(direction) = direction {
-                        let amount: i64 = match direction {
-                            "mined" | "received" => {
-                                i64::try_from(wallet_out_sum).unwrap_or(i64::MAX)
-                            }
-                            _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
-                                .clamp(i64::MIN as i128, i64::MAX as i128)
-                                as i64,
-                        };
-                        let fee = if coinbase || !all_inputs_resolved {
-                            0
-                        } else {
-                            input_total.saturating_sub(output_total)
-                        };
-                        let idx = mempool_entries.len() + confirmed_entries.len();
-                        let raw_hex = if idx >= offset {
-                            hex::encode(tx.to_bytes())
-                        } else {
-                            String::new()
-                        };
-                        confirmed_entries.push(AddressHistoryEntry {
-                            txid: hex::encode(tx.txid()),
-                            direction: direction.to_string(),
-                            amount,
-                            fee,
-                            block_height: Some(height),
-                            timestamp: Some(block.header.timestamp),
-                            confirmations: tip.saturating_sub(height).saturating_add(1),
-                            coinbase,
-                            wallet_outputs,
-                            wallet_inputs,
-                            external_outputs,
-                            raw_hex,
-                        });
-                        if mempool_entries.len() + confirmed_entries.len() >= target_len {
-                            break;
+                    let amount: i64 = match direction {
+                        "mined" | "received" => {
+                            i64::try_from(wallet_out_sum).unwrap_or(i64::MAX)
                         }
+                        _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
+                            .clamp(i64::MIN as i128, i64::MAX as i128)
+                            as i64,
+                    };
+                    let fee = if coinbase || !all_inputs_resolved {
+                        0
+                    } else {
+                        input_total.saturating_sub(output_total)
+                    };
+                    confirmed_page.push(AddressHistoryEntry {
+                        txid: hex::encode(tx.txid()),
+                        direction: direction.to_string(),
+                        amount,
+                        fee,
+                        block_height: Some(height),
+                        timestamp: Some(block.header.timestamp),
+                        confirmations: tip.saturating_sub(height).saturating_add(1),
+                        coinbase,
+                        wallet_outputs,
+                        wallet_inputs,
+                        external_outputs,
+                        raw_hex: hex::encode(tx.to_bytes()),
+                    });
+                    if confirmed_page.len() >= remaining_needed {
+                        break;
                     }
                 }
-                if mempool_entries.len() + confirmed_entries.len() >= target_len {
+                if confirmed_page.len() >= remaining_needed {
                     break;
                 }
             }
 
-            if mempool_entries.len() + confirmed_entries.len() >= target_len || cur_low <= min_h {
+            if confirmed_page.len() >= remaining_needed || cur_low <= min_h {
                 break;
             }
             cur_high = cur_low - 1;
@@ -1406,12 +1925,8 @@ fn build_address_history(
         }
     }
 
-    mempool_entries.extend(confirmed_entries);
-    Ok(mempool_entries
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect())
+    page.extend(confirmed_page);
+    Ok(page)
 }
 
 fn parse_addr_hash_filter(params: &serde_json::Value) -> Result<Option<Vec<Hash32>>, String> {
@@ -1626,6 +2141,60 @@ fn wait_tip(ctx: &Arc<NodeContext>, params: &serde_json::Value, deadline: Instan
     ok_resp(value)
 }
 
+fn validate_rpc_peer_addr(raw: &str) -> Result<&str, String> {
+    if raw
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || !(0x20..0x7f).contains(&b))
+    {
+        return Err("invalid peer address: control or non-ASCII characters not allowed".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid peer address: cannot be empty".into());
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || !(0x21..0x7f).contains(&b))
+    {
+        return Err("invalid peer address: must contain printable non-whitespace ASCII".into());
+    }
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return Err("invalid peer address: unterminated IPv6 bracket".into());
+        };
+        let Some(port_s) = after.strip_prefix(':') else {
+            return Err("invalid peer address: missing :port".into());
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid peer address: malformed IPv6 literal".into());
+        }
+        (ipv6, port_s)
+    } else {
+        let Some((h, port_s)) = trimmed.rsplit_once(':') else {
+            return Err("invalid peer address: expected host:port".into());
+        };
+        if h.contains(':') {
+            return Err("invalid peer address: bracket IPv6 addresses as [addr]:port".into());
+        }
+        (h, port_s)
+    };
+    if host.is_empty() {
+        return Err("invalid peer address: empty host".into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid peer port: {port_str:?}"))?;
+    if port == 0 {
+        return Err("invalid peer port: port 0 is not allowed".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_unspecified() {
+            return Err("invalid peer host: unspecified IP address".into());
+        }
+    }
+    Ok(trimmed)
+}
+
 fn dispatch_rpc(
     ctx: &Arc<NodeContext>,
     req: RpcRequest,
@@ -1678,12 +2247,15 @@ fn dispatch_rpc(
                 }
                 Err(e) => return err_resp(e),
             };
-            let c = ctx.chain.lock().unwrap();
-            let next_h = c.height() + 1;
-            let maturity = c.params.coinbase_maturity;
-            let utxos = match c.try_utxos_for_addresses(&filter) {
-                Ok(v) => v,
-                Err(e) => return err_resp(format!("failed to query UTXOs: {e}")),
+            let (next_h, maturity, utxos) = {
+                let c = ctx.chain.lock().unwrap();
+                let next_h = c.height() + 1;
+                let maturity = c.params.coinbase_maturity;
+                let utxos = match c.try_utxos_for_addresses(&filter) {
+                    Ok(v) => v,
+                    Err(e) => return err_resp(format!("failed to query UTXOs: {e}")),
+                };
+                (next_h, maturity, utxos)
             };
             let list: Vec<SpendableUtxo> = utxos
                 .into_iter()
@@ -1723,35 +2295,54 @@ fn dispatch_rpc(
             let offset = match req.params.get("offset") {
                 None | Some(serde_json::Value::Null) => 0usize,
                 Some(v) => match v.as_u64() {
-                    Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                    Some(n) if n <= MAX_ADDRESS_HISTORY_OFFSET as u64 => n as usize,
+                    Some(n) => {
+                        return err_resp(format!(
+                            "'offset' exceeds maximum ({n} > {MAX_ADDRESS_HISTORY_OFFSET})"
+                        ));
+                    }
                     None => return err_resp("'offset' must be a non-negative integer"),
                 },
             };
-            match build_address_history(ctx, &filter, include_mempool, limit, offset) {
+            match build_address_history(ctx, &filter, include_mempool, limit, offset, deadline) {
                 Ok(entries) => ok_resp(serde_json::to_value(entries).unwrap()),
                 Err(e) => err_resp(e),
             }
         }
 
         "mempool" => {
-            let c = ctx.chain.lock().unwrap();
-            let entries = c.mempool_entries();
-            let total_bytes = c.mempool_bytes();
-            let txs: Vec<serde_json::Value> = entries
-                .iter()
-                .map(|e| {
+            let offset = match req.params.get("offset") {
+                None | Some(serde_json::Value::Null) => 0usize,
+                Some(v) => match v.as_u64() {
+                    Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                    None => return err_resp("'offset' must be a non-negative integer"),
+                },
+            };
+            let limit = match req.params.get("limit") {
+                None | Some(serde_json::Value::Null) => DEFAULT_MEMPOOL_RPC_LIMIT,
+                Some(v) => match v.as_u64() {
+                    Some(0) => return err_resp("'limit' must be at least 1"),
+                    Some(n) => n.min(MAX_MEMPOOL_RPC_LIMIT as u64) as usize,
+                    None => return err_resp("'limit' must be a positive integer"),
+                },
+            };
+            let (total_count, total_bytes, summaries) =
+                ctx.chain.lock().unwrap().mempool_summaries(offset, limit);
+            let txs: Vec<serde_json::Value> = summaries
+                .into_iter()
+                .map(|s| {
                     serde_json::json!({
-                        "txid": hex::encode(e.tx.txid()),
-                        "fee": e.fee,
-                        "bytes": e.size,
-                        "fee_per_byte": (e.fee as f64) / (e.size.max(1) as f64),
-                        "inputs": e.tx.inputs.len(),
-                        "outputs": e.tx.outputs.len(),
+                        "txid": hex::encode(s.txid),
+                        "fee": s.fee,
+                        "bytes": s.size,
+                        "fee_per_byte": (s.fee as f64) / (s.size.max(1) as f64),
+                        "inputs": s.inputs,
+                        "outputs": s.outputs,
                     })
                 })
                 .collect();
             ok_resp(serde_json::json!({
-                "count": entries.len(),
+                "count": total_count,
                 "bytes": total_bytes,
                 "txs": txs,
             }))
@@ -1774,8 +2365,16 @@ fn dispatch_rpc(
                 Err(_) => return err_resp("txid must be 32 bytes (64 hex chars)"),
             };
 
-            let c = ctx.chain.lock().unwrap();
-            match c.get_tx(&txid) {
+            let (tx_opt, double_spend_detected, txindex_enabled) = {
+                let c = ctx.chain.lock().unwrap();
+                let res = c.get_tx(&txid);
+                let ds = res
+                    .as_ref()
+                    .is_some_and(|r| r.in_mempool && c.has_dsproof_for_tx(&txid));
+                let txindex = c.txindex_enabled();
+                (res, ds, txindex)
+            };
+            match tx_opt {
                 Some(res) => {
                     let raw = res.tx.to_bytes();
                     let fee_per_byte = res.fee.map(|f| (f as f64) / (res.bytes.max(1) as f64));
@@ -1795,14 +2394,14 @@ fn dispatch_rpc(
                         "bytes": res.bytes,
                         "fee": res.fee,
                         "fee_per_byte": fee_per_byte,
-                        "double_spend_detected": res.in_mempool && c.has_dsproof_for_tx(&txid),
+                        "double_spend_detected": double_spend_detected,
                         "inputs": inputs,
                         "outputs": outputs,
                         "raw_hex": hex::encode(raw),
                     }))
                 }
                 None => {
-                    if !c.txindex_enabled() {
+                    if !txindex_enabled {
                         err_resp(
                             "transaction not found in mempool; start the node with --txindex to look up confirmed transactions",
                         )
@@ -1830,11 +2429,14 @@ fn dispatch_rpc(
                 },
             };
 
-            let c = ctx.chain.lock().unwrap();
-            let tip_height = c.height();
-            let start_height =
-                from_height.unwrap_or_else(|| tip_height.saturating_sub(count as u64 - 1));
-            let items = c.headers_range(start_height, count);
+            let (tip_height, items) = {
+                let c = ctx.chain.lock().unwrap();
+                let tip_height = c.height();
+                let start_height =
+                    from_height.unwrap_or_else(|| tip_height.saturating_sub(count as u64 - 1));
+                let items = c.headers_range(start_height, count);
+                (tip_height, items)
+            };
             let headers: Vec<serde_json::Value> = items
                 .into_iter()
                 .map(|(height, header, tx_count, bytes)| {
@@ -1882,38 +2484,59 @@ fn dispatch_rpc(
                 },
             };
 
-            let c = ctx.chain.lock().unwrap();
-            let (block, resolved_height) = if let Some(h) = height_param {
-                match c.get_block_by_height(h) {
-                    Some(b) => (b, Some(h)),
-                    None => {
-                        if h < c.pruned_below_height() && c.get_header_by_height(h).is_some() {
-                            return err_resp(format!(
-                                "block at height {h} has been pruned (pruned_below_height={})",
-                                c.pruned_below_height()
-                            ));
-                        }
-                        return err_resp(format!("block not found at height {h}"));
+            let hash_decoded: Option<Hash32> = if height_param.is_none() {
+                if let Some(hhex) = hash_param {
+                    let raw = match hex::decode(hhex) {
+                        Ok(b) => b,
+                        Err(e) => return err_resp(format!("bad block hash hex: {e}")),
+                    };
+                    match raw.try_into() {
+                        Ok(a) => Some(a),
+                        Err(_) => return err_resp("block hash must be 32 bytes (64 hex chars)"),
                     }
-                }
-            } else if let Some(hhex) = hash_param {
-                let raw = match hex::decode(hhex) {
-                    Ok(b) => b,
-                    Err(e) => return err_resp(format!("bad block hash hex: {e}")),
-                };
-                let hash: Hash32 = match raw.try_into() {
-                    Ok(a) => a,
-                    Err(_) => return err_resp("block hash must be 32 bytes (64 hex chars)"),
-                };
-                match c.get_block(&hash) {
-                    Some(b) => {
-                        let bh = b.transactions.first().and_then(|t| t.coinbase_height);
-                        (b, bh)
-                    }
-                    None => return err_resp(format!("block not found for hash {hhex}")),
+                } else {
+                    return err_resp("provide either 'height' or 'hash'");
                 }
             } else {
-                return err_resp("provide either 'height' or 'hash'");
+                None
+            };
+
+            let (block, resolved_height, prevouts) = {
+                let c = ctx.chain.lock().unwrap();
+                let (block, resolved_height) = if let Some(h) = height_param {
+                    match c.get_block_by_height(h) {
+                        Some(b) => (b, Some(h)),
+                        None => {
+                            if h < c.pruned_below_height() && c.get_header_by_height(h).is_some() {
+                                return err_resp(format!(
+                                    "block at height {h} has been pruned (pruned_below_height={})",
+                                    c.pruned_below_height()
+                                ));
+                            }
+                            return err_resp(format!("block not found at height {h}"));
+                        }
+                    }
+                } else {
+                    let hash = hash_decoded.unwrap();
+                    match c.get_block(&hash) {
+                        Some(b) => {
+                            let bh = b.transactions.first().and_then(|t| t.coinbase_height);
+                            (b, bh)
+                        }
+                        None => {
+                            return err_resp(format!(
+                                "block not found for hash {}",
+                                hash_param.unwrap_or("")
+                            ));
+                        }
+                    }
+                };
+                let prevouts = if verbose {
+                    Some(c.resolve_block_prevouts(&block))
+                } else {
+                    None
+                };
+                (block, resolved_height, prevouts)
             };
 
             let raw = block.to_bytes();
@@ -1935,8 +2558,7 @@ fn dispatch_rpc(
                 "txids": txids,
                 "raw_hex": hex::encode(&raw),
             });
-            if verbose {
-                let prevouts = c.resolve_block_prevouts(&block);
+            if let Some(prevouts) = prevouts {
                 let txs: Vec<serde_json::Value> = block
                     .transactions
                     .iter()
@@ -2256,9 +2878,13 @@ fn dispatch_rpc(
             let Some(peer_addr) = peer else {
                 return err_resp("missing 'peer' address");
             };
-            match ctx.add_peer(peer_addr) {
+            let valid_peer = match validate_rpc_peer_addr(peer_addr) {
+                Ok(p) => p,
+                Err(e) => return err_resp(e),
+            };
+            match ctx.add_peer(valid_peer) {
                 Ok(()) => ok_resp(serde_json::json!({
-                    "peer": peer_addr.trim(),
+                    "peer": valid_peer,
                     "added": true,
                 })),
                 Err(e) => err_resp(e),
@@ -3225,7 +3851,7 @@ mod tests {
         let basic = encode_base64(format!("__cookie__:{cookie}").as_bytes());
         let body = r#"{"method":"ban_list","params":{}}"#;
         let req = format!(
-            "POST / HTTP/1.1\r\nHost: {addr_str}\r\nAuthorization: Basic {basic}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: {addr_str}\r\nContent-Type: application/json\r\nAuthorization: Basic {basic}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let mut s = TcpStream::connect(addr).unwrap();
@@ -3960,6 +4586,11 @@ mod tests {
 
         let bad_file = dir.join("bad.token");
         fs::write(&bad_file, "abc\r\nX-Injected: 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(read_rpc_cookie_file(&bad_file).is_err());
         assert!(resolve_rpc_client_auth(Some("abc\r\nX-Injected: 1"), None, &dir).is_err());
         assert_eq!(
@@ -4199,7 +4830,7 @@ mod tests {
 
         // Subsequent authenticated `info` request must succeed with 200 OK (no 503 slot exhaustion).
         let auth_req = format!(
-            "POST / HTTP/1.1\r\nHost: {addr_str}\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: {addr_str}\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let mut s = TcpStream::connect(addr).unwrap();
@@ -4278,18 +4909,21 @@ mod tests {
         let (addr, cookie, tracker) =
             start_rpc_inner(Arc::clone(&ctx), "127.0.0.1:0", &dir, None).unwrap();
 
+        // Unauthenticated connections are capped at MAX_PREAUTH_RPC_CONNS so floods cannot
+        // exhaust all MAX_CONCURRENT_RPC_CONNS slots.
         let mut held = Vec::new();
-        for _ in 0..MAX_CONCURRENT_RPC_CONNS {
+        for _ in 0..MAX_PREAUTH_RPC_CONNS {
             held.push(TcpStream::connect(addr).unwrap());
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while tracker.active_count() < MAX_CONCURRENT_RPC_CONNS && Instant::now() < deadline {
+        while tracker.preauth_count() < MAX_PREAUTH_RPC_CONNS && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS);
+        assert_eq!(tracker.preauth_count(), MAX_PREAUTH_RPC_CONNS);
+        assert_eq!(tracker.active_count(), MAX_PREAUTH_RPC_CONNS);
 
         let mut refused = 0usize;
-        for _ in 0..(200 - MAX_CONCURRENT_RPC_CONNS) {
+        for _ in 0..(200 - MAX_PREAUTH_RPC_CONNS) {
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut resp = String::new();
@@ -4304,15 +4938,16 @@ mod tests {
             );
             refused += 1;
         }
-        assert_eq!(refused, 200 - MAX_CONCURRENT_RPC_CONNS);
-        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS);
+        assert_eq!(refused, 200 - MAX_PREAUTH_RPC_CONNS);
+        assert_eq!(tracker.active_count(), MAX_PREAUTH_RPC_CONNS);
 
         drop(held);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while tracker.active_count() != 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.preauth_count(), 0);
 
         let info = call_rpc(
             &addr.to_string(),
@@ -4818,5 +5453,482 @@ mod tests {
                 .expect("localhost resolving to non-loopback must still warn");
         assert!(rewritten_localhost.contains("requested loopback bind localhost:28332"));
         assert!(rewritten_localhost.contains("non-loopback address 192.168.11.42:28332"));
+    }
+
+    #[test]
+    fn audit_m5_address_history_offset_cap_deadline_and_streaming() {
+        let dir = temp_dir("audit_m5_history");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = crate::pow::RandomXEngine::new();
+        let alice_hash = [0x21u8; 32];
+        let alice_hex = hex::encode(alice_hash);
+        for _ in 0..4 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+
+        // Offset strictly above MAX_ADDRESS_HISTORY_OFFSET is rejected with invalid-params error.
+        let over_err = call_rpc(
+            &addr_str,
+            "address_history",
+            serde_json::json!({
+                "addr_hashes": [&alice_hex],
+                "offset": MAX_ADDRESS_HISTORY_OFFSET + 1,
+            }),
+            Some(&cookie),
+        )
+        .unwrap_err();
+        assert!(
+            over_err.contains("exceeds maximum"),
+            "expected offset cap error, got: {over_err}"
+        );
+
+        // Offset == MAX_ADDRESS_HISTORY_OFFSET is accepted and returns empty cleanly.
+        let at_cap: Vec<AddressHistoryEntry> = serde_json::from_value(
+            call_rpc(
+                &addr_str,
+                "address_history",
+                serde_json::json!({
+                    "addr_hashes": [&alice_hex],
+                    "offset": MAX_ADDRESS_HISTORY_OFFSET,
+                }),
+                Some(&cookie),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(at_cap.is_empty());
+
+        // Expired deadline fails immediately with a clear timeout error.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let timeout_err =
+            build_address_history(&ctx, &[alice_hash], true, 10, 0, expired).unwrap_err();
+        assert!(
+            timeout_err.contains("timed out"),
+            "expected timeout error, got: {timeout_err}"
+        );
+
+        // Streaming skip returns exact slice [offset, offset + limit).
+        let slice = build_address_history(
+            &ctx,
+            &[alice_hash],
+            true,
+            2,
+            1,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(slice.len(), 2);
+        assert_eq!(slice[0].block_height, Some(3));
+        assert_eq!(slice[1].block_height, Some(2));
+        assert!(!slice[0].raw_hex.is_empty());
+        assert!(!slice[1].raw_hex.is_empty());
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_m6_mempool_pagination_and_response_size_cap() {
+        let dir = temp_dir("audit_m6_mempool");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = crate::pow::RandomXEngine::new();
+        let mut alice = crate::wallet::Wallet::default();
+        let alice_rec = alice.new_address();
+        let alice_hash = alice_rec.addr_hash().unwrap();
+
+        for _ in 0..5 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+        let mut txids = Vec::new();
+        for (i, u) in utxos.iter().take(3).enumerate() {
+            let fee = 100_000 + (i as u64) * 50_000;
+            let tx = alice
+                .build_and_sign_tx(std::slice::from_ref(u), [0x88; 32], 10_000_000, fee)
+                .unwrap();
+            txids.push(hex::encode(tx.txid()));
+            chain.add_to_mempool(tx).unwrap();
+        }
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+
+        // Unpaginated default returns all 3 entries with accurate count & bytes.
+        let full = call_rpc(&addr_str, "mempool", serde_json::json!({}), Some(&cookie)).unwrap();
+        assert_eq!(full["count"], 3);
+        let full_txs = full["txs"].as_array().unwrap();
+        assert_eq!(full_txs.len(), 3);
+
+        // Paginated slices reconstruct full ordered list while keeping total `count`/`bytes`.
+        let p0 = call_rpc(
+            &addr_str,
+            "mempool",
+            serde_json::json!({ "offset": 0, "limit": 2 }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(p0["count"], 3);
+        assert_eq!(p0["bytes"], full["bytes"]);
+        assert_eq!(p0["txs"].as_array().unwrap().len(), 2);
+
+        let p1 = call_rpc(
+            &addr_str,
+            "mempool",
+            serde_json::json!({ "offset": 2, "limit": 2 }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(p1["count"], 3);
+        assert_eq!(p1["txs"].as_array().unwrap().len(), 1);
+        assert_eq!(p0["txs"][0]["txid"], full_txs[0]["txid"]);
+        assert_eq!(p0["txs"][1]["txid"], full_txs[1]["txid"]);
+        assert_eq!(p1["txs"][0]["txid"], full_txs[2]["txid"]);
+
+        // Invalid pagination params rejected.
+        assert!(call_rpc(
+            &addr_str,
+            "mempool",
+            serde_json::json!({ "limit": 0 }),
+            Some(&cookie),
+        )
+        .is_err());
+        assert!(call_rpc(
+            &addr_str,
+            "mempool",
+            serde_json::json!({ "offset": -1 }),
+            Some(&cookie),
+        )
+        .is_err());
+
+        // Bounded response serializer rejects payloads exceeding max_bytes without double-copying.
+        let big = ok_resp(serde_json::json!({ "blob": "a".repeat(2048) }));
+        assert!(serialize_rpc_response_bounded(&big, 512).is_err());
+        let ok_small = serialize_rpc_response_bounded(&big, 4096).unwrap();
+        assert!(ok_small.len() > 2048 && ok_small.len() < 4096);
+
+        // write_http_json_with_limit emits a clean 500 JSON error when cap is exceeded.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let big_clone = RpcResponse {
+            ok: true,
+            result: Some(serde_json::json!({ "blob": "b".repeat(2048) })),
+            error: None,
+        };
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            write_http_json_with_limit(&mut s, "200 OK", None, &big_clone, 512).unwrap();
+        });
+        let mut client = TcpStream::connect(mock_addr).unwrap();
+        let mut raw_resp = String::new();
+        client.read_to_string(&mut raw_resp).unwrap();
+        srv.join().unwrap();
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "raw_resp={raw_resp}"
+        );
+        assert!(
+            raw_resp.contains("exceeds maximum size"),
+            "raw_resp={raw_resp}"
+        );
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_l8_csrf_origin_host_and_content_type_validation() {
+        // Unit test Host header validation across loopback, unspecified, and specific LAN binds.
+        let loop_v4: SocketAddr = "127.0.0.1:28332".parse().unwrap();
+        assert!(is_valid_host_header("127.0.0.1:28332", loop_v4));
+        assert!(is_valid_host_header("localhost:28332", loop_v4));
+        assert!(is_valid_host_header("localhost", loop_v4));
+        assert!(is_valid_host_header("[::1]:28332", loop_v4));
+        assert!(!is_valid_host_header("127.0.0.1:9999", loop_v4));
+        assert!(!is_valid_host_header("evil.example:28332", loop_v4));
+        assert!(!is_valid_host_header("192.168.1.10:28332", loop_v4));
+        assert!(!is_valid_host_header("x", loop_v4));
+        assert!(!is_valid_host_header("", loop_v4));
+
+        let unspec_v4: SocketAddr = "0.0.0.0:28332".parse().unwrap();
+        assert!(is_valid_host_header("192.168.1.10:28332", unspec_v4));
+        assert!(is_valid_host_header("localhost:28332", unspec_v4));
+        assert!(!is_valid_host_header("evil.example:28332", unspec_v4));
+
+        let lan_v4: SocketAddr = "192.168.1.10:28332".parse().unwrap();
+        assert!(is_valid_host_header("192.168.1.10:28332", lan_v4));
+        assert!(is_valid_host_header("192.168.1.10", lan_v4));
+        assert!(!is_valid_host_header("192.168.1.11:28332", lan_v4));
+        assert!(!is_valid_host_header("evil.example:28332", lan_v4));
+
+        // Live RPC server HTTP header checks.
+        let dir = temp_dir("audit_l8_csrf");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let body = r#"{"method":"ban_list","params":{}}"#;
+
+        let send = |raw: String| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // Missing Content-Type -> 415 Unsupported Media Type.
+        let resp_no_ct = send(format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(resp_no_ct.starts_with("HTTP/1.1 415"), "resp={resp_no_ct}");
+
+        // Simple CORS Content-Types -> 415.
+        for bad_ct in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=abc",
+            "application/json-evil",
+        ] {
+            let resp = send(format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {bad_ct}\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            assert!(
+                resp.starts_with("HTTP/1.1 415"),
+                "ct={bad_ct} got resp={resp}"
+            );
+        }
+
+        // Valid Content-Type with charset parameter (case-insensitive) -> 200 OK.
+        let resp_ok = send(format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: Application/JSON; charset=utf-8\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(resp_ok.starts_with("HTTP/1.1 200 OK"), "resp={resp_ok}");
+
+        // Any Origin header (cross-origin or null) -> 403 Forbidden.
+        for origin in ["https://evil.example", "http://127.0.0.1:8080", "null"] {
+            let resp = send(format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "origin={origin} got resp={resp}"
+            );
+        }
+
+        // Sec-Fetch-Site: cross-site / same-site -> 403 Forbidden.
+        for sfs in ["cross-site", "same-site"] {
+            let resp = send(format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: {sfs}\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            assert!(resp.starts_with("HTTP/1.1 403"), "sfs={sfs} got resp={resp}");
+        }
+
+        // DNS-rebinding Host header -> 403 Forbidden.
+        for bad_host in ["evil.attacker.com", "127.0.0.1:1", "x"] {
+            let resp = send(format!(
+                "POST / HTTP/1.1\r\nHost: {bad_host}\r\nContent-Type: application/json\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "host={bad_host} got resp={resp}"
+            );
+        }
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_l9_preauth_cap_promotion_and_loopback_bound() {
+        let tracker = RpcConnTracker::new();
+        let lan_a: IpAddr = "192.168.1.70".parse().unwrap();
+        let lan_b: IpAddr = "192.168.1.71".parse().unwrap();
+        let lan_c: IpAddr = "192.168.1.72".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let acquire = |ip: IpAddr| {
+            tracker.try_acquire_preauth(
+                ip,
+                MAX_CONCURRENT_RPC_CONNS,
+                MAX_CONCURRENT_RPC_CONNS_PER_IP,
+                MAX_CONCURRENT_RPC_CONNS_LOOPBACK,
+                MAX_PREAUTH_RPC_CONNS,
+                MAX_PREAUTH_RPC_CONNS_NON_LOOPBACK,
+                MAX_PREAUTH_RPC_CONNS_PER_IP,
+            )
+        };
+
+        // Single non-loopback IP is capped at MAX_PREAUTH_RPC_CONNS_PER_IP (8) pre-auth slots.
+        let mut a_preauth = Vec::new();
+        for _ in 0..MAX_PREAUTH_RPC_CONNS_PER_IP {
+            a_preauth.push(acquire(lan_a).expect("within per-IP preauth cap"));
+        }
+        assert_eq!(acquire(lan_a).err(), Some(RpcConnReject::PreAuthLimit));
+
+        // Second non-loopback IP fills the remaining non-loopback pre-auth cap (16).
+        let mut b_preauth = Vec::new();
+        for _ in 0..(MAX_PREAUTH_RPC_CONNS_NON_LOOPBACK - MAX_PREAUTH_RPC_CONNS_PER_IP) {
+            b_preauth.push(acquire(lan_b).expect("within non-loopback preauth cap"));
+        }
+        assert_eq!(
+            tracker.preauth_non_loopback_count(),
+            MAX_PREAUTH_RPC_CONNS_NON_LOOPBACK
+        );
+        // Third non-loopback IP hits PreAuthLimit at 16, even while loopback STILL has headroom!
+        assert_eq!(acquire(lan_c).err(), Some(RpcConnReject::PreAuthLimit));
+        let loop_headroom = acquire(loopback)
+            .expect("loopback must still have preauth headroom under non-loopback flood");
+        drop(loop_headroom);
+
+        // Promoting an authenticated connection releases its pre-auth slot while keeping active slot!
+        a_preauth[0].promote_authenticated();
+        assert_eq!(
+            tracker.preauth_non_loopback_count(),
+            MAX_PREAUTH_RPC_CONNS_NON_LOOPBACK - 1
+        );
+        assert_eq!(
+            tracker.preauth_count(),
+            MAX_PREAUTH_RPC_CONNS_NON_LOOPBACK - 1
+        );
+        assert_eq!(tracker.active_count(), MAX_PREAUTH_RPC_CONNS_NON_LOOPBACK);
+        let c_slot = acquire(lan_c).expect("preauth slot freed by promote_authenticated");
+        drop(c_slot);
+        drop(a_preauth);
+        drop(b_preauth);
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.preauth_count(), 0);
+        assert_eq!(tracker.preauth_non_loopback_count(), 0);
+
+        // 32 simultaneous loopback pre-auth connections succeed, 33rd hits global PreAuthLimit.
+        let mut loop_preauth = Vec::new();
+        for _ in 0..MAX_PREAUTH_RPC_CONNS {
+            loop_preauth.push(acquire(loopback).expect("loopback within global preauth cap"));
+        }
+        assert_eq!(acquire(loopback).err(), Some(RpcConnReject::PreAuthLimit));
+        drop(loop_preauth);
+
+        // Loopback is bounded at MAX_CONCURRENT_RPC_CONNS_LOOPBACK (48), not unbounded up to 64.
+        let mut loop_auth = Vec::new();
+        for _ in 0..MAX_CONCURRENT_RPC_CONNS_LOOPBACK {
+            let mut g = acquire(loopback).expect("loopback within cap");
+            g.promote_authenticated();
+            loop_auth.push(g);
+        }
+        assert_eq!(tracker.preauth_count(), 0);
+        assert_eq!(tracker.active_count(), MAX_CONCURRENT_RPC_CONNS_LOOPBACK);
+        assert_eq!(acquire(loopback).err(), Some(RpcConnReject::PerIpLimit));
+        drop(loop_auth);
+        assert_eq!(tracker.active_count(), 0);
+    }
+
+    #[test]
+    fn audit_l10_add_peer_rejects_port_zero_and_invalid_targets() {
+        for bad in [
+            "",
+            "   ",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "peer.lan:0",
+            "0.0.0.0:28333",
+            "[::]:28333",
+            ":28333",
+            "peer.lan:99999",
+            "peer.lan:28333\r\n",
+            "::1:28333",
+        ] {
+            assert!(
+                validate_rpc_peer_addr(bad).is_err(),
+                "expected validate_rpc_peer_addr({bad:?}) to fail"
+            );
+        }
+        for good in [
+            "127.0.0.1:28333",
+            "192.168.1.50:28333",
+            "[::1]:28333",
+            "[fd00::1]:28333",
+            "node1.lan:28333",
+        ] {
+            assert_eq!(validate_rpc_peer_addr(good).unwrap(), good);
+        }
+
+        // End-to-end RPC add_peer rejects port 0 immediately.
+        let dir = temp_dir("audit_l10_add_peer");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let err = call_rpc(
+            &addr.to_string(),
+            "add_peer",
+            serde_json::json!({ "peer": "127.0.0.1:0" }),
+            Some(&cookie),
+        )
+        .unwrap_err();
+        assert!(err.contains("port 0"), "err={err}");
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_l11_rejects_permissive_cookie_and_token_files_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("audit_l11_cookie_perms");
+        let tok = "a".repeat(64);
+        let cookie_path = dir.join(RPC_COOKIE_FILENAME);
+        write_rpc_cookie_file(&cookie_path, &tok).unwrap();
+
+        // Mode 0600 and 0400 succeed.
+        assert_eq!(read_rpc_cookie(&dir).unwrap(), tok);
+        fs::set_permissions(&cookie_path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(read_rpc_cookie(&dir).unwrap(), tok);
+
+        // Group/world readable modes (0640, 0644, 0604, 0666) must fail closed with chmod 600 hint.
+        for bad_mode in [0o640, 0o644, 0o604, 0o666] {
+            fs::set_permissions(&cookie_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err1 = read_rpc_cookie(&dir).unwrap_err();
+            assert!(
+                err1.contains("chmod 600"),
+                "mode {bad_mode:04o} read_rpc_cookie err={err1}"
+            );
+            let err2 = resolve_rpc_client_auth(None, None, &dir).unwrap_err();
+            assert!(
+                err2.contains("chmod 600"),
+                "mode {bad_mode:04o} resolve_rpc_client_auth err={err2}"
+            );
+            let err3 =
+                resolve_static_rpc_token(Some(cookie_path.to_str().unwrap()), None).unwrap_err();
+            assert!(
+                err3.contains("chmod 600"),
+                "mode {bad_mode:04o} resolve_static_rpc_token err={err3}"
+            );
+        }
+
+        // Restoring 0600 makes all paths succeed again.
+        fs::set_permissions(&cookie_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_rpc_cookie(&dir).unwrap(), tok);
+        assert_eq!(resolve_rpc_client_auth(None, None, &dir).unwrap().token, tok);
+        assert_eq!(
+            resolve_static_rpc_token(Some(cookie_path.to_str().unwrap()), None).unwrap(),
+            Some((tok, false))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

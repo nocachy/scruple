@@ -300,7 +300,7 @@ fn reorg_and_prune_interaction_is_safe_and_persistent() {
     let miner_c = [0xc1u8; 32];
 
     let mut a_blocks = Vec::new();
-    let mut a = ChainState::open_with_options(params, &dir, Some(3), &mut pow).unwrap();
+    let mut a = ChainState::open_with_unsafe_small_prune(params, &dir, 3, &mut pow).unwrap();
     for _ in 0..8 {
         let (b, _, _) = a.mine_one_block(miner_a, &mut pow).unwrap();
         a_blocks.push(b);
@@ -343,7 +343,7 @@ fn reorg_and_prune_interaction_is_safe_and_persistent() {
     let tip = a.tip_hash();
     drop(a);
 
-    let a2 = ChainState::open_with_options(params, &dir, Some(3), &mut pow).unwrap();
+    let a2 = ChainState::open_with_unsafe_small_prune(params, &dir, 3, &mut pow).unwrap();
     assert_eq!(a2.tip_hash(), tip);
     assert_eq!(a2.utxo_count(), 9);
     assert_eq!(a2.utxos_for_addresses(&[miner_a]).len(), 6);

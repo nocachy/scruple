@@ -289,13 +289,14 @@ For a candidate block at `height = parent.height + 1`:
 - `exp = bits >> 24` — MUST satisfy `1 <= exp <= 32`.
 - `mant = bits & 0x00ff_ffff` — MUST satisfy `mant != 0` and `(mant & 0x0080_0000) == 0`.
 - The 3 big-endian bytes of `mant` are placed starting at byte index `32 - exp` of a 32-byte zero-initialized big-endian buffer (truncated at index 32 if `exp < 3`), yielding a 256-bit unsigned integer `target`.
+- The decoded `target` MUST be strictly non-zero (`target > 0`). Compact encodings whose mantissa is truncated to `target == 0` when `exp < 3` (for example `exp = 1` with `mant < 0x010000` such as `0x01000001`, or `exp = 2` with `mant < 0x000100` such as `0x02000001`) are invalid and MUST be rejected.
 - A 32-byte RandomX hash `H` (interpreted as a big-endian 256-bit unsigned integer) satisfies PoW iff `H <= target`.
 - Block work is defined deterministically as:
   ```text
   work(target) = floor(2^256 / (target + 1))
                = floor((2^256 - 1 - target) / (target + 1)) + 1
   ```
-  (with `work(2^256 - 1) = 1`).
+  Because `target >= 1`, `work(target) <= 2^255` always fits in `U256` without overflow (with `work(2^256 - 1) = 1`).
 
 ### 5.2 Automatic Epoch Rotation (No PoW Hard Forks)
 

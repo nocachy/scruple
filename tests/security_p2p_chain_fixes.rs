@@ -506,7 +506,7 @@ fn sec04_pruning_garbage_collects_stale_side_branch_blocks() {
     let params = fast_devnet_params(15);
     let mut pow = RandomXEngine::new();
 
-    let mut chain = ChainState::open_with_options(params, &dir, Some(3), &mut pow).unwrap();
+    let mut chain = ChainState::open_with_unsafe_small_prune(params, &dir, 3, &mut pow).unwrap();
     let mut base_blocks = Vec::new();
     let mut ts = params.genesis_timestamp + params.target_block_time_secs;
     for _ in 0..4 {

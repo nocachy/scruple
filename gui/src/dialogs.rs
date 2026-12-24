@@ -1109,6 +1109,83 @@ impl ScrupleApp {
                 confirm,
                 error,
             } => {
+                let pending_rekey_path: Option<std::path::PathBuf> = self
+                    .active_wallet
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|aw| aw.path.clone()))
+                    .filter(|path| scruple::ecash::session::has_pending_rekey(path));
+
+                if let Some(ref pending_path) = pending_rekey_path {
+                    let journal_path = scruple::wallet::wallet_rekey_journal_path(pending_path);
+                    egui::Frame::new()
+                        .fill(p.tint(p.warning))
+                        .stroke(Stroke::new(1.0, p.tint_border(p.warning)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Interrupted Encryption Detected")
+                                    .font(FontId::new(12.5, font_semibold()))
+                                    .color(p.warning),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "A previous passphrase change did not finish cleanly (recovery journal: {}). Recover it before applying a new passphrase.",
+                                    journal_path.display()
+                                ))
+                                .font(FontId::proportional(12.0))
+                                .color(p.text_primary),
+                            );
+                            ui.add_space(8.0);
+                            if action_button(
+                                ui,
+                                p,
+                                "Recover Interrupted Encryption",
+                                Some(Icon::Lock),
+                                ButtonTone::Secondary,
+                                true,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                if !self
+                                    .ecash
+                                    .stop_worker_for_rekey(std::time::Duration::from_millis(400))
+                                {
+                                    *error = Some(
+                                        "Spending (eCash) is busy with a network or proof operation; wait a moment and try recovery again."
+                                            .into(),
+                                    );
+                                } else {
+                                    let rec_res = recover_pending_rekey_for_ui(pending_path);
+                                    self.reopen_ecash_for_active_wallet(None);
+                                    self.refresh_wallet_list();
+                                    match rec_res {
+                                        Ok(PendingRekeyRecoveryOutcome::NoPendingMarker) => {
+                                            *error = None;
+                                            self.set_ok("No pending encryption recovery needed.");
+                                        }
+                                        Ok(PendingRekeyRecoveryOutcome::CleanedStaleStaging {
+                                            message,
+                                        }) => {
+                                            *error = None;
+                                            self.set_ok(message);
+                                        }
+                                        Ok(PendingRekeyRecoveryOutcome::RolledForward {
+                                            message,
+                                        }) => {
+                                            *error = Some(message);
+                                        }
+                                        Err(e) => *error = Some(e),
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(12.0);
+                }
+
                 egui::Grid::new("encrypt_wallet_grid")
                     .num_columns(2)
                     .spacing([14.0, 10.0])
@@ -1166,41 +1243,7 @@ impl ScrupleApp {
                             let res = {
                                 let mut guard = self.active_wallet.lock().unwrap();
                                 match guard.as_mut() {
-                                    Some(aw) => {
-                                        let old_pass = aw.passphrase.clone();
-                                        let old_pass_str = old_pass.as_deref().map(String::as_str);
-                                        // Two-phase atomic L1 + eCash encryption:
-                                        // 1. Rekey all eCash sidecar directories first (if locked/broken, L1 stays untouched).
-                                        // 2. Encrypt L1 wallet; on failure, roll eCash back to `old_pass`.
-                                        if let Err(e) = scruple::ecash::rekey_ecash_passphrase(
-                                            &aw.path,
-                                            &aw.wallet,
-                                            old_pass_str,
-                                            Some(pass_z.as_str()),
-                                        ) {
-                                            Err(format!(
-                                                "Failed to encrypt Spending (eCash) storage (L1 wallet unchanged): {e}"
-                                            ))
-                                        } else if let Err(e) =
-                                            aw.wallet.save_encrypted(&aw.path, &pass_z)
-                                        {
-                                            match scruple::ecash::rekey_ecash_passphrase(
-                                                &aw.path,
-                                                &aw.wallet,
-                                                Some(pass_z.as_str()),
-                                                old_pass_str,
-                                            ) {
-                                                Ok(_) => Err(e.to_string()),
-                                                Err(rb_err) => Err(format!(
-                                                    "{e} (additionally, failed to roll back Spending (eCash) encryption: {rb_err})"
-                                                )),
-                                            }
-                                        } else {
-                                            aw.encrypted = true;
-                                            aw.passphrase = Some(pass_z);
-                                            Ok(())
-                                        }
-                                    }
+                                    Some(aw) => encrypt_active_wallet_atomic(aw, pass_z).map(|_| ()),
                                     None => Err("Open a wallet first.".into()),
                                 }
                             };
@@ -2034,6 +2077,91 @@ impl ScrupleApp {
     }
 }
 
+/// Outcome of recovering an interrupted crash-atomic L1 + eCash passphrase rekey from the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingRekeyRecoveryOutcome {
+    NoPendingMarker,
+    RolledForward { message: String },
+    CleanedStaleStaging { message: String },
+}
+
+/// Inspect and recover any pending L1 + eCash rekey journal left behind by a prior crash,
+/// returning user-facing recovery guidance.
+pub(crate) fn recover_pending_rekey_for_ui(
+    wallet_path: &std::path::Path,
+) -> Result<PendingRekeyRecoveryOutcome, String> {
+    if !scruple::ecash::session::has_pending_rekey(wallet_path) {
+        return Ok(PendingRekeyRecoveryOutcome::NoPendingMarker);
+    }
+    match scruple::ecash::session::recover_pending_rekey(wallet_path) {
+        Ok(scruple::wallet::RekeyRecoveryStatus::None) => {
+            Ok(PendingRekeyRecoveryOutcome::NoPendingMarker)
+        }
+        Ok(scruple::wallet::RekeyRecoveryStatus::CleanedStaleStaging) => {
+            Ok(PendingRekeyRecoveryOutcome::CleanedStaleStaging {
+                message: "Cleaned up an interrupted pre-commit encryption attempt. Your wallet and Spending (eCash) remain safely on the previous passphrase; you can retry encrypting now.".into(),
+            })
+        }
+        Ok(scruple::wallet::RekeyRecoveryStatus::RolledForward) => {
+            Ok(PendingRekeyRecoveryOutcome::RolledForward {
+                message: "Recovered an interrupted passphrase change: your wallet and Spending (eCash) files were rolled forward to the new passphrase. Close and reopen this wallet with the new passphrase before changing encryption again.".into(),
+            })
+        }
+        Err(e) => {
+            let journal = scruple::wallet::wallet_rekey_journal_path(wallet_path);
+            Err(format!(
+                "Failed to recover interrupted encryption ({e}). Keep the recovery journal at {} intact, close any other Scruple CLI/GUI instance using this wallet, and reopen the wallet or retry recovery.",
+                journal.display()
+            ))
+        }
+    }
+}
+
+/// Crash-atomically encrypt/rekey the active L1 wallet and all associated eCash sidecar
+/// directories via the persistent rekey journal (`rekey_wallet_and_ecash_passphrase`).
+pub(crate) fn encrypt_active_wallet_atomic(
+    aw: &mut ActiveWallet,
+    new_pass: Zeroizing<String>,
+) -> Result<usize, String> {
+    if scruple::ecash::session::has_pending_rekey(&aw.path) {
+        match recover_pending_rekey_for_ui(&aw.path)? {
+            PendingRekeyRecoveryOutcome::RolledForward { message } => {
+                return Err(message);
+            }
+            PendingRekeyRecoveryOutcome::NoPendingMarker
+            | PendingRekeyRecoveryOutcome::CleanedStaleStaging { .. } => {}
+        }
+    }
+
+    let old_pass = aw.passphrase.clone();
+    let old_pass_str = old_pass.as_deref().map(String::as_str);
+    match scruple::ecash::session::rekey_wallet_and_ecash_passphrase(
+        &aw.path,
+        &aw.wallet,
+        old_pass_str,
+        Some(new_pass.as_str()),
+    ) {
+        Ok(rekeyed_dirs) => {
+            aw.encrypted = true;
+            aw.passphrase = Some(new_pass);
+            Ok(rekeyed_dirs)
+        }
+        Err(e) => {
+            if scruple::ecash::session::has_pending_rekey(&aw.path) {
+                let journal = scruple::wallet::wallet_rekey_journal_path(&aw.path);
+                Err(format!(
+                    "Passphrase change was interrupted mid-commit: {e}. A recovery journal remains at {}. Close any other Scruple instance and click 'Recover Interrupted Encryption' (or reopen the wallet) to roll forward safely.",
+                    journal.display()
+                ))
+            } else {
+                Err(format!(
+                    "Failed to encrypt wallet & Spending (eCash) storage (no changes committed): {e}"
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2055,5 +2183,100 @@ mod tests {
         assert!(grouped.split(' ').all(|g| g.chars().count() <= 4));
         assert_eq!(group_address_for_display("  abc  "), "abc");
         assert_eq!(group_address_for_display(""), "");
+    }
+
+    #[test]
+    fn l2_encrypt_active_wallet_atomic_and_pending_journal_recovery_guidance() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "scruple-gui-l2-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let wallet_path = tmp_dir.join("gui-l2-test.json");
+        let (wallet, _) = scruple::wallet::Wallet::create_new();
+        wallet.save(&wallet_path).expect("save plaintext wallet");
+        let lock = scruple::wallet::WalletFileLock::acquire(&wallet_path).expect("acquire lock");
+        let mut aw = ActiveWallet {
+            name: "gui-l2-test".into(),
+            path: wallet_path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet,
+            _lock: lock,
+        };
+
+        // 1. Clean atomic encryption succeeds, leaves no pending journal, and wallet unlocks with new pass.
+        encrypt_active_wallet_atomic(&mut aw, Zeroizing::new("pass-one".into()))
+            .expect("atomic encrypt");
+        assert!(aw.encrypted);
+        assert_eq!(aw.passphrase_str(), Some("pass-one"));
+        assert!(!scruple::ecash::session::has_pending_rekey(&wallet_path));
+        assert!(scruple::wallet::Wallet::is_encrypted_file(&wallet_path).unwrap());
+        scruple::wallet::Wallet::load_encrypted(&wallet_path, "pass-one")
+            .expect("decrypt with new passphrase");
+
+        // 2. Simulate an interrupted pre-commit journal ("preparing") -> recover_pending_rekey_for_ui
+        //    cleans stale staging and reports clear recovery guidance, allowing subsequent rekey.
+        let journal_path = scruple::wallet::wallet_rekey_journal_path(&wallet_path);
+        let stale_staged = tmp_dir.join(".gui-l2-test.json.rekey-new.stale");
+        std::fs::write(&stale_staged, b"partial-write").unwrap();
+        let preparing_json = serde_json::json!({
+            "version": 1,
+            "phase": "preparing",
+            "entries": [{
+                "staged_path": stale_staged,
+                "target_path": wallet_path,
+                "blake3_hex": hex::encode(scruple::crypto::blake3_domain(b"", b"partial-write")),
+            }],
+            "staging_dirs": []
+        });
+        std::fs::write(&journal_path, preparing_json.to_string()).unwrap();
+        assert!(scruple::ecash::session::has_pending_rekey(&wallet_path));
+
+        let outcome = recover_pending_rekey_for_ui(&wallet_path).expect("recover preparing");
+        assert!(matches!(
+            outcome,
+            PendingRekeyRecoveryOutcome::CleanedStaleStaging { .. }
+        ));
+        assert!(!scruple::ecash::session::has_pending_rekey(&wallet_path));
+        assert!(!stale_staged.exists());
+
+        // 3. Simulate an interrupted post-commit journal ("committing") -> encrypt_active_wallet_atomic
+        //    rolls forward and surfaces explicit reopen guidance instead of overwriting!
+        let staged_new = tmp_dir.join(".gui-l2-test.json.rekey-new.committed");
+        aw.wallet
+            .save_encrypted(&staged_new, "pass-two")
+            .expect("write staged encrypted wallet");
+        let staged_bytes = std::fs::read(&staged_new).unwrap();
+        let committing_json = serde_json::json!({
+            "version": 1,
+            "phase": "committing",
+            "entries": [{
+                "staged_path": staged_new,
+                "target_path": wallet_path,
+                "blake3_hex": hex::encode(scruple::crypto::blake3_domain(b"", &staged_bytes)),
+            }],
+            "staging_dirs": []
+        });
+        std::fs::write(&journal_path, committing_json.to_string()).unwrap();
+        assert!(scruple::ecash::session::has_pending_rekey(&wallet_path));
+
+        let err = encrypt_active_wallet_atomic(&mut aw, Zeroizing::new("pass-three".into()))
+            .unwrap_err();
+        assert!(
+            err.contains("rolled forward") && err.contains("reopen"),
+            "expected clear reopen guidance on RolledForward, got: {err}"
+        );
+        assert!(!scruple::ecash::session::has_pending_rekey(&wallet_path));
+        // Disk wallet was cleanly rolled forward to "pass-two" (not overwritten with "pass-three")!
+        scruple::wallet::Wallet::load_encrypted(&wallet_path, "pass-two")
+            .expect("wallet rolled forward to pass-two");
+
+        drop(aw);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
