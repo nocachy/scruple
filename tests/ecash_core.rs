@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -292,6 +294,8 @@ fn encryption_wrong_passphrase_and_rekey_both_wallet_and_outgoing() {
         nullifiers_hex: vec![hex::encode([0xaa; 32])],
         created_unix: 1_750_000_123,
         status: OutgoingTokenStatus::Unclaimed,
+        send_counter: None,
+        has_lock_descriptor: false,
     };
     scruple::ecash::storage::save_outgoing(&main_dir, std::slice::from_ref(&rec), Some("pass-one"))
         .unwrap();
@@ -457,6 +461,8 @@ fn token_prefix_normalization_offline_preview_and_debug_redaction() {
         nullifiers_hex: vec![],
         created_unix: 100,
         status: OutgoingTokenStatus::Unclaimed,
+        send_counter: None,
+        has_lock_descriptor: false,
     };
     let dbg = format!("{out_rec:?}");
     assert!(dbg.contains("[REDACTED]"));
@@ -634,6 +640,8 @@ fn resolve_max_amounts_melt_guards_and_leave_preserves_hd_counters() {
             nullifiers_hex: vec![hex::encode([0xbb; 32])],
             created_unix: 1000,
             status: OutgoingTokenStatus::Unclaimed,
+            send_counter: None,
+            has_lock_descriptor: false,
         }],
         None,
     )
@@ -823,6 +831,7 @@ fn activity_and_outgoing_records_sorted_newest_first() {
             memo: None,
             l1_txid: Some("aa".repeat(32)),
             quote_id: Some("q1".into()),
+            sent_id: None,
             timestamp_unix: 1000,
         },
         EcashActivityRecord {
@@ -834,6 +843,7 @@ fn activity_and_outgoing_records_sorted_newest_first() {
             memo: Some("tea".into()),
             l1_txid: None,
             quote_id: None,
+            sent_id: None,
             timestamp_unix: 3000,
         },
         EcashActivityRecord {
@@ -845,6 +855,7 @@ fn activity_and_outgoing_records_sorted_newest_first() {
             memo: None,
             l1_txid: Some("bb".repeat(32)),
             quote_id: Some("m1".into()),
+            sent_id: None,
             timestamp_unix: 2000,
         },
     ];
@@ -952,6 +963,8 @@ fn rekey_two_phase_atomic_rollback_and_empty_passphrase_normalization() {
         nullifiers_hex: vec![],
         created_unix: 100,
         status: OutgoingTokenStatus::Unclaimed,
+        send_counter: None,
+        has_lock_descriptor: false,
     };
     scruple::ecash::storage::save_outgoing(&test_dir, std::slice::from_ref(&rec), Some("old-pass"))
         .unwrap();
@@ -1388,5 +1401,711 @@ fn live_mainnet_default_nostr_mint_join_sync_and_dismiss_cycle() {
     assert!(!session.snapshot().default_mint_dismissed);
 
     drop(session);
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn legacy_outgoing_enc_migrates_and_deduplicates_cleanly_and_leave_preserves_send_counters() {
+    use scruple_cash_wallet::{SentTokenRecord, SentTokenState};
+
+    let (tmp_dir, wallet_path) = temp_wallet_path("legacy_outbox_migration");
+    let (l1_wallet, _phrase) = L1Wallet::create_new();
+    let pass = Some("migrate-pass-123");
+
+    let s0 = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, pass).unwrap();
+    let dir = s0.dir().to_path_buf();
+    drop(s0);
+
+    let fed_id = [0x61u8; 32];
+    let fed_hex = hex::encode(fed_id);
+    let tok_legacy_only = sample_token(fed_id, DEFAULT_TESTNET_MINT_URL, "old-lunch", &[20_000]);
+    let tok_dup_by_leaf = sample_token(fed_id, DEFAULT_TESTNET_MINT_URL, "dup-memo", &[35_000]);
+    let tok_dup_terminal =
+        sample_token(fed_id, DEFAULT_TESTNET_MINT_URL, "claimed-memo", &[15_000]);
+
+    let store = WalletStore::new(&dir, pass.map(str::to_string));
+    let mut data = store.load().unwrap();
+    data.federations.insert(
+        fed_hex.clone(),
+        dummy_fed_record(fed_id, DEFAULT_TESTNET_MINT_URL, 0, vec![]),
+    );
+    // Advance send_counters to verify leave_federation preserves send_counters too!
+    for expected in 0..3u32 {
+        assert_eq!(
+            data.send_counters.allocate_next(&fed_id, 0).unwrap(),
+            expected
+        );
+    }
+
+    // Pre-seed two SDK `sent_tokens` records:
+    // 1. A restored record at `(tree=0, leaf=5)` with empty memo (legacy has memo "dup-memo").
+    // 2. An Unclaimed SDK record at `(tree=0, leaf=6)` whose legacy entry is already Claimed.
+    data.sent_tokens.insert(
+        "restored_61616161_t0_l5".into(),
+        SentTokenRecord {
+            id: "restored_61616161_t0_l5".into(),
+            fed_id,
+            tree_id: 0,
+            leaf_index: 5,
+            amount_grains: 35_000,
+            fee_grains: 1,
+            memo: String::new(),
+            token: tok_dup_by_leaf.clone(),
+            nullifier: [0x51; 32],
+            created_unix: 0,
+            state: SentTokenState::Unclaimed,
+            send_counter: Some(0),
+            has_lock_descriptor: false,
+        },
+    );
+    data.sent_tokens.insert(
+        "swap_dup_terminal".into(),
+        SentTokenRecord {
+            id: "swap_dup_terminal".into(),
+            fed_id,
+            tree_id: 0,
+            leaf_index: 6,
+            amount_grains: 15_000,
+            fee_grains: 1,
+            memo: String::new(),
+            token: tok_dup_terminal.clone(),
+            nullifier: [0x52; 32],
+            created_unix: 1_750_000_000,
+            state: SentTokenState::Unclaimed,
+            send_counter: Some(1),
+            has_lock_descriptor: false,
+        },
+    );
+    store.save(&data).unwrap();
+
+    // Write encrypted legacy `outgoing.enc` with 1 unique pre-upgrade token + 2 duplicates.
+    scruple::ecash::storage::save_outgoing(
+        &dir,
+        &[
+            OutgoingTokenRecord {
+                id: "out_legacy_unique".into(),
+                fed_id: fed_hex.clone(),
+                amount_grains: 20_000,
+                fee_grains: 1,
+                memo: "old-lunch".into(),
+                token: tok_legacy_only.clone(),
+                tree_id: 0,
+                leaf_indices: vec![4],
+                nullifiers_hex: vec![hex::encode([0x50; 32])],
+                created_unix: 1_750_000_100,
+                status: OutgoingTokenStatus::Unclaimed,
+                send_counter: None,
+                has_lock_descriptor: false,
+            },
+            OutgoingTokenRecord {
+                id: "out_legacy_dup_leaf".into(),
+                fed_id: fed_hex.clone(),
+                amount_grains: 35_000,
+                fee_grains: 1,
+                memo: "dup-memo".into(),
+                token: tok_dup_by_leaf.clone(),
+                tree_id: 0,
+                leaf_indices: vec![5],
+                nullifiers_hex: vec![hex::encode([0x51; 32])],
+                created_unix: 1_750_000_200,
+                status: OutgoingTokenStatus::Unclaimed,
+                send_counter: None,
+                has_lock_descriptor: false,
+            },
+            OutgoingTokenRecord {
+                id: "out_legacy_dup_claimed".into(),
+                fed_id: fed_hex.clone(),
+                amount_grains: 15_000,
+                fee_grains: 1,
+                memo: "claimed-memo".into(),
+                token: tok_dup_terminal.clone(),
+                tree_id: 0,
+                leaf_indices: vec![6],
+                nullifiers_hex: vec![hex::encode([0x52; 32])],
+                created_unix: 1_750_000_300,
+                status: OutgoingTokenStatus::Claimed,
+                send_counter: None,
+                has_lock_descriptor: false,
+            },
+        ],
+        pass,
+    )
+    .unwrap();
+    assert!(dir.join(OUTGOING_FILE).exists());
+
+    // Wrong passphrase fails BEFORE touching or deleting legacy `outgoing.enc`.
+    assert!(matches!(
+        EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("wrong")),
+        Err(EcashError::WrongPassphrase)
+    ));
+    assert!(dir.join(OUTGOING_FILE).exists());
+
+    // Opening with correct passphrase migrates & deduplicates into encrypted `wallet.json`,
+    // then removes `outgoing.enc`.
+    let mut session = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, pass).unwrap();
+    assert!(!dir.join(OUTGOING_FILE).exists());
+
+    let snap = session.snapshot();
+    assert_eq!(
+        snap.outgoing_tokens.len(),
+        3,
+        "must have 3 deduplicated records (zero duplicates)"
+    );
+    // Unclaimed total = 20,000 (legacy unique) + 35,000 (merged dup) = 55,000 (terminal 15,000 excluded).
+    assert_eq!(snap.total_unclaimed_sent_grains, 55_000);
+    assert_eq!(snap.federations[0].unclaimed_sent_grains, 55_000);
+    assert_eq!(snap.federations[0].unclaimed_sent_count, 2);
+
+    let legacy_rec = snap
+        .outgoing_tokens
+        .iter()
+        .find(|r| r.id == "out_legacy_unique")
+        .expect("unique legacy outgoing token preserved");
+    assert_eq!(legacy_rec.token, tok_legacy_only);
+    assert_eq!(legacy_rec.status, OutgoingTokenStatus::Unclaimed);
+    assert_eq!(legacy_rec.send_counter, None);
+
+    let merged_restored = snap
+        .outgoing_tokens
+        .iter()
+        .find(|r| r.id == "restored_61616161_t0_l5")
+        .expect("SDK restored record kept");
+    assert_eq!(merged_restored.memo, "dup-memo");
+    assert_eq!(merged_restored.created_unix, 1_750_000_200);
+    assert_eq!(merged_restored.send_counter, Some(0));
+
+    let merged_claimed = snap
+        .outgoing_tokens
+        .iter()
+        .find(|r| r.id == "swap_dup_terminal")
+        .expect("SDK terminal record kept");
+    assert_eq!(merged_claimed.status, OutgoingTokenStatus::Claimed);
+    assert_eq!(merged_claimed.memo, "claimed-memo");
+
+    // Dismissing an Unclaimed record MUST be refused; dismissing a Claimed record succeeds.
+    assert!(session.dismiss_outgoing("out_legacy_unique").is_err());
+    assert!(session.dismiss_outgoing("swap_dup_terminal").unwrap());
+    assert_eq!(session.snapshot().outgoing_tokens.len(), 2);
+
+    // Leaving federation removes sent_tokens for that fed while preserving `send_counters`!
+    let leave = session.leave_federation(&fed_hex).unwrap();
+    assert_eq!(leave.removed_outgoing_tokens, 2);
+    assert!(session.snapshot().outgoing_tokens.is_empty());
+    drop(session);
+
+    let persisted = WalletStore::new(&dir, pass.map(str::to_string))
+        .load()
+        .unwrap();
+    assert_eq!(persisted.send_counters.peek(&fed_id, 0), 3);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn sdk_outbox_send_sync_reclaim_already_claimed_and_bip39_restore_end_to_end() {
+    let mock = common::MockFedServer::start(CoreNetwork::Devnet, 0x71);
+    let fed_hex = hex::encode(mock.fed_id);
+
+    let (alice_dir, alice_wallet_path) = temp_wallet_path("e2e_alice");
+    let (bob_dir, bob_wallet_path) = temp_wallet_path("e2e_bob");
+    let (restore_dir, restore_wallet_path) = temp_wallet_path("e2e_restore");
+
+    let (alice_l1, alice_mnemonic) = L1Wallet::create_new();
+    let (bob_l1, _bob_mnemonic) = L1Wallet::create_new();
+
+    // Join mock federation for Alice & Bob.
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, Some("pw")).unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&mock.base_url), None, false)
+        .unwrap();
+    let alice_ecash_dir = alice.dir().to_path_buf();
+    drop(alice);
+
+    // Fund Alice with a 200,000-grain real HD note for change-producing sends.
+    mock.fund_wallet_dir(&alice_ecash_dir, Some("pw"), &alice_mnemonic, 200_000);
+
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, Some("pw")).unwrap();
+    let mut bob = EcashSession::open(&bob_wallet_path, &bob_l1, Network::Devnet, None).unwrap();
+    bob.join_federation(std::slice::from_ref(&mock.base_url), None, false)
+        .unwrap();
+
+    // 1. Send #1 (40,000 grains, with change) -> persisted in SDK encrypted wallet.json (no outgoing.enc!).
+    let send1 = alice.send(&fed_hex, 40_000, Some("coffee")).unwrap();
+    assert!(!alice.dir().join(OUTGOING_FILE).exists());
+    let snap1 = alice.snapshot();
+    assert_eq!(snap1.outgoing_tokens.len(), 1);
+    assert_eq!(snap1.outgoing_tokens[0].id, send1.outgoing_id);
+    assert_eq!(snap1.outgoing_tokens[0].send_counter, Some(0));
+    assert_eq!(
+        snap1.outgoing_tokens[0].status,
+        OutgoingTokenStatus::Unclaimed
+    );
+    assert_eq!(snap1.total_unclaimed_sent_grains, 40_000);
+    assert_eq!(snap1.federations[0].unclaimed_sent_grains, 40_000);
+
+    // Verify recovery hints were attached for BOTH change and recipient outputs (2 outputs -> 2 hints).
+    let swaps_after_1 = mock.swap_requests();
+    assert_eq!(swaps_after_1.len(), 1);
+    assert_eq!(swaps_after_1[0].out_commitments.len(), 2);
+    assert_eq!(swaps_after_1[0].recovery_hints.len(), 2);
+
+    // Unclaimed token cannot be dismissed.
+    assert!(alice.dismiss_outgoing(&send1.outgoing_id).is_err());
+
+    // 2. Reclaim Send #1 back into Alice's balance -> succeeds, marks Reclaimed, logs Reclaimed activity once.
+    let bal_before_reclaim = alice.snapshot().total_available_grains;
+    let reclaimed1 = alice.reclaim_outgoing(&send1.outgoing_id).unwrap();
+    assert_eq!(reclaimed1.amount_grains, 39_999);
+    assert_eq!(
+        alice.snapshot().total_available_grains,
+        bal_before_reclaim + 39_999
+    );
+    assert_eq!(
+        alice
+            .snapshot()
+            .outgoing_tokens
+            .iter()
+            .find(|o| o.id == send1.outgoing_id)
+            .unwrap()
+            .status,
+        OutgoingTokenStatus::Reclaimed
+    );
+    let reclaimed_acts: Vec<_> = alice
+        .snapshot()
+        .activity
+        .iter()
+        .filter(|a| {
+            a.kind == EcashActivityKind::Reclaimed
+                && a.sent_id.as_deref() == Some(send1.outgoing_id.as_str())
+        })
+        .cloned()
+        .collect();
+    assert_eq!(reclaimed_acts.len(), 1);
+    // Double reclaim rejected cleanly.
+    assert!(matches!(
+        alice.reclaim_outgoing(&send1.outgoing_id),
+        Err(EcashError::OutgoingTokenAlreadyResolved(_))
+    ));
+    // Terminal Reclaimed entry can now be dismissed cleanly.
+    assert!(alice.dismiss_outgoing(&send1.outgoing_id).unwrap());
+
+    // 3. Send #2 (20,000 grains): Bob claims it -> Alice `sync_sent_token_states` detects Claimed.
+    let send2 = alice.send(&fed_hex, 20_000, Some("tea")).unwrap();
+    let bob_recv2 = bob.receive(&send2.token, false).unwrap();
+    assert_eq!(bob_recv2.amount_grains, 19_999);
+
+    assert_eq!(alice.sync_sent_token_states(&fed_hex).unwrap(), 1);
+    assert_eq!(
+        alice
+            .snapshot()
+            .outgoing_tokens
+            .iter()
+            .find(|o| o.id == send2.outgoing_id)
+            .unwrap()
+            .status,
+        OutgoingTokenStatus::Claimed
+    );
+    assert!(alice.dismiss_outgoing(&send2.outgoing_id).unwrap());
+
+    // 4. Send #3 (15,000 grains): Bob claims it BEFORE Alice syncs -> `reclaim_outgoing` hits 409,
+    //    syncs nullifier state, marks Claimed, and returns `OutgoingTokenAlreadyClaimed`.
+    let send3 = alice.send(&fed_hex, 15_000, Some("pastry")).unwrap();
+    let _ = bob.receive(&send3.token, false).unwrap();
+    let claim_err = alice.reclaim_outgoing(&send3.outgoing_id).unwrap_err();
+    assert!(matches!(claim_err, EcashError::OutgoingTokenAlreadyClaimed));
+    assert_eq!(
+        alice
+            .snapshot()
+            .outgoing_tokens
+            .iter()
+            .find(|o| o.id == send3.outgoing_id)
+            .unwrap()
+            .status,
+        OutgoingTokenStatus::Claimed
+    );
+    assert!(alice.dismiss_outgoing(&send3.outgoing_id).unwrap());
+
+    // 5. Send #4 (30,000 grains, with change) + fund an exact 50,000-grain note so Send #5
+    //    (49,999 + 1 fee = 50,000) selects it cleanly with 0 change (`recovery_hints[0]` is send hint!)
+    //    and leave BOTH unclaimed!
+    let send4 = alice
+        .send(&fed_hex, 30_000, Some("unclaimed-with-change"))
+        .unwrap();
+    assert!(send4.change_grains > 0);
+    drop(alice);
+    mock.fund_wallet_dir(&alice_ecash_dir, Some("pw"), &alice_mnemonic, 50_000);
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, Some("pw")).unwrap();
+    let send5 = alice
+        .send(&fed_hex, 49_999, Some("unclaimed-exact"))
+        .unwrap();
+    assert_eq!(send5.change_grains, 0);
+
+    let expected_spendable = alice.snapshot().total_available_grains;
+    assert_eq!(
+        alice.snapshot().total_unclaimed_sent_grains,
+        30_000 + 49_999
+    );
+    drop(alice);
+
+    // 6. Fresh wallet from the EXACT SAME 24-word BIP-39 mnemonic (simulating Desktop or Android restore!):
+    //    Unclaimed outgoing tokens MUST restore into the Outbox and NEVER auto-mix into spendable balance!
+    let restored_l1 = L1Wallet::from_mnemonic(&alice_mnemonic, 5).unwrap();
+    let mut restored =
+        EcashSession::open(&restore_wallet_path, &restored_l1, Network::Devnet, None).unwrap();
+    let join_res = restored
+        .join_federation(std::slice::from_ref(&mock.base_url), None, true)
+        .unwrap();
+    let rest = join_res.restore.expect("restore result returned on join");
+    assert_eq!(rest.restored_balance_grains, expected_spendable);
+    assert_eq!(rest.unclaimed_sent_tokens_restored, 2);
+    assert_eq!(rest.unclaimed_sent_grains, 30_000 + 49_999);
+
+    let rest_snap = restored.snapshot();
+    // Spendable balance MUST NOT include unclaimed sent tokens!
+    assert_eq!(rest_snap.total_available_grains, expected_spendable);
+    assert_eq!(rest_snap.total_unclaimed_sent_grains, 30_000 + 49_999);
+    assert_eq!(rest_snap.outgoing_tokens.len(), 2);
+    let mut rest_amounts: Vec<u64> = rest_snap
+        .outgoing_tokens
+        .iter()
+        .map(|o| o.amount_grains)
+        .collect();
+    rest_amounts.sort_unstable();
+    assert_eq!(rest_amounts, vec![30_000, 49_999]);
+    for tok in &rest_snap.outgoing_tokens {
+        assert_eq!(tok.status, OutgoingTokenStatus::Unclaimed);
+        assert!(!tok.has_lock_descriptor);
+        assert!(decode_token_preview(&tok.token).is_ok());
+    }
+
+    // Re-running restore is idempotent (zero duplicates!).
+    let rerun = restored.restore_federation(&fed_hex, 32).unwrap();
+    assert_eq!(rerun.unspent_notes_restored, 0);
+    assert_eq!(rerun.unclaimed_sent_tokens_restored, 0);
+    assert_eq!(rerun.unclaimed_sent_grains, 0);
+    assert_eq!(restored.snapshot().outgoing_tokens.len(), 2);
+
+    // 1-click reclaim BOTH restored unclaimed outgoing tokens back into spendable balance!
+    let restored_ids: Vec<String> = restored
+        .snapshot()
+        .outgoing_tokens
+        .iter()
+        .map(|o| o.id.clone())
+        .collect();
+    for id in restored_ids {
+        let _ = restored.reclaim_outgoing(&id).unwrap();
+    }
+    assert_eq!(
+        restored.snapshot().total_available_grains,
+        expected_spendable + (30_000 - 1) + (49_999 - 1)
+    );
+    assert_eq!(restored.snapshot().total_unclaimed_sent_grains, 0);
+
+    drop(bob);
+    drop(restored);
+    let _ = fs::remove_dir_all(&alice_dir);
+    let _ = fs::remove_dir_all(&bob_dir);
+    let _ = fs::remove_dir_all(&restore_dir);
+}
+
+#[test]
+fn sync_federation_is_best_effort_when_sent_token_checkstate_fails() {
+    let mock = common::MockFedServer::start(CoreNetwork::Devnet, 0x73);
+    let fed_hex = hex::encode(mock.fed_id);
+
+    let (alice_dir, alice_wallet_path) = temp_wallet_path("sync_warn_alice");
+    let (bob_dir, bob_wallet_path) = temp_wallet_path("sync_warn_bob");
+    let (alice_l1, alice_mnemonic) = L1Wallet::create_new();
+    let (bob_l1, _bob_mnemonic) = L1Wallet::create_new();
+
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&mock.base_url), None, false)
+        .unwrap();
+    let alice_ecash_dir = alice.dir().to_path_buf();
+    drop(alice);
+    mock.fund_wallet_dir(&alice_ecash_dir, None, &alice_mnemonic, 120_000);
+
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+    let mut bob = EcashSession::open(&bob_wallet_path, &bob_l1, Network::Devnet, None).unwrap();
+    bob.join_federation(std::slice::from_ref(&mock.base_url), None, false)
+        .unwrap();
+
+    // Alice sends 30,000 grains (retaining an unspent change note + 1 unclaimed sent token).
+    let send = alice.send(&fed_hex, 30_000, Some("warn-test")).unwrap();
+    let epoch_before = alice.snapshot().federations[0].epoch_id;
+    let sent_nf_hex = alice
+        .snapshot()
+        .outgoing_tokens
+        .iter()
+        .find(|o| o.id == send.outgoing_id)
+        .unwrap()
+        .nullifiers_hex[0]
+        .clone();
+    let sent_nf: [u8; 32] = hex::decode(&sent_nf_hex).unwrap().try_into().unwrap();
+
+    // Bob claims the sent token (advancing the federation epoch!).
+    let _ = bob.receive(&send.token, false).unwrap();
+
+    // Inject HTTP 503 specifically when `/v1/checkstate` queries the outgoing sent token nullifier,
+    // so federation sync + note-state sync succeed while `sync_sent_token_states` fails transiently.
+    mock.fail_checkstate_for_nullifier(Some(sent_nf));
+
+    let summary = alice
+        .sync_federation(&fed_hex)
+        .expect("sync_federation must succeed best-effort despite sent-token checkstate error");
+    assert_eq!(summary.outgoing_claimed_count, 0);
+    assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
+    assert!(
+        summary.warnings[0].contains("outgoing sent-token status check failed"),
+        "{:?}",
+        summary.warnings
+    );
+    assert!(
+        alice.snapshot().federations[0].epoch_id > epoch_before,
+        "federation epoch update must be preserved even when sent-token status check warns"
+    );
+
+    // Once the transient fault clears, a follow-up sync succeeds with zero warnings and marks Claimed.
+    mock.fail_checkstate_for_nullifier(None);
+    let summary_ok = alice.sync_federation(&fed_hex).unwrap();
+    assert!(summary_ok.warnings.is_empty(), "{:?}", summary_ok.warnings);
+    assert_eq!(summary_ok.outgoing_claimed_count, 1);
+    assert_eq!(
+        alice
+            .snapshot()
+            .outgoing_tokens
+            .iter()
+            .find(|o| o.id == send.outgoing_id)
+            .unwrap()
+            .status,
+        OutgoingTokenStatus::Claimed
+    );
+
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&alice_dir);
+    let _ = fs::remove_dir_all(&bob_dir);
+}
+
+#[test]
+fn has_pending_recovery_work_tracks_all_pending_sources_and_skips_idle_wallets() {
+    use scruple_cash_core::{MintQuote, MintQuoteState};
+    use scruple_cash_wallet::{
+        IssuedMintQuoteRef, PendingMeltRecord, PendingMintQuoteRecord, PendingReceiveMode,
+        PendingReceiveRecord, PendingSendRecord, SentTokenRecord, SentTokenState,
+    };
+
+    let (tmp_dir, wallet_path) = temp_wallet_path("has_pending_recovery");
+    let (l1_wallet, _phrase) = L1Wallet::create_new();
+    let fed_id = [0x44u8; 32];
+    let fed_hex = hex::encode(fed_id);
+
+    let s0 = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    let ecash_dir = s0.dir().to_path_buf();
+    drop(s0);
+
+    let store = WalletStore::new(&ecash_dir, None);
+    let mut base = store.load().unwrap();
+    base.federations.insert(
+        fed_hex.clone(),
+        dummy_fed_record(fed_id, DEFAULT_TESTNET_MINT_URL, 0, vec![]),
+    );
+    base.notes.push(WalletNote {
+        id: "note_idle".into(),
+        fed_id,
+        tree_id: 0,
+        leaf_index: 1,
+        amount: 50_000,
+        lock_hash: BEARER_LOCK_HASH,
+        lock_desc: None,
+        secret: [0x11; 32],
+        hd_counter: Some(0),
+        state: WalletNoteState::Unspent,
+        cached_path: None,
+        cached_anchor_root: None,
+    });
+    base.sent_tokens.insert(
+        "sent_idle".into(),
+        SentTokenRecord {
+            id: "sent_idle".into(),
+            fed_id,
+            tree_id: 0,
+            leaf_index: 2,
+            amount_grains: 10_000,
+            fee_grains: 1,
+            memo: "idle".into(),
+            token: sample_token(fed_id, DEFAULT_TESTNET_MINT_URL, "idle", &[10_000]),
+            nullifier: [0x22; 32],
+            created_unix: 1_750_000_000,
+            state: SentTokenState::Unclaimed,
+            send_counter: Some(0),
+            has_lock_descriptor: false,
+        },
+    );
+    store.save(&base).unwrap();
+
+    // 1. Clean idle wallet (only unspent notes + unclaimed sent tokens) -> false!
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(!s.has_pending_recovery_work());
+    drop(s);
+
+    // 2. pending_sends non-empty -> true!
+    let mut d = base.clone();
+    d.pending_sends.insert(
+        "req_send_1".into(),
+        PendingSendRecord {
+            request_id: "req_send_1".into(),
+            fed_id,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            gateway_url: DEFAULT_TESTNET_MINT_URL.into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            input_note_ids: vec!["note_idle".into()],
+            input_nullifiers: vec![[0x33; 32]],
+            change_counter: Some(1),
+            change_amount: 39_999,
+            recipient_secret: [0x44; 32],
+            recipient_amount: 10_000,
+            recipient_lock_desc: None,
+            out_commitments: vec![],
+            bind_digest: [0u8; 32],
+            recovery_hints: vec![],
+            fee_grains: 1,
+            memo: "interrupted".into(),
+            recipient_send_counter: Some(1),
+        },
+    );
+    store.save(&d).unwrap();
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(s.has_pending_recovery_work());
+    drop(s);
+
+    // 3. pending_receives: empty token_str -> false; non-empty token_str -> true!
+    let mut d = base.clone();
+    d.pending_receives.insert(
+        format!("{fed_hex}:0:aa"),
+        PendingReceiveRecord {
+            out_tree_id: 0,
+            hd_counter: 2,
+            request_id: "req_rx_empty".into(),
+            token_str: String::new(),
+            fee_grains: 1,
+            out_amount: 10_000,
+            out_commitments: vec![],
+            bind_digest: None,
+            recovery_hints: vec![],
+            mode: PendingReceiveMode::Plain,
+        },
+    );
+    store.save(&d).unwrap();
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(!s.has_pending_recovery_work());
+    drop(s);
+
+    d.pending_receives
+        .get_mut(&format!("{fed_hex}:0:aa"))
+        .unwrap()
+        .token_str = "scashA_non_empty".into();
+    store.save(&d).unwrap();
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(s.has_pending_recovery_work());
+    drop(s);
+
+    // 4. pending_melts: non-terminal -> true; terminal (Confirmed/Refunded/Expired) -> false!
+    let mk_melt = |state: MeltState| PendingMeltRecord {
+        quote_id: "mlq_1".into(),
+        request_id: "req_melt_1".into(),
+        fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        target_address: "txsl1qdest".into(),
+        amount_grains: 20_000,
+        fee_reserve_grains: 5_000,
+        input_note_ids: vec![],
+        input_nullifiers: vec![],
+        pending_change_notes: vec![],
+        pending_refund_note: None,
+        refund_note_id: None,
+        refund_lock_hash: None,
+        refund_recovery_hint: None,
+        out_commitments: vec![],
+        bind_digest: [0u8; 32],
+        recovery_hints: vec![],
+        submitted: true,
+        state,
+        l1_txid: None,
+    };
+    for (st, expected) in [
+        (MeltState::Pending, true),
+        (MeltState::Broadcast, true),
+        (MeltState::Confirmed, false),
+        (MeltState::Refunded, false),
+        (MeltState::Expired, false),
+    ] {
+        let mut d = base.clone();
+        d.pending_melts.insert("mlq_1".into(), mk_melt(st));
+        store.save(&d).unwrap();
+        let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+        assert_eq!(s.has_pending_recovery_work(), expected, "melt state {st:?}");
+        drop(s);
+    }
+
+    // 5. pending_mint_quotes -> true!
+    let mut d = base.clone();
+    d.pending_mint_quotes.insert(
+        "mq_1".into(),
+        PendingMintQuoteRecord {
+            fed_id,
+            quote: MintQuote {
+                quote_id: "mq_1".into(),
+                address: "txsl1zdep".into(),
+                amount_grains: 50_000,
+                credited_grains: 0,
+                confirmations: 0,
+                required_confirmations: 1,
+                state: MintQuoteState::Unpaid,
+                expiry_unix: 2_000_000_000,
+                monitor_until_unix: 2_000_086_400,
+                l1_txid: None,
+                claim_pubkey: None,
+                guardian_sigs: vec![],
+                additional_quote_ids: vec![],
+            },
+            allocated_counter: None,
+            claim_key_index: None,
+        },
+    );
+    store.save(&d).unwrap();
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(s.has_pending_recovery_work());
+    drop(s);
+
+    // 6. recent_issued_mint_quotes: unexpired or 0 -> true; expired in past -> false!
+    for (monitor_until, expected) in [(u64::MAX / 2, true), (0u64, true), (1u64, false)] {
+        let mut d = base.clone();
+        d.recent_issued_mint_quotes.insert(
+            "mq_recent".into(),
+            IssuedMintQuoteRef {
+                fed_id,
+                monitor_until_unix: monitor_until,
+                claim_key_index: Some(0),
+            },
+        );
+        store.save(&d).unwrap();
+        let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+        assert_eq!(
+            s.has_pending_recovery_work(),
+            expected,
+            "monitor_until_unix={monitor_until}"
+        );
+        drop(s);
+    }
+
     let _ = fs::remove_dir_all(&tmp_dir);
 }

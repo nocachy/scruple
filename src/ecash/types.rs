@@ -34,6 +34,8 @@ pub struct EcashActivityRecord {
     pub l1_txid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_id: Option<String>,
     pub timestamp_unix: u64,
 }
 
@@ -46,8 +48,9 @@ pub enum OutgoingTokenStatus {
     Reclaimed,
 }
 
-/// Persisted outgoing bearer token so users can re-copy or 1-click reclaim sent tokens
-/// until the recipient claims them. Zeroized on drop and redacted in `Debug`.
+/// Persisted outgoing bearer token stored in the encrypted wallet outbox so users can
+/// inspect, re-share, check claim status, or 1-click reclaim sent tokens until claimed.
+/// Zeroized on drop and redacted in `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct OutgoingTokenRecord {
     #[zeroize(skip)]
@@ -73,6 +76,15 @@ pub struct OutgoingTokenRecord {
     pub created_unix: u64,
     #[zeroize(skip)]
     pub status: OutgoingTokenStatus,
+    /// Deterministic `send_counters` index when derived via `scruple-ecash-send-secret-v1`
+    /// (`None` for legacy pre-upgrade random-secret records).
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub send_counter: Option<u32>,
+    /// `true` for lock-protected outgoing tokens (P2PK/HTLC) that cannot be reclaimed as bearer tokens.
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub has_lock_descriptor: bool,
 }
 
 impl std::fmt::Debug for OutgoingTokenRecord {
@@ -89,6 +101,8 @@ impl std::fmt::Debug for OutgoingTokenRecord {
             .field("nullifiers_hex", &self.nullifiers_hex)
             .field("created_unix", &self.created_unix)
             .field("status", &self.status)
+            .field("send_counter", &self.send_counter)
+            .field("has_lock_descriptor", &self.has_lock_descriptor)
             .finish()
     }
 }
@@ -132,10 +146,18 @@ pub struct FederationSummary {
     pub epoch_id: u64,
     pub epoch_timestamp: u64,
     pub available_grains: u64,
+    #[serde(default)]
+    pub pending_send_grains: u64,
+    #[serde(default)]
+    pub unclaimed_sent_grains: u64,
     pub pending_melt_grains: u64,
     pub pending_change_grains: u64,
     pub pending_withdrawal_grains: u64,
     pub unspent_note_count: usize,
+    #[serde(default)]
+    pub pending_send_count: usize,
+    #[serde(default)]
+    pub unclaimed_sent_count: usize,
     pub soft_balance_cap_grains: u64,
     pub is_default: bool,
     pub needs_consolidation: bool,
@@ -188,6 +210,18 @@ pub struct PendingWithdrawalView {
     pub required_confirmations: u64,
 }
 
+/// View of an interrupted write-ahead outgoing send awaiting `recover_pending()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSendView {
+    pub request_id: String,
+    pub fed_id: String,
+    pub amount_grains: u64,
+    pub change_grains: u64,
+    pub fee_grains: u64,
+    pub memo: String,
+    pub input_note_count: usize,
+}
+
 /// Full point-in-time snapshot of an `EcashSession` for CLI display and GUI rendering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EcashSnapshot {
@@ -195,6 +229,10 @@ pub struct EcashSnapshot {
     pub sqisign_pubkey_hex: String,
     pub default_soft_balance_cap_grains: u64,
     pub total_available_grains: u64,
+    #[serde(default)]
+    pub total_pending_send_grains: u64,
+    #[serde(default)]
+    pub total_unclaimed_sent_grains: u64,
     pub total_pending_change_grains: u64,
     pub total_pending_deposit_grains: u64,
     pub total_pending_withdrawal_grains: u64,
@@ -205,6 +243,8 @@ pub struct EcashSnapshot {
     pub notes: Vec<NoteSummary>,
     pub pending_deposits: Vec<PendingDepositView>,
     pub pending_withdrawals: Vec<PendingWithdrawalView>,
+    #[serde(default)]
+    pub pending_sends: Vec<PendingSendView>,
     pub outgoing_tokens: Vec<OutgoingTokenRecord>,
     pub activity: Vec<EcashActivityRecord>,
 }
@@ -224,6 +264,8 @@ pub struct LeaveSummary {
     pub removed_notes: usize,
     pub removed_pending_deposits: usize,
     pub removed_pending_withdrawals: usize,
+    #[serde(default)]
+    pub removed_pending_sends: usize,
     pub removed_outgoing_tokens: usize,
     pub dismissed_default_mint: bool,
 }
@@ -237,6 +279,8 @@ pub struct SyncSummary {
     pub polled_withdrawals: usize,
     pub outgoing_claimed_count: usize,
     pub newly_confirmed_withdrawals: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Result of claiming a `PAID` deposit quote into an eCash note.
@@ -345,7 +389,8 @@ pub struct MigrateResult {
     pub migrated_count: usize,
 }
 
-/// Result of deterministically restoring seed-derived notes from a federation.
+/// Result of deterministically restoring seed-derived notes and unclaimed outgoing
+/// sent tokens from a federation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreResult {
     pub fed_id: String,
@@ -353,6 +398,10 @@ pub struct RestoreResult {
     pub total_hints_found: usize,
     pub unspent_notes_restored: usize,
     pub restored_balance_grains: u64,
+    #[serde(default)]
+    pub unclaimed_sent_tokens_restored: usize,
+    #[serde(default)]
+    pub unclaimed_sent_grains: u64,
 }
 
 /// Detailed calculation of maximum sendable or withdrawable grains on a federation,

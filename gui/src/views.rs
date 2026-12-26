@@ -502,7 +502,10 @@ impl ScrupleApp {
                 let transfer_badge = (transfer_pending > 0).then(|| transfer_pending.to_string());
                 let transfer_dot = (transfer_pending > 0).then_some(p.warning);
                 let unclaimed_count = self.ecash.unclaimed_outgoing_count();
-                let activity_badge = (unclaimed_count > 0).then(|| unclaimed_count.to_string());
+                let interrupted_sends_count = self.ecash.pending_send_count();
+                let activity_alert_count = unclaimed_count + interrupted_sends_count;
+                let activity_badge =
+                    (activity_alert_count > 0).then(|| activity_alert_count.to_string());
                 let mint_attention_dot = self
                     .ecash
                     .any_mint_needs_attention()
@@ -1123,6 +1126,8 @@ impl ScrupleApp {
                         .unwrap_or(0);
                     let ecash_pending = self.funded_pending_ecash_grains(Some(snap));
                     let ecash_unclaimed_count = self.ecash.unclaimed_outgoing_count();
+                    let ecash_unclaimed_grains = self.ecash.unclaimed_outgoing_grains();
+                    let ecash_pending_sends = self.ecash.pending_send_count();
                     let ecash_needs_attention = self.ecash.any_mint_needs_attention();
                     let combined_ready = bal.spendable.saturating_add(ecash_avail);
                     let combined_pending = saving_total
@@ -1236,21 +1241,40 @@ impl ScrupleApp {
                                 if resp.clicked() {
                                     app.tab = Tab::Mints;
                                 }
-                            } else if ecash_pending > 0 || ecash_unclaimed_count > 0 {
+                            } else if ecash_pending_sends > 0
+                                || ecash_pending > 0
+                                || ecash_unclaimed_count > 0
+                            {
                                 let mut parts = Vec::new();
+                                if ecash_pending_sends > 0 {
+                                    parts.push(format!(
+                                        "{ecash_pending_sends} interrupted send{}",
+                                        if ecash_pending_sends == 1 { "" } else { "s" }
+                                    ));
+                                }
                                 if ecash_pending > 0 {
                                     parts.push(format!("{} pending", fmt_xsl_clean(ecash_pending)));
                                 }
                                 if ecash_unclaimed_count > 0 {
                                     parts.push(format!(
-                                        "{ecash_unclaimed_count} waiting to be claimed"
+                                        "{ecash_unclaimed_count} in Outbox ({})",
+                                        fmt_xsl_clean(ecash_unclaimed_grains)
                                     ));
                                 }
-                                ui.label(
-                                    RichText::new(parts.join(" · "))
-                                        .font(FontId::new(12.0, FontFamily::Proportional))
-                                        .color(p.warning),
-                                );
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(parts.join(" · "))
+                                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                                .color(p.warning),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    app.ecash.activity_filter = ActivityPocketFilter::Spending;
+                                    app.tab = Tab::Activity;
+                                }
                             } else {
                                 ui.add_space(16.0);
                             }
@@ -1960,7 +1984,13 @@ impl ScrupleApp {
                     return;
                 }
 
-                // Calm top banner ONLY if there are unclaimed sent payments
+                // Interrupted sends (WAL) recovery banner ONLY if any interrupted sends exist
+                self.render_interrupted_sends_banner(ui, p);
+
+                // Restore summary banner when unclaimed sent tokens were restored from backup phrase
+                self.render_restore_notice_banner(ui, p, false);
+
+                // Calm top Outbox card ONLY if there are unclaimed (or resolved) sent payments
                 self.render_unclaimed_payments_banner(ui, p);
 
                 // Calm read-only in-progress transfers card ONLY if visible Saving <-> Spending transfers exist

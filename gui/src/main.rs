@@ -3160,6 +3160,8 @@ mod tests {
             sqisign_pubkey_hex: "11".repeat(83),
             default_soft_balance_cap_grains: 10_000_000_000,
             total_available_grains: 450_000_000,
+            total_pending_send_grains: 0,
+            total_unclaimed_sent_grains: 15_000_000,
             total_pending_change_grains: 25_000_000,
             total_pending_deposit_grains: 100_000_000,
             total_pending_withdrawal_grains: 50_000_000,
@@ -3198,10 +3200,14 @@ mod tests {
                     epoch_id: 12,
                     epoch_timestamp: 1_700_000_000,
                     available_grains: 400_000_000,
+                    pending_send_grains: 0,
+                    unclaimed_sent_grains: 15_000_000,
                     pending_melt_grains: 75_000_000,
                     pending_change_grains: 25_000_000,
                     pending_withdrawal_grains: 50_000_000,
                     unspent_note_count: 3,
+                    pending_send_count: 0,
+                    unclaimed_sent_count: 1,
                     soft_balance_cap_grains: 10_000_000_000,
                     is_default: true,
                     needs_consolidation: false,
@@ -3234,10 +3240,14 @@ mod tests {
                     epoch_id: 3,
                     epoch_timestamp: 1_700_000_000,
                     available_grains: 50_000_000,
+                    pending_send_grains: 0,
+                    unclaimed_sent_grains: 0,
                     pending_melt_grains: 0,
                     pending_change_grains: 0,
                     pending_withdrawal_grains: 0,
                     unspent_note_count: 1,
+                    pending_send_count: 0,
+                    unclaimed_sent_count: 0,
                     soft_balance_cap_grains: 5_000_000_000,
                     is_default: false,
                     needs_consolidation: true,
@@ -3279,6 +3289,7 @@ mod tests {
                 confirmations: 0,
                 required_confirmations: 1,
             }],
+            pending_sends: Vec::new(),
             outgoing_tokens: vec![OutgoingTokenRecord {
                 id: "out_1".into(),
                 fed_id: fed_a.clone(),
@@ -3291,6 +3302,8 @@ mod tests {
                 nullifiers_hex: vec!["33".repeat(32)],
                 created_unix: 1_700_000_500,
                 status: OutgoingTokenStatus::Unclaimed,
+                send_counter: Some(0),
+                has_lock_descriptor: false,
             }],
             activity: vec![
                 EcashActivityRecord {
@@ -3302,6 +3315,7 @@ mod tests {
                     memo: None,
                     l1_txid: Some("ab".repeat(32)),
                     quote_id: Some("mq_0".into()),
+                    sent_id: None,
                     timestamp_unix: 1_700_000_100,
                 },
                 EcashActivityRecord {
@@ -3313,6 +3327,7 @@ mod tests {
                     memo: Some("Coffee split".into()),
                     l1_txid: None,
                     quote_id: None,
+                    sent_id: Some("out_1".into()),
                     timestamp_unix: 1_700_000_500,
                 },
             ],
@@ -3476,8 +3491,64 @@ mod tests {
                 run_check(&mut app, w, "transfer completed");
                 app.ecash.last_completed_transfer = None;
 
-                // Activity: All, Spending, Saving
+                // Activity: All, Spending, Saving (with Outbox, resolved items, restore notice, and interrupted sends)
                 app.tab = Tab::Activity;
+                if let Some(es) = app.ecash.snapshot.as_mut() {
+                    if es.pending_sends.is_empty() {
+                        es.pending_sends.push(scruple::ecash::PendingSendView {
+                            request_id: "swap_wal_1".into(),
+                            fed_id: fed_id.clone(),
+                            amount_grains: 25_000_000,
+                            change_grains: 50_000_000,
+                            fee_grains: 1_000,
+                            memo: "Interrupted coffee".into(),
+                            input_note_count: 1,
+                        });
+                        es.total_pending_send_grains = 75_001_000;
+                    }
+                    if es.outgoing_tokens.len() == 1 {
+                        es.outgoing_tokens
+                            .push(scruple::ecash::OutgoingTokenRecord {
+                                id: "restored_aaaa_t2_l8".into(),
+                                fed_id: fed_id.clone(),
+                                amount_grains: 10_000_000,
+                                fee_grains: 1_000,
+                                memo: String::new(),
+                                token: "scashA_mock_restored_token".into(),
+                                tree_id: 2,
+                                leaf_indices: vec![8],
+                                nullifiers_hex: vec!["44".repeat(32)],
+                                created_unix: 1_700_000_600,
+                                status: scruple::ecash::OutgoingTokenStatus::Unclaimed,
+                                send_counter: Some(1),
+                                has_lock_descriptor: false,
+                            });
+                        es.outgoing_tokens
+                            .push(scruple::ecash::OutgoingTokenRecord {
+                                id: "swap_claimed_1".into(),
+                                fed_id: fed_id.clone(),
+                                amount_grains: 5_000_000,
+                                fee_grains: 1_000,
+                                memo: "Claimed tip".into(),
+                                token: "scashA_mock_claimed_token".into(),
+                                tree_id: 2,
+                                leaf_indices: vec![9],
+                                nullifiers_hex: vec!["55".repeat(32)],
+                                created_unix: 1_700_000_400,
+                                status: scruple::ecash::OutgoingTokenStatus::Claimed,
+                                send_counter: Some(0),
+                                has_lock_descriptor: false,
+                            });
+                    }
+                }
+                app.ecash.last_restore_notice = Some(crate::ecash::RestoreSummaryNotice {
+                    fed_name: "Scruple Testnet Mint".into(),
+                    unspent_notes_restored: 2,
+                    restored_balance_grains: 400_000_000,
+                    unclaimed_sent_tokens_restored: 1,
+                    unclaimed_sent_grains: 10_000_000,
+                });
+                app.ecash.outbox_show_resolved = true;
                 for f in [
                     ActivityPocketFilter::All,
                     ActivityPocketFilter::Spending,
@@ -3487,12 +3558,42 @@ mod tests {
                     run_check(&mut app, w, &format!("activity {f:?}"));
                 }
 
-                // Mints: collapsed, expanded
+                // Mints: collapsed, expanded, plus OutgoingTokenQr & LeaveMint modals
                 app.tab = Tab::Mints;
                 app.ecash.expanded_mints.clear();
                 run_check(&mut app, w, "mints collapsed");
                 app.ecash.expanded_mints.insert(fed_id.clone());
                 run_check(&mut app, w, "mints expanded");
+                app.ecash.modal = Some(crate::ecash::EcashModal::OutgoingTokenQr {
+                    outgoing_id: "restored_aaaa_t2_l8".into(),
+                    fed_name: "Scruple Testnet Mint".into(),
+                    amount_grains: 10_000_000,
+                    memo: String::new(),
+                    token: zeroize::Zeroizing::new("scashA_mock_restored_token".into()),
+                    show_code: true,
+                    has_lock_descriptor: false,
+                    is_restored: true,
+                });
+                run_check(&mut app, w, "modal outgoing qr+code");
+                app.ecash.modal = Some(crate::ecash::EcashModal::LeaveMint {
+                    fed_id: fed_id.clone(),
+                    display_name: "Scruple Testnet Mint".into(),
+                    available_grains: 400_000_000,
+                    pending_change_grains: 25_000_000,
+                    pending_deposits: 1,
+                    pending_deposit_grains: 100_000_000,
+                    pending_withdrawals: 1,
+                    pending_sends: 1,
+                    pending_send_grains: 75_001_000,
+                    unclaimed_outgoing: 2,
+                    unclaimed_outgoing_grains: 25_000_000,
+                    legacy_unclaimed_outgoing: 1,
+                    confirm_understood: false,
+                });
+                run_check(&mut app, w, "modal leave mint safety");
+                app.ecash.modal = None;
+                app.ecash.last_restore_notice = None;
+                app.ecash.outbox_show_resolved = false;
                 app.ecash.expanded_mints.clear();
 
                 app.tab = Tab::Node;
@@ -5101,6 +5202,283 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("Connect The Nostr Mint")),
             "Mainnet Send empty state must offer Connect The Nostr Mint: {send_no_mint_texts:?}"
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn ecash_sent_token_outbox_restore_interrupted_send_and_leave_mint_safety_copy() {
+        use crate::ecash::{ActivityPocketFilter, EcashModal, MoneyPocket, RestoreSummaryNotice};
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::ecash::{
+            OutgoingTokenRecord, OutgoingTokenStatus, PendingSendView, SendTokenResult,
+        };
+
+        let (mut app, tmp_dir) = make_headless_test_app("ecash_safety_parity", Tab::Send);
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        let fed_id = ecash_snap.federations[0].federation_id.clone();
+        ecash_snap.pending_sends.push(PendingSendView {
+            request_id: "swap_wal_interrupted".into(),
+            fed_id: fed_id.clone(),
+            amount_grains: 25_000_000,
+            change_grains: 50_000_000,
+            fee_grains: 1_000,
+            memo: "Mid-flight send".into(),
+            input_note_count: 1,
+        });
+        ecash_snap.total_pending_send_grains = 75_001_000;
+        ecash_snap.outgoing_tokens.push(OutgoingTokenRecord {
+            id: "restored_aaaa_t2_l12".into(),
+            fed_id: fed_id.clone(),
+            amount_grains: 20_000_000,
+            fee_grains: 1_000,
+            memo: String::new(),
+            token: "scashA_restored_cross_device_token".into(),
+            tree_id: 2,
+            leaf_indices: vec![12],
+            nullifiers_hex: vec!["77".repeat(32)],
+            created_unix: 1_700_000_700,
+            status: OutgoingTokenStatus::Unclaimed,
+            send_counter: Some(2),
+            has_lock_descriptor: false,
+        });
+        ecash_snap.total_unclaimed_sent_grains = 35_000_000;
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap);
+        app.ecash.last_restore_notice = Some(RestoreSummaryNotice {
+            fed_name: "Scruple Testnet Mint".into(),
+            unspent_notes_restored: 3,
+            restored_balance_grains: 400_000_000,
+            unclaimed_sent_tokens_restored: 1,
+            unclaimed_sent_grains: 20_000_000,
+        });
+
+        let snap = app.snapshot.lock().unwrap().clone();
+        let ctx = egui::Context::default();
+        let render_texts = |app: &mut ScrupleApp| -> Vec<String> {
+            let mut last = Vec::new();
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 860.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+                out.textures_delta.clear();
+                last = collect_painted_texts(&out);
+            }
+            last
+        };
+
+        // 1. Send Ready reassures user token is saved in Outbox and persists across tab navigation.
+        app.tab = Tab::Send;
+        app.ecash.send_pocket = MoneyPocket::Spending;
+        app.ecash.last_sent_token = Some(SendTokenResult {
+            outgoing_id: "swap_live_1".into(),
+            fed_id: fed_id.clone(),
+            token: "scashA_live_payment_token".into(),
+            amount_grains: 12_500_000,
+            fee_grains: 1_000,
+            change_grains: 87_499_000,
+            memo: "Dinner".into(),
+            consolidated_swaps: 0,
+        });
+        let send_texts = render_texts(&mut app);
+        assert!(
+            send_texts
+                .iter()
+                .any(|t| t.contains("Saved in your Outbox") && t.contains("will not lose")),
+            "Send Ready must reassure user token is saved in Outbox: {send_texts:?}"
+        );
+        assert!(
+            send_texts.iter().any(|t| t.contains("Recover Now")),
+            "Send view must surface interrupted pending sends with Recover Now: {send_texts:?}"
+        );
+
+        // Navigate away to Overview & Activity, then back to Send: generated token MUST persist!
+        app.tab = Tab::Overview;
+        let _ = render_texts(&mut app);
+        app.tab = Tab::Activity;
+        app.ecash.activity_filter = ActivityPocketFilter::Spending;
+        let act_texts = render_texts(&mut app);
+        assert!(
+            act_texts.iter().any(|t| t.contains("Recover Now")),
+            "Activity must render interrupted sends recovery action: {act_texts:?}"
+        );
+        assert!(
+            act_texts.iter().any(|t| t.contains("Check Status")),
+            "Activity Outbox must provide Check Status button: {act_texts:?}"
+        );
+        assert!(
+            act_texts.iter().any(|t| t.contains("QR / Code")),
+            "Activity Outbox must provide QR / Code action: {act_texts:?}"
+        );
+        assert!(
+            act_texts.iter().any(|t| t.contains("Reclaim")),
+            "Activity Outbox must provide 1-click Reclaim action: {act_texts:?}"
+        );
+        assert!(
+            act_texts.iter().any(|t| t.contains("Restored")),
+            "Restored unclaimed sent token must be labeled in Outbox: {act_texts:?}"
+        );
+        assert!(
+            act_texts
+                .iter()
+                .any(|t| t.contains("kept separate from spendable balance")),
+            "Restore notice must state unclaimed sends are not auto-mixed into spendable balance: {act_texts:?}"
+        );
+
+        app.tab = Tab::Send;
+        assert!(
+            app.ecash
+                .last_sent_token
+                .as_ref()
+                .is_some_and(|s| s.outgoing_id == "swap_live_1"),
+            "Generated sent token must persist across tab switches"
+        );
+
+        // 2. LeaveMint modal accurately warns about pending deposit quote IDs, interrupted sends,
+        //    unclaimed sent payments, and requires explicit confirmation checkbox.
+        app.tab = Tab::Mints;
+        app.ecash.modal = Some(EcashModal::LeaveMint {
+            fed_id,
+            display_name: "Scruple Testnet Mint".into(),
+            available_grains: 400_000_000,
+            pending_change_grains: 25_000_000,
+            pending_deposits: 1,
+            pending_deposit_grains: 100_000_000,
+            pending_withdrawals: 1,
+            pending_sends: 1,
+            pending_send_grains: 75_001_000,
+            unclaimed_outgoing: 2,
+            unclaimed_outgoing_grains: 35_000_000,
+            legacy_unclaimed_outgoing: 0,
+            confirm_understood: false,
+        });
+        let leave_texts = render_texts(&mut app);
+        assert!(
+            leave_texts
+                .iter()
+                .any(|t| t.contains("NOT auto-discovered from your 24-word seed alone")),
+            "LeaveMint must warn about pending deposit quote IDs: {leave_texts:?}"
+        );
+        assert!(
+            leave_texts
+                .iter()
+                .any(|t| t.contains("Interrupted pending sends")),
+            "LeaveMint must warn about interrupted pending sends: {leave_texts:?}"
+        );
+        assert!(
+            leave_texts
+                .iter()
+                .any(|t| t.contains("Unclaimed sent payments in Outbox")),
+            "LeaveMint must warn about unclaimed sent payments: {leave_texts:?}"
+        );
+        assert!(
+            leave_texts
+                .iter()
+                .any(|t| t.contains("I understand the risks above")),
+            "LeaveMint must require explicit confirmation checkbox: {leave_texts:?}"
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn delete_wallet_dialog_warns_about_encrypted_outbox_records_and_legacy_secrets() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::ecash::{OutgoingTokenRecord, OutgoingTokenStatus};
+
+        let (mut app, tmp_dir) =
+            make_headless_test_app("delete_wallet_ecash_warning", Tab::Overview);
+        let active_path = {
+            let guard = app.active_wallet.lock().unwrap();
+            guard.as_ref().unwrap().path.clone()
+        };
+
+        // Case A: Open wallet holding a legacy (pre-upgrade, `send_counter: None`) unclaimed outgoing token.
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        let fed_id = ecash_snap.federations[0].federation_id.clone();
+        ecash_snap.outgoing_tokens.push(OutgoingTokenRecord {
+            id: "legacy_out_1".into(),
+            fed_id,
+            amount_grains: 10_000_000,
+            fee_grains: 1_000,
+            memo: "pre-upgrade".into(),
+            token: "scashA_legacy_token".into(),
+            tree_id: 1,
+            leaf_indices: vec![7],
+            nullifiers_hex: vec!["88".repeat(32)],
+            created_unix: 1_700_000_100,
+            status: OutgoingTokenStatus::Unclaimed,
+            send_counter: None,
+            has_lock_descriptor: false,
+        });
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap);
+        app.dialog = Some(Dialog::DeleteWallet {
+            name: "testwallet".into(),
+            path: active_path,
+        });
+
+        let snap = app.snapshot.lock().unwrap().clone();
+        let ctx = egui::Context::default();
+        let render_texts = |app: &mut ScrupleApp| -> Vec<String> {
+            let mut last = Vec::new();
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 860.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+                out.textures_delta.clear();
+                last = collect_painted_texts(&out);
+            }
+            last
+        };
+
+        let open_texts = render_texts(&mut app);
+        assert!(
+            open_texts
+                .iter()
+                .any(|t| t.contains("encrypted outbox token records")),
+            "DeleteWallet must warn about encrypted outbox token records: {open_texts:?}"
+        );
+        assert!(
+            open_texts
+                .iter()
+                .any(|t| t.contains("legacy/pre-upgrade bearer secrets")
+                    && t.contains("cannot be recovered from your 24-word seed")),
+            "DeleteWallet must warn about legacy/pre-upgrade bearer secrets: {open_texts:?}"
+        );
+        assert!(
+            open_texts
+                .iter()
+                .any(|t| t.contains("legacy token(s) NOT recoverable from seed")),
+            "DeleteWallet must explicitly call out open legacy unclaimed tokens: {open_texts:?}"
+        );
+        assert!(
+            !open_texts.iter().any(|t| t.contains("local outbox memos")),
+            "DeleteWallet must not undersell outbox records as 'local outbox memos': {open_texts:?}"
+        );
+
+        // Case B: Closed wallet with an existing `.ecash/` sidecar directory on disk.
+        let closed_wallet_path = tmp_dir.join("closed.wallet");
+        let closed_ecash_dir = scruple::ecash::ecash_sidecar_dir(&closed_wallet_path);
+        std::fs::create_dir_all(&closed_ecash_dir).unwrap();
+        app.dialog = Some(Dialog::DeleteWallet {
+            name: "closed".into(),
+            path: closed_wallet_path,
+        });
+
+        let closed_texts = render_texts(&mut app);
+        assert!(
+            closed_texts
+                .iter()
+                .any(|t| t.contains("pending deposit quote IDs")
+                    && t.contains("encrypted outbox token records")
+                    && t.contains("legacy/pre-upgrade bearer secrets not recoverable from your 24-word seed")),
+            "Closed DeleteWallet with .ecash/ dir must warn about deposit quotes & encrypted outbox records: {closed_texts:?}"
         );
 
         shutdown_headless_test_app(app, tmp_dir);

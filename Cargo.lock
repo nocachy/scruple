@@ -3059,6 +3059,7 @@ dependencies = [
  "blake3",
  "chacha20poly1305",
  "clap",
+ "fips204",
  "hex",
  "libc",
  "rand 0.8.8",
@@ -3084,7 +3085,7 @@ dependencies = [
 [[package]]
 name = "scruple-cash-core"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=43ee6b8173647fd3764d93faeef9b3bf1dd2c40e#43ee6b8173647fd3764d93faeef9b3bf1dd2c40e"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=909ee436b7861db2b3490f6859fede1da90e016f#909ee436b7861db2b3490f6859fede1da90e016f"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -3104,7 +3105,7 @@ dependencies = [
 [[package]]
 name = "scruple-cash-wallet"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=43ee6b8173647fd3764d93faeef9b3bf1dd2c40e#43ee6b8173647fd3764d93faeef9b3bf1dd2c40e"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=909ee436b7861db2b3490f6859fede1da90e016f#909ee436b7861db2b3490f6859fede1da90e016f"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3127,7 +3128,7 @@ dependencies = [
 [[package]]
 name = "scruple-cash-zk"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=43ee6b8173647fd3764d93faeef9b3bf1dd2c40e#43ee6b8173647fd3764d93faeef9b3bf1dd2c40e"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=909ee436b7861db2b3490f6859fede1da90e016f#909ee436b7861db2b3490f6859fede1da90e016f"
 dependencies = [
  "blake3",
  "rayon",

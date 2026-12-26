@@ -19,8 +19,8 @@ use scruple::crypto::{
 use scruple::ecash::{
     decode_token_preview, parse_mint_urls, CustodyMode, EcashActivityKind, EcashSnapshot,
     FederationStatus, FederationSummary, MeltSpeed, MeltState, MintQuoteState, OutgoingTokenRecord,
-    OutgoingTokenStatus, PendingDepositView, PendingWithdrawalView, DEFAULT_RESTORE_GAP_LIMIT,
-    DEFAULT_SOFT_BALANCE_CAP_GRAINS, MAX_MEMO_LEN,
+    OutgoingTokenStatus, PendingDepositView, PendingSendView, PendingWithdrawalView,
+    DEFAULT_RESTORE_GAP_LIMIT, DEFAULT_SOFT_BALANCE_CAP_GRAINS, MAX_MEMO_LEN,
 };
 use scruple::params::{
     Network, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE,
@@ -30,8 +30,8 @@ use scruple::types::{OutPoint, Transaction, Utxo};
 use scruple::wallet::{TxBuildPreview, TxDirection};
 
 use crate::ecash::{
-    is_deposit_active, is_withdrawal_active, normalize_deposit_address, EcashCommand, EcashModal,
-    TransferDirection, WithdrawDestMode,
+    is_deposit_active, is_withdrawal_active, normalize_deposit_address, ActivityPocketFilter,
+    EcashCommand, EcashModal, TransferDirection, WithdrawDestMode,
 };
 use crate::explorer;
 use crate::icons::{paint_icon, Icon};
@@ -580,6 +580,7 @@ impl ScrupleApp {
                 centered_column(ui, CENTERED_CARD_MAX_W, |ui| {
                     ui.spacing_mut().item_spacing.y = 14.0;
                     self.render_ecash_connection_banners(ui, p);
+                    self.render_interrupted_sends_banner(ui, p);
 
                     // STATE B — Working
                     if self.ecash.send_in_flight {
@@ -590,7 +591,7 @@ impl ScrupleApp {
                         };
                         card(ui, p, |ui| {
                             ui.vertical_centered(|ui| {
-                                ui.add_space(44.0);
+                                ui.add_space(40.0);
                                 ui.add(egui::Spinner::new().size(28.0).color(p.accent));
                                 ui.add_space(14.0);
                                 ui.label(
@@ -598,7 +599,18 @@ impl ScrupleApp {
                                         .font(FontId::new(15.0, font_semibold()))
                                         .color(p.text_primary),
                                 );
-                                ui.add_space(44.0);
+                                ui.add_space(8.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Safely tracked — if interrupted, your payment recovers automatically into the Outbox.",
+                                        )
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(36.0);
                             });
                         });
                         return;
@@ -629,6 +641,19 @@ impl ScrupleApp {
                                 ui.add_space(10.0);
                                 let qr_px = (ui.available_width() - 48.0).clamp(160.0, 210.0);
                                 qr_card(ui, p, &sent.token, qr_px);
+                            });
+
+                            inset_well(ui, p, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Saved in your Outbox (Activity) until claimed — closing this screen or switching tabs will not lose this payment. Unclaimed payments can also be recovered from your 24-word backup phrase.",
+                                        )
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
                             });
 
                             let copied = self.was_just_copied("last_sent_payment");
@@ -923,7 +948,43 @@ impl ScrupleApp {
                                 Some("Preparing payment…"),
                             );
                         }
+
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Created payments are saved in your Outbox until claimed so you can re-copy or reclaim them anytime.",
+                                )
+                                .font(FontId::new(11.5, FontFamily::Proportional))
+                                .color(p.text_muted),
+                            )
+                            .wrap(),
+                        );
                     });
+
+                    let unclaimed_cnt = self.ecash.unclaimed_outgoing_count();
+                    if unclaimed_cnt > 0 {
+                        let unclaimed_amt = self.ecash.unclaimed_outgoing_grains();
+                        ui.vertical_centered(|ui| {
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{unclaimed_cnt} unclaimed payment{} in Outbox ({}) →",
+                                            if unclaimed_cnt == 1 { "" } else { "s" },
+                                            fmt_xsl_clean(unclaimed_amt)
+                                        ))
+                                        .font(FontId::new(12.5, font_semibold()))
+                                        .color(p.accent),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                self.ecash.activity_filter = ActivityPocketFilter::Spending;
+                                self.tab = Tab::Activity;
+                            }
+                        });
+                    }
                 });
 
                 ui.add_space(16.0);
@@ -3141,34 +3202,299 @@ impl ScrupleApp {
 
     // ------------------------------------------------------------ Activity helpers
 
-    /// Calm top banner on Activity (`All` or `Spending`) shown ONLY if unclaimed outgoing
-    /// payments exist. Lets the user copy, show QR, or cancel & reclaim in one click.
-    pub(crate) fn render_unclaimed_payments_banner(&mut self, ui: &mut Ui, p: &Palette) {
-        let unclaimed: Vec<OutgoingTokenRecord> = self
+    /// Prominent recovery banner shown ONLY when interrupted write-ahead sends exist in
+    /// `snap.pending_sends`. Surfaces each interrupted send and provides 1-click recovery.
+    pub(crate) fn render_interrupted_sends_banner(&mut self, ui: &mut Ui, p: &Palette) {
+        let pending_sends: Vec<PendingSendView> = self
             .ecash
             .snapshot
             .as_ref()
-            .map(|es| {
-                es.outgoing_tokens
-                    .iter()
-                    .filter(|t| t.status == OutgoingTokenStatus::Unclaimed)
-                    .cloned()
-                    .collect()
-            })
+            .map(|es| es.pending_sends.clone())
             .unwrap_or_default();
 
-        if unclaimed.is_empty() {
+        if pending_sends.is_empty() {
             return;
         }
 
         let busy = self.ecash.busy_label.is_some();
+        let total_locked = self.ecash.pending_send_grains();
+        let mut trigger_recover = false;
+
+        egui::Frame::new()
+            .fill(p.tint(p.warning))
+            .stroke(Stroke::new(1.0, p.tint_border(p.warning)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                toolbar_row(
+                    ui,
+                    26.0,
+                    120.0,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Interrupted payment{} awaiting recovery ({})",
+                                        if pending_sends.len() == 1 { "" } else { "s" },
+                                        pending_sends.len()
+                                    ))
+                                    .font(FontId::new(13.5, font_bold()))
+                                    .color(p.warning),
+                                );
+                                if total_locked > 0 {
+                                    pill_badge(ui, p, &fmt_xsl_clean(total_locked), p.warning);
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "A send was interrupted before confirmation. Recover now to place the token in your Outbox or unlock your balance.",
+                                    )
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    },
+                    |ui| {
+                        if small_pill_button(
+                            ui,
+                            p,
+                            "Recover Now",
+                            Some(Icon::Refresh),
+                            Some(p.warning),
+                        )
+                        .clicked()
+                            && !busy
+                        {
+                            trigger_recover = true;
+                        }
+                    },
+                );
+
+                for (idx, ps) in pending_sends.iter().enumerate() {
+                    if idx > 0 {
+                        hairline(ui, p);
+                    }
+                    let fed_name = self.ecash.fed_name(&ps.fed_id);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                        ui.label(
+                            RichText::new(fmt_xsl_clean(ps.amount_grains))
+                                .font(FontId::new(13.0, font_semibold()))
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("· {fed_name}"))
+                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                .color(p.text_secondary),
+                        );
+                        if !ps.memo.is_empty() {
+                            ui.label(
+                                RichText::new(format!("· {}", short(&ps.memo, 18)))
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_secondary),
+                            );
+                        }
+                    });
+                }
+            });
+
+        if trigger_recover {
+            self.ecash.send_command(
+                EcashCommand::RecoverPending,
+                Some("Recovering interrupted payment…"),
+            );
+        }
+    }
+
+    /// Calm banner reporting the result of a BIP-39 backup-phrase restore, especially when
+    /// unclaimed outgoing sent tokens were restored into the Outbox (never auto-spendable).
+    pub(crate) fn render_restore_notice_banner(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        show_open_outbox_btn: bool,
+    ) {
+        let Some(notice) = self.ecash.last_restore_notice.clone() else {
+            return;
+        };
+        if !show_open_outbox_btn && notice.unclaimed_sent_tokens_restored == 0 {
+            return;
+        }
+
+        let mut open_outbox = false;
+        let mut dismiss = false;
+
+        egui::Frame::new()
+            .fill(p.tint(p.accent))
+            .stroke(Stroke::new(1.0, p.tint_border(p.accent)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                toolbar_row(
+                    ui,
+                    26.0,
+                    if show_open_outbox_btn && notice.unclaimed_sent_tokens_restored > 0 {
+                        175.0
+                    } else {
+                        76.0
+                    },
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Backup phrase restore complete · {}",
+                                    notice.fed_name
+                                ))
+                                .font(FontId::new(13.0, font_bold()))
+                                .color(p.accent),
+                            );
+                            let mut parts = vec![format!(
+                                "Spendable restored: {} ({} note{})",
+                                fmt_xsl_clean(notice.restored_balance_grains),
+                                notice.unspent_notes_restored,
+                                if notice.unspent_notes_restored == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            )];
+                            if notice.unclaimed_sent_tokens_restored > 0 {
+                                parts.push(format!(
+                                    "Outbox: {} unclaimed sent payment{} ({}) — kept separate from spendable balance until you reclaim them",
+                                    notice.unclaimed_sent_tokens_restored,
+                                    if notice.unclaimed_sent_tokens_restored == 1 {
+                                        ""
+                                    } else {
+                                        "s"
+                                    },
+                                    fmt_xsl_clean(notice.unclaimed_sent_grains),
+                                ));
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(parts.join(" · "))
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    },
+                    |ui| {
+                        if show_open_outbox_btn
+                            && notice.unclaimed_sent_tokens_restored > 0
+                            && small_pill_button(
+                                ui,
+                                p,
+                                "Open Outbox",
+                                Some(Icon::ArrowUpRight),
+                                Some(p.accent),
+                            )
+                            .clicked()
+                        {
+                            open_outbox = true;
+                        }
+                        if small_pill_button(ui, p, "Dismiss", None, None).clicked() {
+                            dismiss = true;
+                        }
+                    },
+                );
+            });
+
+        if open_outbox {
+            self.ecash.activity_filter = ActivityPocketFilter::Spending;
+            self.tab = Tab::Activity;
+        }
+        if dismiss {
+            self.ecash.last_restore_notice = None;
+        }
+    }
+
+    /// Desktop Sent Outbox card on Activity (`All` or `Spending`) shown whenever any unclaimed
+    /// or resolved sent tokens exist. Supports Copy, View QR/Code, Check Status, 1-click Reclaim
+    /// (for bearer tokens), and Dismiss (for resolved Claimed/Reclaimed records only).
+    pub(crate) fn render_unclaimed_payments_banner(&mut self, ui: &mut Ui, p: &Palette) {
+        let all_outgoing: Vec<OutgoingTokenRecord> = self
+            .ecash
+            .snapshot
+            .as_ref()
+            .map(|es| es.outgoing_tokens.clone())
+            .unwrap_or_default();
+
+        if all_outgoing.is_empty() {
+            return;
+        }
+
+        let unclaimed: Vec<&OutgoingTokenRecord> = all_outgoing
+            .iter()
+            .filter(|t| t.status == OutgoingTokenStatus::Unclaimed)
+            .collect();
+        let resolved: Vec<&OutgoingTokenRecord> = all_outgoing
+            .iter()
+            .filter(|t| t.status != OutgoingTokenStatus::Unclaimed)
+            .collect();
+
+        let busy = self.ecash.busy_label.is_some();
+        let unclaimed_grains: u64 = unclaimed
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(t.amount_grains));
+        let mut check_status = false;
+        let mut dismiss_id: Option<String> = None;
 
         compact_card(ui, p, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(
-                RichText::new("Waiting to be claimed")
-                    .font(FontId::new(13.5, font_bold()))
-                    .color(p.text_primary),
+
+            toolbar_row(
+                ui,
+                26.0,
+                115.0,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                        let title = if unclaimed.is_empty() {
+                            "Sent Outbox"
+                        } else {
+                            "Sent Outbox · Waiting to be claimed"
+                        };
+                        ui.label(
+                            RichText::new(title)
+                                .font(FontId::new(13.5, font_bold()))
+                                .color(p.text_primary),
+                        );
+                        if unclaimed_grains > 0 {
+                            pill_badge(ui, p, &fmt_xsl_clean(unclaimed_grains), p.warning);
+                        }
+                    });
+                },
+                |ui| {
+                    if !unclaimed.is_empty()
+                        && small_pill_button(
+                            ui,
+                            p,
+                            "Check Status",
+                            Some(Icon::Refresh),
+                            Some(p.accent),
+                        )
+                        .on_hover_text(
+                            "Check with mint guardians whether sent payments were claimed",
+                        )
+                        .clicked()
+                        && !busy
+                    {
+                        check_status = true;
+                    }
+                },
             );
 
             for (idx, tok) in unclaimed.iter().enumerate() {
@@ -3176,22 +3502,35 @@ impl ScrupleApp {
                     hairline(ui, p);
                 }
                 let fed_name = self.ecash.fed_name(&tok.fed_id);
+                let is_restored = tok.id.starts_with("restored_");
                 toolbar_row(
                     ui,
                     28.0,
-                    200.0,
+                    220.0,
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
                             ui.label(
                                 RichText::new(fmt_xsl_clean(tok.amount_grains))
                                     .font(FontId::new(13.5, font_bold()))
                                     .color(p.text_primary),
                             );
+                            if is_restored {
+                                pill_badge(ui, p, "Restored", p.accent);
+                            }
+                            if tok.has_lock_descriptor {
+                                pill_badge(ui, p, "Locked", p.info);
+                            }
                             if !tok.memo.is_empty() {
                                 ui.label(
                                     RichText::new(format!("· {}", short(&tok.memo, 18)))
                                         .font(FontId::new(12.5, FontFamily::Proportional))
+                                        .color(p.text_secondary),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("· {fed_name}"))
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
                                         .color(p.text_secondary),
                                 );
                             }
@@ -3218,17 +3557,27 @@ impl ScrupleApp {
                             self.mark_copied(&ckey);
                             self.set_ok("Payment copied to clipboard.");
                         }
-                        if small_pill_button(ui, p, "QR", Some(Icon::Qr), None).clicked() {
+                        if small_pill_button(ui, p, "QR / Code", Some(Icon::Qr), None).clicked() {
                             self.ecash.modal = Some(EcashModal::OutgoingTokenQr {
                                 outgoing_id: tok.id.clone(),
                                 fed_name: fed_name.clone(),
                                 amount_grains: tok.amount_grains,
                                 memo: tok.memo.clone(),
                                 token: Zeroizing::new(tok.token.clone()),
+                                show_code: false,
+                                has_lock_descriptor: tok.has_lock_descriptor,
+                                is_restored,
                             });
                         }
-                        if small_pill_button(ui, p, "Cancel", Some(Icon::Repeat), Some(p.warning))
-                            .on_hover_text("Cancel this payment and return funds to Spending")
+                        if !tok.has_lock_descriptor
+                            && small_pill_button(
+                                ui,
+                                p,
+                                "Reclaim",
+                                Some(Icon::Repeat),
+                                Some(p.warning),
+                            )
+                            .on_hover_text("Reclaim this unclaimed payment back into Spending")
                             .clicked()
                             && !busy
                         {
@@ -3242,7 +3591,79 @@ impl ScrupleApp {
                     },
                 );
             }
+
+            if !resolved.is_empty() {
+                if !unclaimed.is_empty() {
+                    hairline(ui, p);
+                }
+                subtle_disclosure(
+                    ui,
+                    p,
+                    &format!("Resolved sent payments ({})", resolved.len()),
+                    &mut self.ecash.outbox_show_resolved,
+                );
+                if self.ecash.outbox_show_resolved {
+                    for (idx, tok) in resolved.iter().enumerate() {
+                        if idx > 0 {
+                            hairline(ui, p);
+                        }
+                        let fed_name = self.ecash.fed_name(&tok.fed_id);
+                        let (status_lbl, status_col) = match tok.status {
+                            OutgoingTokenStatus::Claimed => ("Claimed", p.success),
+                            OutgoingTokenStatus::Reclaimed => ("Reclaimed", p.text_muted),
+                            OutgoingTokenStatus::Unclaimed => ("Unclaimed", p.warning),
+                        };
+                        toolbar_row(
+                            ui,
+                            24.0,
+                            82.0,
+                            |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                                    ui.label(
+                                        RichText::new(fmt_xsl_clean(tok.amount_grains))
+                                            .font(FontId::new(12.5, font_semibold()))
+                                            .color(p.text_secondary),
+                                    );
+                                    pill_badge(ui, p, status_lbl, status_col);
+                                    let label_extra = if !tok.memo.is_empty() {
+                                        short(&tok.memo, 18)
+                                    } else {
+                                        fed_name
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("· {label_extra}"))
+                                            .font(FontId::new(12.0, FontFamily::Proportional))
+                                            .color(p.text_muted),
+                                    );
+                                });
+                            },
+                            |ui| {
+                                if small_pill_button(ui, p, "Dismiss", None, None)
+                                    .on_hover_text("Remove this resolved entry from the Outbox")
+                                    .clicked()
+                                    && !busy
+                                {
+                                    dismiss_id = Some(tok.id.clone());
+                                }
+                            },
+                        );
+                    }
+                }
+            }
         });
+
+        if check_status {
+            self.ecash.send_command(
+                EcashCommand::CheckSentTokenStatuses,
+                Some("Checking sent payment status…"),
+            );
+        } else if let Some(outgoing_id) = dismiss_id {
+            self.ecash.send_command(
+                EcashCommand::DismissOutgoing { outgoing_id },
+                Some("Dismissing resolved payment…"),
+            );
+        }
     }
 
     /// Calm read-only status rows on Activity shown ONLY if visible Saving <-> Spending
@@ -3276,6 +3697,7 @@ impl ScrupleApp {
                 }
 
                 self.render_ecash_connection_banners(ui, p);
+                self.render_restore_notice_banner(ui, p, true);
 
                 if let Some(label) = self.ecash.busy_label.clone() {
                     egui::Frame::new()
@@ -3313,12 +3735,15 @@ impl ScrupleApp {
                     34.0,
                     200.0,
                     |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Your 24-word recovery phrase backs up unspent funds across all mints.",
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Your 24-word recovery phrase backs up unspent funds and unclaimed sent payments across all mints (pending deposit quotes must be claimed first).",
+                                )
+                                .font(FontId::new(12.5, FontFamily::Proportional))
+                                .color(p.text_secondary),
                             )
-                            .font(FontId::new(12.5, FontFamily::Proportional))
-                            .color(p.text_secondary),
+                            .wrap(),
                         );
                     },
                     |ui| {
@@ -3422,6 +3847,15 @@ impl ScrupleApp {
                                 pill_badge(ui, p, "Closing soon", p.danger);
                             } else if fed.retired_note_count > 0 {
                                 pill_badge(ui, p, "Upgrade available", p.warning);
+                            } else if fed.pending_send_count > 0 {
+                                pill_badge(ui, p, "Interrupted send", p.warning);
+                            } else if fed.unclaimed_sent_count > 0 {
+                                pill_badge(
+                                    ui,
+                                    p,
+                                    &format!("{} in Outbox", fed.unclaimed_sent_count),
+                                    p.accent,
+                                );
                             }
                         });
                         if let Some(first_url) = fed.guardian_urls.first() {
@@ -3672,18 +4106,31 @@ impl ScrupleApp {
                     {
                         let (
                             pending_deposits,
+                            pending_deposit_grains,
                             pending_withdrawals,
                             pending_sends,
+                            pending_send_grains,
                             unclaimed_outgoing,
+                            unclaimed_outgoing_grains,
+                            legacy_unclaimed_outgoing,
                         ) = ecash_snap
                             .map(|es| {
-                                let d = es
+                                let active_deps: Vec<&PendingDepositView> = es
                                     .pending_deposits
                                     .iter()
                                     .filter(|x| {
                                         x.fed_id == fed.federation_id && is_deposit_active(x.state)
                                     })
-                                    .count();
+                                    .collect();
+                                let d = active_deps.len();
+                                let d_grains = active_deps.iter().fold(0u64, |acc, x| {
+                                    let amt = if x.credited_grains > 0 {
+                                        x.credited_grains
+                                    } else {
+                                        x.amount_grains
+                                    };
+                                    acc.saturating_add(amt)
+                                });
                                 let w = es
                                     .pending_withdrawals
                                     .iter()
@@ -3692,24 +4139,36 @@ impl ScrupleApp {
                                             && is_withdrawal_active(x.state)
                                     })
                                     .count();
-                                let ps = es
-                                    .notes
+                                let fed_ps: Vec<&PendingSendView> = es
+                                    .pending_sends
                                     .iter()
-                                    .filter(|n| {
-                                        n.fed_id == fed.federation_id && n.state == "PENDING_SEND"
-                                    })
-                                    .count();
-                                let u = es
+                                    .filter(|ps| ps.fed_id == fed.federation_id)
+                                    .collect();
+                                let ps = fed_ps.len();
+                                let ps_grains = fed.pending_send_grains.max(
+                                    fed_ps
+                                        .iter()
+                                        .fold(0u64, |acc, x| acc.saturating_add(x.amount_grains)),
+                                );
+                                let fed_unclaimed: Vec<&OutgoingTokenRecord> = es
                                     .outgoing_tokens
                                     .iter()
                                     .filter(|x| {
                                         x.fed_id == fed.federation_id
                                             && x.status == OutgoingTokenStatus::Unclaimed
                                     })
+                                    .collect();
+                                let u = fed_unclaimed.len();
+                                let u_grains = fed_unclaimed
+                                    .iter()
+                                    .fold(0u64, |acc, x| acc.saturating_add(x.amount_grains));
+                                let legacy_u = fed_unclaimed
+                                    .iter()
+                                    .filter(|x| x.send_counter.is_none())
                                     .count();
-                                (d, w, ps, u)
+                                (d, d_grains, w, ps, ps_grains, u, u_grains, legacy_u)
                             })
-                            .unwrap_or((0, 0, 0, 0));
+                            .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0));
 
                         self.ecash.modal = Some(EcashModal::LeaveMint {
                             fed_id: fed.federation_id.clone(),
@@ -3717,9 +4176,14 @@ impl ScrupleApp {
                             available_grains: fed.available_grains,
                             pending_change_grains: fed.pending_change_grains,
                             pending_deposits,
+                            pending_deposit_grains,
                             pending_withdrawals,
                             pending_sends,
+                            pending_send_grains,
                             unclaimed_outgoing,
+                            unclaimed_outgoing_grains,
+                            legacy_unclaimed_outgoing,
+                            confirm_understood: false,
                         });
                     }
                 });
@@ -4686,11 +5150,23 @@ impl ScrupleApp {
                     available_grains,
                     pending_change_grains,
                     pending_deposits,
+                    pending_deposit_grains,
                     pending_withdrawals,
                     pending_sends,
+                    pending_send_grains,
                     unclaimed_outgoing,
+                    unclaimed_outgoing_grains,
+                    legacy_unclaimed_outgoing,
+                    confirm_understood,
                 } => {
                     ui.spacing_mut().item_spacing.y = 10.0;
+                    let needs_explicit_confirm = *available_grains > 0
+                        || *pending_change_grains > 0
+                        || *pending_deposits > 0
+                        || *pending_withdrawals > 0
+                        || *pending_sends > 0
+                        || *unclaimed_outgoing > 0;
+
                     egui::Frame::new()
                         .fill(p.tint(p.danger))
                         .stroke(Stroke::new(1.0, p.tint_border(p.danger)))
@@ -4717,29 +5193,73 @@ impl ScrupleApp {
                             if *pending_change_grains > 0 {
                                 ui.label(
                                     RichText::new(format!(
-                                        "• Returning change: {}",
+                                        "• Returning withdrawal change: {}",
                                         fmt_xsl_clean(*pending_change_grains)
                                     ))
                                     .font(FontId::new(12.5, FontFamily::Proportional))
                                     .color(p.text_primary),
                                 );
                             }
-                            ui.label(
-                                RichText::new(format!(
-                                    "• Active transfers: {} · Unclaimed sent payments: {}",
-                                    *pending_deposits + *pending_withdrawals,
-                                    unclaimed_outgoing
-                                ))
-                                .font(FontId::new(12.5, FontFamily::Proportional))
-                                .color(p.text_primary),
-                            );
-                            if *pending_sends > 0 {
+                            if *pending_deposits > 0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "• Unclaimed pending deposits: {} ({}) — quote IDs are NOT auto-discovered from your 24-word seed alone! Claim them before leaving.",
+                                            pending_deposits,
+                                            fmt_xsl_clean(*pending_deposit_grains)
+                                        ))
+                                        .font(FontId::new(12.5, font_semibold()))
+                                        .color(p.danger),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if *pending_withdrawals > 0 {
                                 ui.label(
                                     RichText::new(format!(
-                                        "• Interrupted sends: {pending_sends} (sync before leaving)"
+                                        "• Active withdrawals: {pending_withdrawals}"
                                     ))
                                     .font(FontId::new(12.5, FontFamily::Proportional))
-                                    .color(p.warning),
+                                    .color(p.text_primary),
+                                );
+                            }
+                            if *pending_sends > 0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "• Interrupted pending sends: {} ({}) — run Recover Now / Sync before leaving so in-flight swaps finalize cleanly.",
+                                            pending_sends,
+                                            fmt_xsl_clean(*pending_send_grains)
+                                        ))
+                                        .font(FontId::new(12.5, font_semibold()))
+                                        .color(p.warning),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if *unclaimed_outgoing > 0 {
+                                let legacy_note = if *legacy_unclaimed_outgoing > 0 {
+                                    format!(
+                                        " (includes {legacy_unclaimed_outgoing} legacy pre-upgrade payment(s) NOT recoverable from seed!)"
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "• Unclaimed sent payments in Outbox: {} ({}){legacy_note}",
+                                            unclaimed_outgoing,
+                                            fmt_xsl_clean(*unclaimed_outgoing_grains)
+                                        ))
+                                        .font(FontId::new(12.5, font_semibold()))
+                                        .color(if *legacy_unclaimed_outgoing > 0 {
+                                            p.danger
+                                        } else {
+                                            p.warning
+                                        }),
+                                    )
+                                    .wrap(),
                                 );
                             }
                         });
@@ -4748,7 +5268,7 @@ impl ScrupleApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Unspent funds at this mint can be recovered later using your 24-word backup phrase as long as the mint stays online. Unclaimed sent payments are not backed up by your phrase — copy or cancel them first.",
+                                    "Unspent balance and deterministic unclaimed sent payments can be recovered later from your 24-word backup phrase (re-join with restore while the mint is online). However, unclaimed L1 deposit quotes (quote IDs), interrupted pending sends, payment memos, and legacy pre-upgrade sent tokens are stored locally only.",
                                 )
                                 .font(FontId::new(12.0, FontFamily::Proportional))
                                 .color(p.text_secondary),
@@ -4757,16 +5277,24 @@ impl ScrupleApp {
                         );
                     });
 
+                    if needs_explicit_confirm {
+                        ui.checkbox(
+                            confirm_understood,
+                            "I understand the risks above and want to remove this mint's local data",
+                        );
+                    }
+
                     hairline(ui, p);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        let can_leave = !busy && (!needs_explicit_confirm || *confirm_understood);
                         if action_button(
                             ui,
                             p,
                             "Leave Mint",
                             Some(Icon::Trash),
                             ButtonTone::Danger,
-                            !busy,
+                            can_leave,
                             false,
                         )
                         .clicked()
@@ -4792,6 +5320,9 @@ impl ScrupleApp {
                     amount_grains,
                     memo,
                     token,
+                    show_code,
+                    has_lock_descriptor,
+                    is_restored,
                     ..
                 } => {
                     ui.spacing_mut().item_spacing.y = 12.0;
@@ -4801,6 +5332,9 @@ impl ScrupleApp {
                                 .font(FontId::new(22.0, font_bold()))
                                 .color(p.text_primary),
                         );
+                        if *is_restored {
+                            pill_badge(ui, p, "Restored from backup phrase", p.accent);
+                        }
                         if !memo.is_empty() {
                             ui.label(
                                 RichText::new(memo.as_str())
@@ -4829,12 +5363,54 @@ impl ScrupleApp {
                         self.set_ok("Payment copied to clipboard.");
                     }
 
+                    subtle_disclosure(
+                        ui,
+                        p,
+                        if *show_code {
+                            "Hide payment code"
+                        } else {
+                            "Show payment code"
+                        },
+                        show_code,
+                    );
+                    if *show_code {
+                        let mut ro = Zeroizing::new(token.as_str().to_string());
+                        inset_well(ui, p, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("modal_out_code_scroll")
+                                .max_height(84.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut *ro)
+                                            .desired_width(f32::INFINITY)
+                                            .font(FontId::new(11.5, FontFamily::Monospace)),
+                                    );
+                                });
+                        });
+                    }
+
+                    if *has_lock_descriptor {
+                        inset_well(ui, p, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "This payment is lock-protected (P2PK/HTLC) and cannot be reclaimed as a bearer token.",
+                                    )
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+
                     let mut modal_done = false;
+                    let mut modal_check = false;
                     let mut modal_reclaim = false;
                     toolbar_row(
                         ui,
                         34.0,
-                        180.0,
+                        220.0,
                         |ui| {
                             if action_button(
                                 ui,
@@ -4849,18 +5425,32 @@ impl ScrupleApp {
                             {
                                 modal_done = true;
                             }
-                        },
-                        |ui| {
                             if action_button(
                                 ui,
                                 p,
-                                "Cancel & return to balance",
-                                None,
+                                "Check Status",
+                                Some(Icon::Refresh),
                                 ButtonTone::Subtle,
                                 !busy,
                                 false,
                             )
                             .clicked()
+                            {
+                                modal_check = true;
+                            }
+                        },
+                        |ui| {
+                            if !*has_lock_descriptor
+                                && action_button(
+                                    ui,
+                                    p,
+                                    "Reclaim to balance",
+                                    Some(Icon::Repeat),
+                                    ButtonTone::Subtle,
+                                    !busy,
+                                    false,
+                                )
+                                .clicked()
                             {
                                 modal_reclaim = true;
                             }
@@ -4868,6 +5458,11 @@ impl ScrupleApp {
                     );
                     if modal_done {
                         close = true;
+                    } else if modal_check {
+                        self.ecash.send_command(
+                            EcashCommand::CheckSentTokenStatuses,
+                            Some("Checking sent payment status…"),
+                        );
                     } else if modal_reclaim {
                         self.ecash.send_command(
                             EcashCommand::ReclaimOutgoing {

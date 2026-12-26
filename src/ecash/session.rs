@@ -15,13 +15,13 @@ use zeroize::Zeroizing;
 
 use scruple_cash_core::{
     FederationInfo, Hash32, MeltQuote, MeltSpeed, MeltState, MerkleRootResponse, MintQuote,
-    MintQuoteState, NullifierState, TokenV1, TreeState, BEARER_LOCK_HASH,
-    DEFAULT_RESTORE_GAP_LIMIT, MAX_MEMO_LEN, MAX_SWAP_INPUTS,
+    MintQuoteState, TokenV1, TreeState, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT, MAX_MEMO_LEN,
+    MAX_SWAP_INPUTS,
 };
 use scruple_cash_wallet::{
     verify_federation_info, verify_merkle_root_response, FederationBalance, FederationRecord,
-    Wallet as CashWallet, WalletData, WalletNote, WalletNoteState, WalletStore,
-    DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
+    SentTokenRecord, SentTokenState, Wallet as CashWallet, WalletData, WalletNote, WalletNoteState,
+    WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
 };
 
 use crate::crypto::parse_address_for_network;
@@ -44,8 +44,9 @@ use super::token::{compute_token_nullifiers, decode_token_preview};
 use super::types::{
     ClaimResult, EcashActivityKind, EcashActivityRecord, EcashMeta, EcashSnapshot,
     FederationSummary, JoinResult, LeaveSummary, MaxAmountQuote, MigrateResult, NoteSummary,
-    OutgoingTokenRecord, OutgoingTokenStatus, PendingDepositView, PendingWithdrawalView,
-    ReceiveTokenResult, RecoveryReport, RestoreResult, SendTokenResult, SyncSummary, TokenPreview,
+    OutgoingTokenRecord, OutgoingTokenStatus, PendingDepositView, PendingSendView,
+    PendingWithdrawalView, ReceiveTokenResult, RecoveryReport, RestoreResult, SendTokenResult,
+    SyncSummary, TokenPreview,
 };
 
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -1469,6 +1470,186 @@ fn melt_quote_to_view(
     }
 }
 
+fn sent_token_state_to_outgoing_status(state: SentTokenState) -> OutgoingTokenStatus {
+    match state {
+        SentTokenState::Unclaimed => OutgoingTokenStatus::Unclaimed,
+        SentTokenState::ClaimedByRecipient => OutgoingTokenStatus::Claimed,
+        SentTokenState::ReclaimedBySelf => OutgoingTokenStatus::Reclaimed,
+    }
+}
+
+fn outgoing_status_to_sent_token_state(status: OutgoingTokenStatus) -> SentTokenState {
+    match status {
+        OutgoingTokenStatus::Unclaimed => SentTokenState::Unclaimed,
+        OutgoingTokenStatus::Claimed => SentTokenState::ClaimedByRecipient,
+        OutgoingTokenStatus::Reclaimed => SentTokenState::ReclaimedBySelf,
+    }
+}
+
+fn sent_token_to_outgoing(st: &SentTokenRecord) -> OutgoingTokenRecord {
+    OutgoingTokenRecord {
+        id: st.id.clone(),
+        fed_id: hex::encode(st.fed_id),
+        amount_grains: st.amount_grains,
+        fee_grains: st.fee_grains,
+        memo: st.memo.clone(),
+        token: st.token.clone(),
+        tree_id: st.tree_id,
+        leaf_indices: vec![st.leaf_index],
+        nullifiers_hex: vec![hex::encode(st.nullifier)],
+        created_unix: st.created_unix,
+        status: sent_token_state_to_outgoing_status(st.state),
+        send_counter: st.send_counter,
+        has_lock_descriptor: st.has_lock_descriptor,
+    }
+}
+
+/// Transparently migrate pre-upgrade Desktop `outgoing.enc` records into the canonical SDK
+/// encrypted outbox (`WalletData::sent_tokens` in `wallet.json`), deduplicating cleanly by
+/// `id`, exact `token`, `(fed_id, tree_id, nullifier)`, and `(fed_id, tree_id, leaf_index)`.
+///
+/// Crash-safe: durably persists `wallet.json` BEFORE removing `outgoing.enc`, so a crash at any
+/// point loses zero outgoing tokens and produces zero duplicates on retry.
+fn migrate_legacy_outgoing_file(
+    dir: &Path,
+    wallet: &mut CashWallet,
+    passphrase: Option<&str>,
+) -> Result<usize, EcashError> {
+    let outgoing_path = dir.join(OUTGOING_FILE);
+    if !outgoing_path.exists() {
+        return Ok(0);
+    }
+    let legacy_records = load_outgoing(dir, passphrase)?;
+    let mut migrated = 0usize;
+    let mut changed = false;
+
+    for rec in legacy_records {
+        let decoded = TokenV1::decode_string(&rec.token).ok();
+        let fed_hash = match parse_hash32(&rec.fed_id) {
+            Ok(h) => h,
+            Err(err) => match decoded.as_ref() {
+                Some(tok) => tok.fed_id,
+                None => return Err(err),
+            },
+        };
+        let computed = decoded
+            .as_ref()
+            .and_then(|tok| compute_token_nullifiers(tok).ok());
+        let has_lock_descriptor = decoded
+            .as_ref()
+            .map(|tok| tok.notes.iter().any(|n| n.lock_desc.is_some()))
+            .unwrap_or(rec.has_lock_descriptor);
+        let tree_id = if rec.leaf_indices.is_empty() {
+            computed
+                .as_ref()
+                .map(|(tid, _, _)| *tid)
+                .unwrap_or(rec.tree_id)
+        } else {
+            rec.tree_id
+        };
+        let has_explicit_leaf = !rec.leaf_indices.is_empty()
+            || computed
+                .as_ref()
+                .is_some_and(|(_, leaves, _)| !leaves.is_empty());
+        let leaf_index = rec
+            .leaf_indices
+            .first()
+            .copied()
+            .or_else(|| computed.as_ref().and_then(|(_, ls, _)| ls.first().copied()))
+            .unwrap_or(0);
+        let nullifier = rec
+            .nullifiers_hex
+            .first()
+            .and_then(|h| parse_hash32(h).ok())
+            .or_else(|| {
+                computed
+                    .as_ref()
+                    .and_then(|(_, _, nfs)| nfs.first().copied())
+            })
+            .unwrap_or([0u8; 32]);
+        let legacy_state = outgoing_status_to_sent_token_state(rec.status);
+
+        // Deduplicate against any existing canonical SDK SentTokenRecord.
+        let existing_key = wallet
+            .data()
+            .sent_tokens
+            .iter()
+            .find(|(k, st)| {
+                k.as_str() == rec.id.as_str()
+                    || (!rec.token.is_empty() && st.token == rec.token)
+                    || (nullifier != [0u8; 32]
+                        && st.fed_id == fed_hash
+                        && st.tree_id == tree_id
+                        && st.nullifier == nullifier)
+                    || (has_explicit_leaf
+                        && st.fed_id == fed_hash
+                        && st.tree_id == tree_id
+                        && st.leaf_index == leaf_index)
+            })
+            .map(|(k, _)| k.clone());
+
+        if let Some(key) = existing_key {
+            if let Some(existing) = wallet.data_mut().sent_tokens.get_mut(&key) {
+                if existing.state == SentTokenState::Unclaimed && legacy_state.is_terminal() {
+                    existing.state = legacy_state;
+                    changed = true;
+                }
+                if existing.memo.is_empty() && !rec.memo.is_empty() {
+                    existing.memo = rec.memo.clone();
+                    changed = true;
+                }
+                if existing.created_unix == 0 && rec.created_unix > 0 {
+                    existing.created_unix = rec.created_unix;
+                    changed = true;
+                }
+                if existing.nullifier == [0u8; 32] && nullifier != [0u8; 32] {
+                    existing.nullifier = nullifier;
+                    changed = true;
+                }
+            }
+            continue;
+        }
+
+        let key = if rec.id.trim().is_empty() {
+            random_id("out")
+        } else {
+            rec.id.clone()
+        };
+        wallet.data_mut().sent_tokens.insert(
+            key.clone(),
+            SentTokenRecord {
+                id: key,
+                fed_id: fed_hash,
+                tree_id,
+                leaf_index,
+                amount_grains: rec.amount_grains,
+                fee_grains: rec.fee_grains,
+                memo: rec.memo.clone(),
+                token: rec.token.clone(),
+                nullifier,
+                created_unix: rec.created_unix,
+                state: legacy_state,
+                send_counter: rec.send_counter,
+                has_lock_descriptor,
+            },
+        );
+        migrated += 1;
+        changed = true;
+    }
+
+    if changed {
+        wallet.save()?;
+    }
+    if let Err(err) = remove_file_and_sync_parent(&outgoing_path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(EcashError::Storage(format!(
+                "migrated legacy outgoing.enc into wallet.json, but failed to remove old outgoing.enc: {err}"
+            )));
+        }
+    }
+    Ok(migrated)
+}
+
 /// Synchronous, locked, encrypted SIP-0002 eCash session shared by CLI and GUI.
 ///
 /// Backed by a deterministic per-wallet, per-seed, per-network sidecar directory next to
@@ -1482,7 +1663,6 @@ pub struct EcashSession {
     wallet: CashWallet,
     meta: EcashMeta,
     activity: Vec<EcashActivityRecord>,
-    outgoing: Vec<OutgoingTokenRecord>,
 }
 
 impl std::fmt::Debug for EcashSession {
@@ -1533,7 +1713,7 @@ impl EcashSession {
         let norm_pass = normalize_passphrase(passphrase);
         let pass_opt = norm_pass.map(|s| s.to_string());
         let store = WalletStore::new(&dir, pass_opt.clone());
-        let wallet = if store.exists() {
+        let mut wallet = if store.exists() {
             CashWallet::open(&dir, core_net, pass_opt.clone())?
         } else {
             CashWallet::from_mnemonic(
@@ -1545,9 +1725,12 @@ impl EcashSession {
             )?
         };
 
+        // Transparently migrate any pre-upgrade Desktop `outgoing.enc` entries into the canonical
+        // encrypted SDK outbox (`WalletData::sent_tokens`) with zero data loss and deduplication.
+        let _ = migrate_legacy_outgoing_file(&dir, &mut wallet, norm_pass)?;
+
         let mut meta = load_meta(&dir)?;
         let activity = load_activity(&dir)?;
-        let outgoing = load_outgoing(&dir, norm_pass)?;
 
         // Ensure selected_fed_id points to a currently joined federation (if any).
         let needs_selection_fix = match meta.selected_fed_id.as_deref() {
@@ -1567,7 +1750,6 @@ impl EcashSession {
             wallet,
             meta,
             activity,
-            outgoing,
         })
     }
 
@@ -1634,14 +1816,21 @@ impl EcashSession {
         ));
         let wallet_path = self.dir.join(WALLET_STATE_FILE);
         let outgoing_path = self.dir.join(OUTGOING_FILE);
-        let write_outgoing = outgoing_path.exists() || !self.outgoing.is_empty();
+        let legacy_outgoing = if outgoing_path.exists() {
+            Some(load_outgoing(
+                &self.dir,
+                self.passphrase.as_deref().map(String::as_str),
+            )?)
+        } else {
+            None
+        };
 
         let mut planned_entries = vec![RekeyJournalEntry {
             staged_path: stage_dir.join(WALLET_STATE_FILE),
             target_path: wallet_path.clone(),
             blake3_hex: String::new(),
         }];
-        if write_outgoing {
+        if legacy_outgoing.is_some() {
             planned_entries.push(RekeyJournalEntry {
                 staged_path: stage_dir.join(OUTGOING_FILE),
                 target_path: outgoing_path.clone(),
@@ -1678,8 +1867,8 @@ impl EcashSession {
                 blake3_hex: wallet_hash,
             });
 
-            if write_outgoing {
-                save_outgoing(&stage_dir, &self.outgoing, norm_new)?;
+            if let Some(records) = &legacy_outgoing {
+                save_outgoing(&stage_dir, records, norm_new)?;
                 let _verified_out = load_outgoing(&stage_dir, norm_new)?;
                 let staged_out = stage_dir.join(OUTGOING_FILE);
                 let out_hash =
@@ -1731,7 +1920,53 @@ impl EcashSession {
             .map(|b| (b.federation_id.as_str(), b))
             .collect();
 
+        // Collect interrupted write-ahead sends (both explicit `PendingSendRecord` entries and
+        // any orphan `WalletNoteState::PendingSend` notes grouped by `(fed_id, request_id)`).
+        let mut pending_sends: Vec<PendingSendView> = Vec::new();
+        let mut seen_pending_send_ids: BTreeSet<(String, String)> = BTreeSet::new();
+        for rec in data.pending_sends.values() {
+            let fed_hex = hex::encode(rec.fed_id);
+            seen_pending_send_ids.insert((fed_hex.clone(), rec.request_id.clone()));
+            pending_sends.push(PendingSendView {
+                request_id: rec.request_id.clone(),
+                fed_id: fed_hex,
+                amount_grains: rec.recipient_amount,
+                change_grains: rec.change_amount,
+                fee_grains: rec.fee_grains,
+                memo: rec.memo.clone(),
+                input_note_count: rec.input_note_ids.len(),
+            });
+        }
+        let mut orphan_pending_sends: BTreeMap<(String, String), (u64, usize)> = BTreeMap::new();
+        for note in &data.notes {
+            if let WalletNoteState::PendingSend { request_id } = &note.state {
+                let key = (hex::encode(note.fed_id), request_id.clone());
+                if !seen_pending_send_ids.contains(&key) {
+                    let entry = orphan_pending_sends.entry(key).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(note.amount);
+                    entry.1 += 1;
+                }
+            }
+        }
+        for ((fed_hex, request_id), (amt, cnt)) in orphan_pending_sends {
+            pending_sends.push(PendingSendView {
+                request_id,
+                fed_id: fed_hex,
+                amount_grains: amt,
+                change_grains: 0,
+                fee_grains: 0,
+                memo: String::new(),
+                input_note_count: cnt,
+            });
+        }
+        pending_sends.sort_by(|a, b| {
+            b.request_id
+                .cmp(&a.request_id)
+                .then_with(|| a.fed_id.cmp(&b.fed_id))
+        });
+
         let mut total_available: u64 = 0;
+        let mut total_pending_send: u64 = 0;
         let mut total_pending_melt: u64 = 0;
         let mut total_pending_change: u64 = 0;
         let mut total_pending_withdrawal: u64 = 0;
@@ -1744,6 +1979,7 @@ impl EcashSession {
                 bal_by_fed.get(fed_hex.as_str()).copied(),
             );
             total_available = total_available.saturating_add(summary.available_grains);
+            total_pending_send = total_pending_send.saturating_add(summary.pending_send_grains);
             total_pending_melt = total_pending_melt.saturating_add(summary.pending_melt_grains);
             total_pending_change =
                 total_pending_change.saturating_add(summary.pending_change_grains);
@@ -1848,12 +2084,16 @@ impl EcashSession {
             .collect();
         pending_withdrawals.reverse();
 
-        let mut outgoing_tokens = self.outgoing.clone();
-        outgoing_tokens.sort_by(|a, b| {
-            b.created_unix
-                .cmp(&a.created_unix)
-                .then_with(|| b.id.cmp(&a.id))
-        });
+        let outgoing_tokens: Vec<OutgoingTokenRecord> = self
+            .wallet
+            .sent_tokens(None)
+            .iter()
+            .map(sent_token_to_outgoing)
+            .collect();
+        let total_unclaimed_sent: u64 = outgoing_tokens
+            .iter()
+            .filter(|o| o.status == OutgoingTokenStatus::Unclaimed)
+            .fold(0u64, |acc, o| acc.saturating_add(o.amount_grains));
 
         let mut activity = self.activity.clone();
         activity.sort_by(|a, b| {
@@ -1867,6 +2107,8 @@ impl EcashSession {
             sqisign_pubkey_hex: hex::encode(self.wallet.sqisign_pubkey()),
             default_soft_balance_cap_grains: data.default_soft_balance_cap_grains,
             total_available_grains: total_available,
+            total_pending_send_grains: total_pending_send,
+            total_unclaimed_sent_grains: total_unclaimed_sent,
             total_pending_change_grains: total_pending_change,
             total_pending_deposit_grains: total_pending_deposit,
             total_pending_withdrawal_grains: total_pending_withdrawal,
@@ -1877,6 +2119,7 @@ impl EcashSession {
             notes,
             pending_deposits,
             pending_withdrawals,
+            pending_sends,
             outgoing_tokens,
             activity,
         }
@@ -2047,9 +2290,10 @@ impl EcashSession {
 
     /// Leave / remove a joined federation with atomic rollback on save failure.
     ///
-    /// **Preserves `data.counters`** (monotonic HD derivation counters per `(fed_id, tree_id)`)
-    /// so re-joining the same mint later never reuses HD counters. Sets `default_mint_dismissed`
-    /// if leaving the network's default mint.
+    /// **Preserves `data.counters`, `data.send_counters`, and `data.mint_claim_counters`**
+    /// (monotonic HD derivation counters per `(fed_id, tree_id)`) so re-joining the same mint
+    /// later never reuses HD counters. Sets `default_mint_dismissed` if leaving the network's
+    /// default mint.
     pub fn leave_federation(&mut self, fed_id: &str) -> Result<LeaveSummary, EcashError> {
         let fed_hex = self.resolve_federation_id(fed_id)?;
         let fed_hash = parse_hash32(&fed_hex)?;
@@ -2077,9 +2321,12 @@ impl EcashSession {
         data.pending_mint_quotes.retain(|_, r| r.fed_id != fed_hash);
         let removed_pending_deposits = mint_quotes_before - data.pending_mint_quotes.len();
 
+        data.recent_issued_mint_quotes
+            .retain(|_, r| r.fed_id != fed_hash);
+
         let sends_before = data.pending_sends.len();
         data.pending_sends.retain(|_, r| r.fed_id != fed_hash);
-        let removed_sends = sends_before - data.pending_sends.len();
+        let removed_pending_sends = sends_before - data.pending_sends.len();
 
         let melts_before = data.pending_melts.len();
         data.pending_melts.retain(|_, r| r.fed_id != fed_hash);
@@ -2090,14 +2337,20 @@ impl EcashSession {
             .retain(|k, _| !k.to_ascii_lowercase().starts_with(&fed_prefix));
         let removed_receives = receives_before - data.pending_receives.len();
 
-        // Intentionally preserve `data.counters` so re-joining never reuses HD counters.
+        let sent_tokens_before = data.sent_tokens.len();
+        data.sent_tokens.retain(|_, r| r.fed_id != fed_hash);
+        let removed_outgoing_tokens = sent_tokens_before - data.sent_tokens.len();
+
+        // Intentionally preserve `data.counters`, `data.send_counters`, and
+        // `data.mint_claim_counters` so re-joining never reuses HD counters.
 
         if !removed_fed
             && removed_notes == 0
             && removed_pending_deposits == 0
-            && removed_sends == 0
+            && removed_pending_sends == 0
             && removed_pending_withdrawals == 0
             && removed_receives == 0
+            && removed_outgoing_tokens == 0
         {
             return Err(EcashError::FederationNotFound(fed_hex));
         }
@@ -2105,17 +2358,6 @@ impl EcashSession {
         if let Err(e) = self.wallet.save() {
             *self.wallet.data_mut() = backup;
             return Err(e.into());
-        }
-
-        let outgoing_before = self.outgoing.len();
-        self.outgoing.retain(|r| r.fed_id != fed_hex);
-        let removed_outgoing_tokens = outgoing_before - self.outgoing.len();
-        if removed_outgoing_tokens > 0 {
-            save_outgoing(
-                &self.dir,
-                &self.outgoing,
-                self.passphrase.as_deref().map(String::as_str),
-            )?;
         }
 
         if is_default {
@@ -2132,6 +2374,7 @@ impl EcashSession {
             removed_notes,
             removed_pending_deposits,
             removed_pending_withdrawals,
+            removed_pending_sends,
             removed_outgoing_tokens,
             dismissed_default_mint: is_default,
         })
@@ -2218,8 +2461,18 @@ impl EcashSession {
             }
         }
 
-        // Check whether any Unclaimed outgoing bearer tokens on this federation were spent by recipient.
-        let outgoing_claimed_count = self.sync_outgoing_statuses_for_fed(&fed_hex, &fed_hash)?;
+        // Quorum-check whether any Unclaimed outgoing sent tokens on this federation were claimed.
+        // Best-effort: a transient `/v1/checkstate` failure must NOT abort the entire federation
+        // sync or discard already-updated note/deposit/withdrawal state.
+        let mut warnings = Vec::new();
+        let outgoing_claimed_count =
+            match rt.block_on(self.wallet.sync_sent_token_states(&fed_hash)) {
+                Ok(count) => count,
+                Err(err) => {
+                    warnings.push(format!("outgoing sent-token status check failed: {err}"));
+                    0
+                }
+            };
 
         Ok(SyncSummary {
             fed_id: fed_hex,
@@ -2228,7 +2481,81 @@ impl EcashSession {
             polled_withdrawals,
             outgoing_claimed_count,
             newly_confirmed_withdrawals,
+            warnings,
         })
+    }
+
+    /// Returns `true` if any write-ahead pending operations or monitored deposit quotes exist that
+    /// require [`Self::recover_pending`] to inspect (`pending_sends`, `pending_receives`,
+    /// non-terminal `pending_melts`, `pending_mint_quotes`, or unexpired
+    /// `recent_issued_mint_quotes`).
+    pub fn has_pending_recovery_work(&self) -> bool {
+        let data = self.wallet.data();
+        if !data.pending_sends.is_empty()
+            || data
+                .pending_receives
+                .values()
+                .any(|r| !r.token_str.is_empty())
+        {
+            return true;
+        }
+        if data.pending_melts.values().any(|m| {
+            !matches!(
+                m.state,
+                MeltState::Confirmed | MeltState::Refunded | MeltState::Expired
+            )
+        }) {
+            return true;
+        }
+        if !data.pending_mint_quotes.is_empty() {
+            return true;
+        }
+        let now = now_unix();
+        data.recent_issued_mint_quotes
+            .values()
+            .any(|r| r.monitor_until_unix == 0 || r.monitor_until_unix > now)
+    }
+
+    /// Quorum-check all `Unclaimed` outgoing sent tokens on a single federation via the SDK's
+    /// `sync_sent_token_states()`, returning the number of sent tokens whose status changed.
+    pub fn sync_sent_token_states(&mut self, fed_id: &str) -> Result<usize, EcashError> {
+        let fed_hex = self.resolve_federation_id(fed_id)?;
+        let fed_hash = parse_hash32(&fed_hex)?;
+        let rt = runtime()?;
+        Ok(rt.block_on(self.wallet.sync_sent_token_states(&fed_hash))?)
+    }
+
+    /// Quorum-check `Unclaimed` outgoing sent tokens across all joined federations (best-effort),
+    /// returning `(total_changed, per_fed_errors)`.
+    pub fn sync_all_sent_token_states(&mut self) -> (usize, Vec<(String, String)>) {
+        let fed_ids: Vec<String> = self.wallet.data().federations.keys().cloned().collect();
+        let mut total_changed = 0usize;
+        let mut errors = Vec::new();
+        for fed_hex in fed_ids {
+            match self.sync_sent_token_states(&fed_hex) {
+                Ok(n) => total_changed += n,
+                Err(e) => errors.push((fed_hex, e.to_string())),
+            }
+        }
+        (total_changed, errors)
+    }
+
+    /// Return outgoing sent token records from the canonical encrypted SDK outbox (optionally
+    /// filtered to one federation), sorted newest-first.
+    pub fn sent_tokens(
+        &self,
+        fed_id: Option<&str>,
+    ) -> Result<Vec<OutgoingTokenRecord>, EcashError> {
+        let filter_hash = match fed_id {
+            Some(q) => Some(parse_hash32(&self.resolve_federation_id(q)?)?),
+            None => None,
+        };
+        Ok(self
+            .wallet
+            .sent_tokens(filter_hash.as_ref())
+            .iter()
+            .map(sent_token_to_outgoing)
+            .collect())
     }
 
     /// Sync all joined federations, returning summaries for each (fails fast on error).
@@ -2338,6 +2665,7 @@ impl EcashSession {
             memo: None,
             l1_txid,
             quote_id: Some(qid.to_string()),
+            sent_id: None,
             timestamp_unix: now_unix(),
         })?;
 
@@ -2463,8 +2791,9 @@ impl EcashSession {
     /// Send an exact `amount_grains` bearer token (`scashA...`) on `fed_id`.
     ///
     /// - Automatically consolidates fragmented notes if >4 inputs would prevent coin selection.
-    /// - Persists an encrypted [`OutgoingTokenRecord`] in `outgoing.enc` so the user can re-copy
-    ///   or 1-click reclaim the token until claimed by the recipient.
+    /// - Uses deterministic `scruple-ecash-send-secret-v1` + encrypted recovery hint and atomically
+    ///   persists a `SentTokenRecord` in the canonical encrypted SDK outbox (`wallet.json`) so the
+    ///   user can inspect, re-share, check claim status, 1-click reclaim, or recover from BIP-39 seed.
     /// - Records a `Sent` entry in `activity.json`.
     pub fn send(
         &mut self,
@@ -2514,33 +2843,17 @@ impl EcashSession {
         let rt = runtime()?;
         let send_res = rt.block_on(self.wallet.send(&fed_hash, amount_grains, memo_str))?;
 
-        let parsed = TokenV1::decode_string(&send_res.token)
-            .map_err(|e| EcashError::InvalidToken(e.to_string()))?;
-        let (tree_id, leaf_indices, nullifiers) = compute_token_nullifiers(&parsed)?;
-        let outgoing_id = random_id("out");
-        let now = now_unix();
+        let outgoing_id = send_res.sent_id;
+        let created_unix = self
+            .wallet
+            .data()
+            .sent_tokens
+            .get(&outgoing_id)
+            .map(|s| s.created_unix)
+            .filter(|&ts| ts > 0)
+            .unwrap_or_else(now_unix);
 
-        let record = OutgoingTokenRecord {
-            id: outgoing_id.clone(),
-            fed_id: fed_hex.clone(),
-            amount_grains: send_res.amount_grains,
-            fee_grains: send_res.fee_grains,
-            memo: memo_str.to_string(),
-            token: send_res.token.clone(),
-            tree_id,
-            leaf_indices,
-            nullifiers_hex: nullifiers.into_iter().map(hex::encode).collect(),
-            created_unix: now,
-            status: OutgoingTokenStatus::Unclaimed,
-        };
-        self.outgoing.push(record);
-        save_outgoing(
-            &self.dir,
-            &self.outgoing,
-            self.passphrase.as_deref().map(String::as_str),
-        )?;
-
-        self.append_activity(EcashActivityRecord {
+        self.append_activity_dedup_sent(EcashActivityRecord {
             id: random_id("act"),
             kind: EcashActivityKind::Sent,
             fed_id: fed_hex.clone(),
@@ -2553,7 +2866,8 @@ impl EcashSession {
             },
             l1_txid: None,
             quote_id: None,
-            timestamp_unix: now,
+            sent_id: Some(outgoing_id.clone()),
+            timestamp_unix: created_unix,
         })?;
 
         Ok(SendTokenResult {
@@ -2964,30 +3278,35 @@ impl EcashSession {
             auto_joined = true;
         }
 
+        // Check before receiving whether this token matches one of our own Unclaimed sent tokens
+        // so we can record `Reclaimed` activity accurately (SDK `wallet.receive()` automatically
+        // transitions matching `sent_tokens` entries to `SentTokenState::ReclaimedBySelf`).
+        let matched_sent_id: Option<String> = {
+            let parsed_nfs = TokenV1::decode_string(&preview.normalized_token)
+                .ok()
+                .and_then(|t| compute_token_nullifiers(&t).ok());
+            self.wallet
+                .data()
+                .sent_tokens
+                .values()
+                .find(|st| {
+                    st.fed_id == expected_fed_hash
+                        && st.state == SentTokenState::Unclaimed
+                        && (st.token == preview.normalized_token
+                            || parsed_nfs.as_ref().is_some_and(|(tid, _, nfs)| {
+                                st.tree_id == *tid && nfs.contains(&st.nullifier)
+                            }))
+                })
+                .map(|st| st.id.clone())
+        };
+
         let rt = runtime()?;
         let (note, _swap) = rt.block_on(self.wallet.receive(&preview.normalized_token))?;
         let fee_grains = preview.total_amount_grains.saturating_sub(note.amount);
 
-        // If user pasted one of their own unclaimed outgoing tokens into Receive, mark it Reclaimed.
-        let mut matched_own_outgoing = false;
-        for rec in &mut self.outgoing {
-            if rec.status == OutgoingTokenStatus::Unclaimed && rec.token == preview.normalized_token
-            {
-                rec.status = OutgoingTokenStatus::Reclaimed;
-                matched_own_outgoing = true;
-            }
-        }
-        if matched_own_outgoing {
-            save_outgoing(
-                &self.dir,
-                &self.outgoing,
-                self.passphrase.as_deref().map(String::as_str),
-            )?;
-        }
-
-        self.append_activity(EcashActivityRecord {
+        let act = EcashActivityRecord {
             id: random_id("act"),
-            kind: if matched_own_outgoing {
+            kind: if matched_sent_id.is_some() {
                 EcashActivityKind::Reclaimed
             } else {
                 EcashActivityKind::Received
@@ -3002,8 +3321,14 @@ impl EcashSession {
             },
             l1_txid: None,
             quote_id: None,
+            sent_id: matched_sent_id.clone(),
             timestamp_unix: now_unix(),
-        })?;
+        };
+        if matched_sent_id.is_some() {
+            self.append_activity_dedup_sent(act)?;
+        } else {
+            self.append_activity(act)?;
+        }
 
         Ok(ReceiveTokenResult {
             fed_id: preview.fed_id.clone(),
@@ -3017,98 +3342,92 @@ impl EcashSession {
         })
     }
 
-    /// 1-click reclaim of an unspent outgoing bearer token previously created by this wallet.
-    /// Marks the outgoing record `Reclaimed` and logs a `Reclaimed` entry in `activity.json`.
+    /// 1-click reclaim of an unspent outgoing bearer token from the canonical SDK outbox.
+    /// Delegates to SDK `Wallet::reclaim_sent_token()` (which marks `ReclaimedBySelf` on success,
+    /// or quorum-checks and marks `ClaimedByRecipient` on 409/410) and logs a `Reclaimed` entry
+    /// in `activity.json`.
     pub fn reclaim_outgoing(
         &mut self,
         outgoing_id: &str,
     ) -> Result<ReceiveTokenResult, EcashError> {
-        let idx = self
-            .outgoing
-            .iter()
-            .position(|r| r.id == outgoing_id)
+        let rec = self
+            .wallet
+            .data()
+            .sent_tokens
+            .get(outgoing_id)
+            .cloned()
             .ok_or_else(|| EcashError::OutgoingTokenNotFound(outgoing_id.to_string()))?;
 
-        if self.outgoing[idx].status != OutgoingTokenStatus::Unclaimed {
+        if rec.state != SentTokenState::Unclaimed {
             return Err(EcashError::OutgoingTokenAlreadyResolved(
                 outgoing_id.to_string(),
             ));
         }
 
-        let token = Zeroizing::new(self.outgoing[idx].token.clone());
-        let fed_hex = self.outgoing[idx].fed_id.clone();
-        let fed_hash = parse_hash32(&fed_hex)?;
-        let tree_id = self.outgoing[idx].tree_id;
-        let nfs: Vec<Hash32> = self.outgoing[idx]
-            .nullifiers_hex
-            .iter()
-            .filter_map(|h| parse_hash32(h).ok())
-            .collect();
-        let preview = decode_token_preview(&token)?;
+        let fed_hex = hex::encode(rec.fed_id);
+        let preview = decode_token_preview(&rec.token).ok();
+        let gross_amount = preview
+            .as_ref()
+            .map(|p| p.total_amount_grains)
+            .unwrap_or(rec.amount_grains);
+        let memo = if !rec.memo.is_empty() {
+            rec.memo.clone()
+        } else {
+            preview.as_ref().map(|p| p.memo.clone()).unwrap_or_default()
+        };
 
         let rt = runtime()?;
-        let receive_res = rt.block_on(self.wallet.receive(&token));
-        match receive_res {
+        match rt.block_on(self.wallet.reclaim_sent_token(outgoing_id)) {
             Ok((note, _swap)) => {
-                let fee_grains = preview.total_amount_grains.saturating_sub(note.amount);
-                self.outgoing[idx].status = OutgoingTokenStatus::Reclaimed;
-                save_outgoing(
-                    &self.dir,
-                    &self.outgoing,
-                    self.passphrase.as_deref().map(String::as_str),
-                )?;
+                let fee_grains = gross_amount.saturating_sub(note.amount);
 
-                self.append_activity(EcashActivityRecord {
+                self.append_activity_dedup_sent(EcashActivityRecord {
                     id: random_id("act"),
                     kind: EcashActivityKind::Reclaimed,
                     fed_id: fed_hex.clone(),
                     amount_grains: note.amount,
                     fee_grains,
-                    memo: if preview.memo.is_empty() {
+                    memo: if memo.is_empty() {
                         None
                     } else {
-                        Some(preview.memo.clone())
+                        Some(memo.clone())
                     },
                     l1_txid: None,
                     quote_id: None,
+                    sent_id: Some(outgoing_id.to_string()),
                     timestamp_unix: now_unix(),
                 })?;
 
                 Ok(ReceiveTokenResult {
                     fed_id: fed_hex,
                     amount_grains: note.amount,
-                    gross_amount_grains: preview.total_amount_grains,
+                    gross_amount_grains: gross_amount,
                     fee_grains,
-                    memo: preview.memo.clone(),
+                    memo,
                     tree_id: note.tree_id,
                     leaf_index: note.leaf_index,
                     auto_joined: false,
                 })
             }
             Err(err) => {
-                // Check if the recipient already claimed the token so we can update local state accurately.
-                if !nfs.is_empty() {
-                    if let Ok(states) =
-                        rt.block_on(self.wallet.checkstate_private(&fed_hash, tree_id, &nfs))
-                    {
-                        if !states.is_empty()
-                            && states.iter().all(|s| {
-                                matches!(s, NullifierState::Spent | NullifierState::Pruned)
-                            })
-                        {
-                            self.outgoing[idx].status = OutgoingTokenStatus::Claimed;
-                            let _ = save_outgoing(
-                                &self.dir,
-                                &self.outgoing,
-                                self.passphrase.as_deref().map(String::as_str),
-                            );
-                            return Err(EcashError::OutgoingTokenAlreadyClaimed);
-                        }
-                    }
+                if self
+                    .wallet
+                    .data()
+                    .sent_tokens
+                    .get(outgoing_id)
+                    .is_some_and(|st| st.state == SentTokenState::ClaimedByRecipient)
+                {
+                    return Err(EcashError::OutgoingTokenAlreadyClaimed);
                 }
                 Err(err.into())
             }
         }
+    }
+
+    /// Dismiss a terminal (`Claimed` or `Reclaimed`) outgoing token record from the outbox via
+    /// SDK `Wallet::dismiss_sent_token()`. Refuses to delete `Unclaimed` records.
+    pub fn dismiss_outgoing(&mut self, outgoing_id: &str) -> Result<bool, EcashError> {
+        Ok(self.wallet.dismiss_sent_token(outgoing_id)?)
     }
 
     /// Withdraw (melt) eCash from `fed_id` to a network-validated L1 Bech32m address.
@@ -3285,7 +3604,8 @@ impl EcashSession {
         })
     }
 
-    /// Deterministically restore all unspent BIP-39 seed-derived notes on `fed_id`.
+    /// Deterministically restore all unspent BIP-39 seed-derived notes AND unclaimed outgoing
+    /// sent bearer tokens on `fed_id` (placing unclaimed sends in the Outbox, never spendable balance).
     pub fn restore_federation(
         &mut self,
         fed_id: &str,
@@ -3306,62 +3626,51 @@ impl EcashSession {
             total_hints_found: summary.total_hints_found,
             unspent_notes_restored: summary.unspent_notes_restored,
             restored_balance_grains: summary.restored_balance_grains,
+            unclaimed_sent_tokens_restored: summary.unclaimed_sent_tokens_restored,
+            unclaimed_sent_grains: summary.unclaimed_sent_grains,
         })
     }
 
     /// Resume any write-ahead pending sends, mints, receives, or melts left over from a crash
-    /// or dropped network connection, saving any recovered outgoing bearer tokens into `outgoing.enc`.
+    /// or dropped network connection. SDK `Wallet::recover_pending()` atomically persists any
+    /// recovered outgoing bearer tokens into `WalletData::sent_tokens`.
     pub fn recover_pending(&mut self) -> Result<RecoveryReport, EcashError> {
         let rt = runtime()?;
         let summary = rt.block_on(self.wallet.recover_pending())?;
         let mut recovered_sends = 0usize;
 
         for send_res in &summary.recovered_sends {
-            if let Ok(parsed) = TokenV1::decode_string(&send_res.token) {
-                if let Ok((tree_id, leaf_indices, nfs)) = compute_token_nullifiers(&parsed) {
-                    let already_tracked = self.outgoing.iter().any(|r| r.token == send_res.token);
-                    if !already_tracked {
-                        let fed_hex = hex::encode(parsed.fed_id);
-                        let now = now_unix();
-                        self.outgoing.push(OutgoingTokenRecord {
-                            id: random_id("out"),
-                            fed_id: fed_hex.clone(),
-                            amount_grains: send_res.amount_grains,
-                            fee_grains: send_res.fee_grains,
-                            memo: parsed.memo.clone(),
-                            token: send_res.token.clone(),
-                            tree_id,
-                            leaf_indices,
-                            nullifiers_hex: nfs.into_iter().map(hex::encode).collect(),
-                            created_unix: now,
-                            status: OutgoingTokenStatus::Unclaimed,
-                        });
-                        let _ = self.append_activity(EcashActivityRecord {
-                            id: random_id("act"),
-                            kind: EcashActivityKind::Sent,
-                            fed_id: fed_hex,
-                            amount_grains: send_res.amount_grains,
-                            fee_grains: send_res.fee_grains,
-                            memo: if parsed.memo.is_empty() {
-                                None
-                            } else {
-                                Some(parsed.memo)
-                            },
-                            l1_txid: None,
-                            quote_id: None,
-                            timestamp_unix: now,
-                        });
-                    }
-                }
-            }
+            let (fed_hex, memo, created_unix) =
+                if let Some(st) = self.wallet.data().sent_tokens.get(&send_res.sent_id) {
+                    (
+                        hex::encode(st.fed_id),
+                        st.memo.clone(),
+                        if st.created_unix > 0 {
+                            st.created_unix
+                        } else {
+                            now_unix()
+                        },
+                    )
+                } else if let Ok(parsed) = TokenV1::decode_string(&send_res.token) {
+                    (hex::encode(parsed.fed_id), parsed.memo, now_unix())
+                } else {
+                    recovered_sends += 1;
+                    continue;
+                };
+
+            let _ = self.append_activity_dedup_sent(EcashActivityRecord {
+                id: random_id("act"),
+                kind: EcashActivityKind::Sent,
+                fed_id: fed_hex,
+                amount_grains: send_res.amount_grains,
+                fee_grains: send_res.fee_grains,
+                memo: if memo.is_empty() { None } else { Some(memo) },
+                l1_txid: None,
+                quote_id: None,
+                sent_id: Some(send_res.sent_id.clone()),
+                timestamp_unix: created_unix,
+            });
             recovered_sends += 1;
-        }
-        if recovered_sends > 0 {
-            save_outgoing(
-                &self.dir,
-                &self.outgoing,
-                self.passphrase.as_deref().map(String::as_str),
-            )?;
         }
 
         Ok(RecoveryReport {
@@ -3393,8 +3702,30 @@ impl EcashSession {
         let data = self.wallet.data();
         let info = &rec.info;
         let unspent_grains = bal.map(|b| b.unspent_grains).unwrap_or(0);
+        let pending_send_grains = bal.map(|b| b.pending_send_grains).unwrap_or(0);
+        let unclaimed_sent_grains = bal.map(|b| b.unclaimed_sent_grains).unwrap_or(0);
         let pending_melt_grains = bal.map(|b| b.pending_melt_grains).unwrap_or(0);
         let unspent_note_count = bal.map(|b| b.unspent_note_count).unwrap_or(0);
+
+        let mut pending_send_req_ids: BTreeSet<&str> = data
+            .pending_sends
+            .values()
+            .filter(|ps| ps.fed_id == info.federation_id)
+            .map(|ps| ps.request_id.as_str())
+            .collect();
+        for note in &data.notes {
+            if note.fed_id == info.federation_id {
+                if let WalletNoteState::PendingSend { request_id } = &note.state {
+                    pending_send_req_ids.insert(request_id.as_str());
+                }
+            }
+        }
+        let pending_send_count = pending_send_req_ids.len();
+        let unclaimed_sent_count = data
+            .sent_tokens
+            .values()
+            .filter(|st| st.fed_id == info.federation_id && st.state == SentTokenState::Unclaimed)
+            .count();
 
         let mut fed_pending_change: u64 = 0;
         let mut fed_pending_withdrawal: u64 = 0;
@@ -3471,10 +3802,14 @@ impl EcashSession {
             epoch_id: info.epoch_id,
             epoch_timestamp: info.epoch_timestamp,
             available_grains: unspent_grains,
+            pending_send_grains,
+            unclaimed_sent_grains,
             pending_melt_grains,
             pending_change_grains: fed_pending_change,
             pending_withdrawal_grains: fed_pending_withdrawal,
             unspent_note_count,
+            pending_send_count,
+            unclaimed_sent_count,
             soft_balance_cap_grains: rec.soft_balance_cap_grains,
             is_default: is_default_mint_urls(self.network, &rec.guardian_urls),
             needs_consolidation: total_bearer_in > max_single_in,
@@ -3653,34 +3988,15 @@ impl EcashSession {
             }
             let send_amount = batch_sum - swap_fee;
 
-            let send_res = rt.block_on(self.wallet.send(fed_hash, send_amount, "consolidate"))?;
+            let send_res = rt.block_on(self.wallet.send(
+                fed_hash,
+                send_amount,
+                "Self-consolidation recovery token",
+            ))?;
 
-            // Crash-safety: persist temporary outgoing token before calling `receive`, so even a
-            // transient network error between `send` and `receive` never loses user funds.
-            let safety_id = random_id("consolidate");
-            if let Ok(parsed) = TokenV1::decode_string(&send_res.token) {
-                if let Ok((tree_id, leaf_indices, nfs)) = compute_token_nullifiers(&parsed) {
-                    self.outgoing.push(OutgoingTokenRecord {
-                        id: safety_id.clone(),
-                        fed_id: fed_hex.to_string(),
-                        amount_grains: send_res.amount_grains,
-                        fee_grains: send_res.fee_grains,
-                        memo: "Self-consolidation recovery token".to_string(),
-                        token: send_res.token.clone(),
-                        tree_id,
-                        leaf_indices,
-                        nullifiers_hex: nfs.into_iter().map(hex::encode).collect(),
-                        created_unix: now_unix(),
-                        status: OutgoingTokenStatus::Unclaimed,
-                    });
-                    let _ = save_outgoing(
-                        &self.dir,
-                        &self.outgoing,
-                        self.passphrase.as_deref().map(String::as_str),
-                    );
-                }
-            }
-
+            // SDK `wallet.send()` atomically persisted `send_res.sent_id` in `sent_tokens` (and
+            // attached a deterministic recovery hint), so even a transient network error between
+            // `send` and `receive` never loses user funds.
             // Self-consolidation never increases balance; temporarily raise soft cap only to the
             // exact sum needed to re-absorb our own consolidated note if the user lowered their cap.
             let current_bal = self.wallet.balance_for_federation(fed_hash);
@@ -3698,12 +4014,9 @@ impl EcashSession {
 
             match recv_res {
                 Ok(_) => {
-                    self.outgoing.retain(|r| r.id != safety_id);
-                    let _ = save_outgoing(
-                        &self.dir,
-                        &self.outgoing,
-                        self.passphrase.as_deref().map(String::as_str),
-                    );
+                    // `wallet.receive()` marked `send_res.sent_id` as `ReclaimedBySelf`; dismiss
+                    // the internal self-consolidation entry so it does not clutter the outbox.
+                    let _ = self.wallet.dismiss_sent_token(&send_res.sent_id);
                     rounds += 1;
                 }
                 Err(e) => {
@@ -3715,74 +4028,26 @@ impl EcashSession {
         Ok(rounds)
     }
 
-    fn sync_outgoing_statuses_for_fed(
-        &mut self,
-        fed_hex: &str,
-        fed_hash: &Hash32,
-    ) -> Result<usize, EcashError> {
-        let mut by_tree: BTreeMap<u32, Vec<(usize, Vec<Hash32>)>> = BTreeMap::new();
-        for (idx, rec) in self.outgoing.iter().enumerate() {
-            if rec.fed_id == fed_hex && rec.status == OutgoingTokenStatus::Unclaimed {
-                let nfs: Vec<Hash32> = rec
-                    .nullifiers_hex
-                    .iter()
-                    .filter_map(|h| parse_hash32(h).ok())
-                    .collect();
-                if !nfs.is_empty() {
-                    by_tree.entry(rec.tree_id).or_default().push((idx, nfs));
-                }
-            }
-        }
-        if by_tree.is_empty() {
-            return Ok(0);
-        }
-
-        let rt = runtime()?;
-        let mut newly_claimed = 0usize;
-
-        for (tree_id, entries) in by_tree {
-            let mut flat_nfs = Vec::new();
-            let mut spans = Vec::with_capacity(entries.len());
-            for (idx, nfs) in entries {
-                let start = flat_nfs.len();
-                flat_nfs.extend_from_slice(&nfs);
-                spans.push((idx, start, flat_nfs.len()));
-            }
-            if flat_nfs.is_empty() {
-                continue;
-            }
-            let Ok(states) =
-                rt.block_on(self.wallet.checkstate_private(fed_hash, tree_id, &flat_nfs))
-            else {
-                continue;
-            };
-            for (idx, start, end) in spans {
-                if let Some(slice) = states.get(start..end) {
-                    if !slice.is_empty()
-                        && slice
-                            .iter()
-                            .all(|s| matches!(s, NullifierState::Spent | NullifierState::Pruned))
-                    {
-                        self.outgoing[idx].status = OutgoingTokenStatus::Claimed;
-                        newly_claimed += 1;
-                    }
-                }
-            }
-        }
-
-        if newly_claimed > 0 {
-            save_outgoing(
-                &self.dir,
-                &self.outgoing,
-                self.passphrase.as_deref().map(String::as_str),
-            )?;
-        }
-        Ok(newly_claimed)
-    }
-
     fn append_activity(&mut self, record: EcashActivityRecord) -> Result<(), EcashError> {
         self.activity.push(record);
         save_activity(&self.dir, &self.activity)
+    }
+
+    fn append_activity_dedup_sent(
+        &mut self,
+        record: EcashActivityRecord,
+    ) -> Result<bool, EcashError> {
+        if let Some(sid) = &record.sent_id {
+            if self
+                .activity
+                .iter()
+                .any(|a| a.kind == record.kind && a.sent_id.as_deref() == Some(sid.as_str()))
+            {
+                return Ok(false);
+            }
+        }
+        self.append_activity(record)?;
+        Ok(true)
     }
 
     fn append_activity_dedup_quote(
@@ -3816,6 +4081,7 @@ impl EcashSession {
             memo: None,
             l1_txid: quote.l1_txid.map(hex::encode),
             quote_id: Some(quote.quote_id.clone()),
+            sent_id: None,
             timestamp_unix: now_unix(),
         })
     }
@@ -5590,6 +5856,8 @@ mod tests {
                 nullifiers_hex: vec!["bb".repeat(32)],
                 created_unix: 1_750_000_000,
                 status: super::super::types::OutgoingTokenStatus::Unclaimed,
+                send_counter: None,
+                has_lock_descriptor: false,
             };
             save_outgoing(session.dir(), &[rec], None).unwrap();
         }
@@ -5608,8 +5876,11 @@ mod tests {
             let sess =
                 EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("pass1"))
                     .expect("ecash opens with pass1");
-            assert_eq!(sess.outgoing.len(), 1);
-            assert_eq!(sess.outgoing[0].id, "out_1");
+            let snap = sess.snapshot();
+            assert_eq!(snap.outgoing_tokens.len(), 1);
+            assert_eq!(snap.outgoing_tokens[0].id, "out_1");
+            // Legacy outgoing.enc has been transparently migrated into encrypted wallet.json.
+            assert!(!sess.dir().join(OUTGOING_FILE).exists());
         }
 
         // 2. Rekey "pass1" -> "pass2", verifying old passphrase is rejected afterwards.
@@ -5622,7 +5893,7 @@ mod tests {
         );
 
         // 3. Simulate a mid-commit crash where eCash `wallet.json` already moved to "pass3",
-        //    while `outgoing.enc` and L1 `wallet.json` are still staged under a `Committing` journal.
+        //    while a legacy `outgoing.enc` and L1 `wallet.json` are still staged under a `Committing` journal.
         let seed_fp = l1_wallet.ecash_seed_fingerprint_12hex().unwrap().unwrap();
         let net_dir = ecash_network_dir(&wallet_path, &seed_fp, Network::Testnet);
         let stage_dir = net_dir.join(".rekey-stage.crashsim");
@@ -5631,13 +5902,27 @@ mod tests {
         let ecash_data = WalletStore::new(&net_dir, Some("pass2".into()))
             .load()
             .unwrap();
-        let outgoing_recs = load_outgoing(&net_dir, Some("pass2")).unwrap();
+        let legacy_rec = OutgoingTokenRecord {
+            id: "out_1".into(),
+            fed_id: "aa".repeat(32),
+            amount_grains: 50_000,
+            fee_grains: 1,
+            memo: "rekey test".into(),
+            token: "scashAtest".into(),
+            tree_id: 1,
+            leaf_indices: vec![0],
+            nullifiers_hex: vec!["bb".repeat(32)],
+            created_unix: 1_750_000_000,
+            status: super::super::types::OutgoingTokenStatus::Unclaimed,
+            send_counter: None,
+            has_lock_descriptor: false,
+        };
 
         // Stage all 3 files with "pass3".
         WalletStore::new(&stage_dir, Some("pass3".into()))
             .save(&ecash_data)
             .unwrap();
-        save_outgoing(&stage_dir, &outgoing_recs, Some("pass3")).unwrap();
+        save_outgoing(&stage_dir, &[legacy_rec], Some("pass3")).unwrap();
         let staged_ecash_wallet = stage_dir.join(WALLET_STATE_FILE);
         let staged_outgoing = stage_dir.join(OUTGOING_FILE);
         let staged_l1 = tmp_dir.join(".wallet.json.rekey-crashsim");
@@ -5683,7 +5968,8 @@ mod tests {
             let mut sess =
                 EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, Some("pass3"))
                     .expect("ecash opens cleanly after crash roll-forward");
-            assert_eq!(sess.outgoing.len(), 1);
+            // Deduplicated against migrated sent_tokens (still 1 record, zero duplicates!).
+            assert_eq!(sess.snapshot().outgoing_tokens.len(), 1);
             // Also verify `rekey_in_place` roundtrip using the persistent journal.
             sess.rekey_in_place(Some("pass4")).expect("rekey_in_place");
         }

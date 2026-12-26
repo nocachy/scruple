@@ -130,7 +130,12 @@ pub enum EcashAction {
     },
     /// Reclaim an unaccepted outgoing bearer token back into your own Spending balance
     Reclaim {
-        /// Outgoing token ID (e.g. `out_...`, printed by `send` and listed in `pending`)
+        /// Outgoing token ID (printed by `send` and listed in `pending`)
+        outgoing_id: String,
+    },
+    /// Dismiss a terminal (CLAIMED or RECLAIMED) outgoing token from the local Outbox
+    Dismiss {
+        /// Outgoing token ID to dismiss (refuses UNCLAIMED tokens so active bearer funds cannot be lost)
         outgoing_id: String,
     },
     /// Deposit from Saving (L1 Blockchain) into Spending (eCash)
@@ -352,6 +357,7 @@ pub(super) fn run_ecash(common: EcashCommonArgs, action: EcashAction) -> Result<
         EcashAction::Receive { token, auto_join } => cmd_receive(&common, &token, auto_join),
         EcashAction::Pending { mint, all } => cmd_pending(&common, mint, all),
         EcashAction::Reclaim { outgoing_id } => cmd_reclaim(&common, &outgoing_id),
+        EcashAction::Dismiss { outgoing_id } => cmd_dismiss(&common, &outgoing_id),
         EcashAction::Deposit { sub, amount, opts } => match sub {
             Some(DepositAction::Create { amount, opts }) => {
                 cmd_deposit_create(&common, &amount, &opts)
@@ -844,6 +850,9 @@ fn cmd_balance(
             "network": snap.network.as_str(),
             "spending": {
                 "available_grains": snap.total_available_grains,
+                "pending_send_grains": snap.total_pending_send_grains,
+                "pending_send_count": snap.pending_sends.len(),
+                "unclaimed_sent_grains": snap.total_unclaimed_sent_grains,
                 "pending_change_grains": snap.total_pending_change_grains,
                 "pending_deposit_grains": snap.total_pending_deposit_grains,
                 "pending_deposit_count": active_deposit_count,
@@ -869,6 +878,14 @@ fn cmd_balance(
         fmt_xsl(snap.total_available_grains),
         snap.total_available_grains
     );
+    if snap.total_pending_send_grains > 0 || !snap.pending_sends.is_empty() {
+        println!(
+            "  Interrupted sends:    {} ({} send(s) — run `scruple ecash --network {} recover`)",
+            fmt_xsl(snap.total_pending_send_grains),
+            snap.pending_sends.len(),
+            snap.network.as_str()
+        );
+    }
     if snap.total_pending_change_grains > 0 {
         println!(
             "  Pending change:       {} (returning once withdrawal confirms)",
@@ -889,7 +906,7 @@ fn cmd_balance(
     }
     if !unclaimed_outgoing.is_empty() {
         println!(
-            "  Unclaimed outgoing:   {} ({} token(s) — run `scruple ecash --network {} pending`)",
+            "  Unclaimed sent:       {} ({} token(s) in Outbox — run `scruple ecash --network {} pending`)",
             fmt_xsl(unclaimed_outgoing_grains),
             unclaimed_outgoing.len(),
             snap.network.as_str()
@@ -973,6 +990,21 @@ fn cmd_balance(
             fmt_xsl(fed.soft_balance_cap_grains),
             fed.unspent_note_count
         );
+        if fed.pending_send_grains > 0 || fed.pending_send_count > 0 {
+            println!(
+                "    [warn] {} interrupted send(s) ({}) — run `scruple ecash --network {} recover`",
+                fed.pending_send_count,
+                fmt_xsl(fed.pending_send_grains),
+                snap.network.as_str()
+            );
+        }
+        if fed.unclaimed_sent_grains > 0 || fed.unclaimed_sent_count > 0 {
+            println!(
+                "    Unclaimed sent: {} ({} token(s) in Outbox)",
+                fmt_xsl(fed.unclaimed_sent_grains),
+                fed.unclaimed_sent_count
+            );
+        }
         if fed.pending_change_grains > 0 {
             println!("    Pending change: {}", fmt_xsl(fed.pending_change_grains));
         }
@@ -1128,6 +1160,14 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                     fmt_xsl(rest.restored_balance_grains),
                     rest.trees_scanned.len()
                 );
+                if rest.unclaimed_sent_tokens_restored > 0 {
+                    println!(
+                        "  Unclaimed sent: {} token(s), {} restored to Outbox (not spendable until reclaimed; run `scruple ecash --network {} pending`)",
+                        rest.unclaimed_sent_tokens_restored,
+                        fmt_xsl(rest.unclaimed_sent_grains),
+                        common.network.as_str()
+                    );
+                }
             }
             Ok(())
         }
@@ -1159,11 +1199,12 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                 short_id(&summary.fed_id)
             );
             println!(
-                "  Removed local balance: {}, {} note(s), {} pending deposit(s), {} pending withdrawal(s), {} outgoing token(s)",
+                "  Removed local balance: {}, {} note(s), {} pending deposit(s), {} pending withdrawal(s), {} pending send(s), {} outgoing token(s)",
                 fmt_xsl(summary.removed_available_grains),
                 summary.removed_notes,
                 summary.removed_pending_deposits,
                 summary.removed_pending_withdrawals,
+                summary.removed_pending_sends,
                 summary.removed_outgoing_tokens
             );
             if summary.dismissed_default_mint {
@@ -1229,6 +1270,20 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                 fmt_xsl(fed.available_grains),
                 fed.unspent_note_count
             );
+            if fed.pending_send_grains > 0 || fed.pending_send_count > 0 {
+                println!(
+                    "  Interrupted sends:  {} ({} send(s))",
+                    fmt_xsl(fed.pending_send_grains),
+                    fed.pending_send_count
+                );
+            }
+            if fed.unclaimed_sent_grains > 0 || fed.unclaimed_sent_count > 0 {
+                println!(
+                    "  Unclaimed sent:     {} ({} token(s) in Outbox)",
+                    fmt_xsl(fed.unclaimed_sent_grains),
+                    fed.unclaimed_sent_count
+                );
+            }
             if fed.pending_change_grains > 0 {
                 println!(
                     "  Pending change:     {}",
@@ -1361,6 +1416,9 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                     summary.newly_confirmed_withdrawals,
                     summary.outgoing_claimed_count
                 );
+                for w in &summary.warnings {
+                    eprintln!("[warn] {w}");
+                }
                 return Ok(());
             }
 
@@ -1396,6 +1454,13 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                     s.newly_confirmed_withdrawals,
                     s.outgoing_claimed_count
                 );
+                for w in &s.warnings {
+                    eprintln!(
+                        "[warn] {} ({}): {w}",
+                        mint_display(&labels, &s.fed_id),
+                        short_id(&s.fed_id)
+                    );
+                }
             }
             for (fed_id, err) in &errors {
                 eprintln!(
@@ -1424,13 +1489,27 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                 mint_display(&labels, &res.fed_id),
                 short_id(&res.fed_id)
             );
-            println!("  Trees scanned:          {:?}", res.trees_scanned);
-            println!("  Total hints found:      {}", res.total_hints_found);
-            println!("  Unspent notes restored: {}", res.unspent_notes_restored);
+            println!("  Trees scanned:            {:?}", res.trees_scanned);
+            println!("  Total hints found:        {}", res.total_hints_found);
+            println!("  Unspent notes restored:   {}", res.unspent_notes_restored);
             println!(
-                "  Restored balance:       {}",
+                "  Restored balance:         {}",
                 fmt_xsl(res.restored_balance_grains)
             );
+            println!(
+                "  Unclaimed sent restored:  {} token(s) ({})",
+                res.unclaimed_sent_tokens_restored,
+                fmt_xsl(res.unclaimed_sent_grains)
+            );
+            if res.unclaimed_sent_tokens_restored > 0 {
+                println!(
+                    "  Note: Restored unclaimed sent tokens are kept in the Outbox (never auto-mixed into spendable balance)."
+                );
+                println!(
+                    "        View or reclaim with `scruple ecash --network {} pending` / `reclaim <ID>`.",
+                    snap.network.as_str()
+                );
+            }
             Ok(())
         }
         MintAction::Upgrade { mint } => {
@@ -1515,23 +1594,30 @@ fn check_leave_safety(
         .iter()
         .filter(|w| w.fed_id == fed.federation_id && is_active_withdrawal(w.state))
         .count();
-    let unclaimed_outgoing = snap
+    let unclaimed_outgoing: Vec<_> = snap
         .outgoing_tokens
         .iter()
         .filter(|o| o.fed_id == fed.federation_id && o.status == OutgoingTokenStatus::Unclaimed)
+        .collect();
+    let unclaimed_outgoing_count = unclaimed_outgoing.len();
+    let legacy_unclaimed_count = unclaimed_outgoing
+        .iter()
+        .filter(|o| o.send_counter.is_none())
         .count();
     let pending_sends = snap
-        .notes
+        .pending_sends
         .iter()
-        .filter(|n| n.fed_id == fed.federation_id && n.state == "PENDING_SEND")
+        .filter(|ps| ps.fed_id == fed.federation_id)
         .count();
 
     let has_funds_or_pending = fed.available_grains > 0
+        || fed.pending_send_grains > 0
+        || fed.unclaimed_sent_grains > 0
         || fed.pending_change_grains > 0
         || fed.pending_melt_grains > 0
         || pending_deposits > 0
         || pending_withdrawals > 0
-        || unclaimed_outgoing > 0
+        || unclaimed_outgoing_count > 0
         || pending_sends > 0;
 
     if !has_funds_or_pending {
@@ -1564,8 +1650,16 @@ fn check_leave_safety(
     }
     lines.push(format!("  Pending deposits:     {pending_deposits}"));
     lines.push(format!("  Pending withdrawals:  {pending_withdrawals}"));
-    if unclaimed_outgoing > 0 {
-        lines.push(format!("  Unclaimed outgoing:   {unclaimed_outgoing}"));
+    if unclaimed_outgoing_count > 0 {
+        lines.push(format!(
+            "  Unclaimed outgoing:   {unclaimed_outgoing_count} ({}{})",
+            fmt_xsl(fed.unclaimed_sent_grains),
+            if legacy_unclaimed_count > 0 {
+                format!(", incl. {legacy_unclaimed_count} legacy non-seed token(s)")
+            } else {
+                String::new()
+            }
+        ));
     }
     if pending_sends > 0 {
         lines.push(format!(
@@ -1574,7 +1668,7 @@ fn check_leave_safety(
         ));
     }
     lines.push(
-        "Recovery note: unspent eCash can be recovered later from your shared 24-word backup phrase (`mints join <URL> --restore`) while the mint stays online, but pending transfers or unclaimed outgoing tokens should be settled or reclaimed first."
+        "Recovery note: unspent eCash and deterministic unclaimed sent tokens can be recovered later from your shared 24-word backup phrase (`mints join <URL> --restore`) while the mint stays online. HOWEVER, unclaimed pending L1 deposit quotes (server-random quote IDs), interrupted pending sends, memos, and legacy pre-upgrade sent tokens are NOT auto-discovered from seed alone — claim, recover, or reclaim them first."
             .to_string(),
     );
     lines.push(format!(
@@ -1662,7 +1756,7 @@ fn cmd_send(
         );
     }
     println!(
-        "Outgoing ID: {}  (reclaim if unclaimed: scruple ecash --network {} reclaim {})",
+        "Outgoing ID: {}  (saved in encrypted Outbox; reclaim if unclaimed: scruple ecash --network {} reclaim {})",
         res.outgoing_id,
         common.network.as_str(),
         res.outgoing_id
@@ -1782,6 +1876,11 @@ fn cmd_pending(
         .filter(|o| filter_fed.as_deref().is_none_or(|f| f == o.fed_id))
         .filter(|o| show_all || o.status == OutgoingTokenStatus::Unclaimed)
         .collect();
+    let pending_sends: Vec<_> = snap
+        .pending_sends
+        .iter()
+        .filter(|ps| filter_fed.as_deref().is_none_or(|f| f == ps.fed_id))
+        .collect();
     let deposits: Vec<_> = snap
         .pending_deposits
         .iter()
@@ -1809,48 +1908,91 @@ fn cmd_pending(
                     "memo": o.memo,
                     "created_unix": o.created_unix,
                     "status": o.status,
+                    "send_counter": o.send_counter,
+                    "has_lock_descriptor": o.has_lock_descriptor,
                 })
             })
             .collect();
         return print_json(&serde_json::json!({
             "network": snap.network.as_str(),
+            "pending_sends": pending_sends,
             "outgoing_tokens": safe_outgoing,
             "pending_deposits": deposits,
             "pending_withdrawals": withdrawals,
         }));
     }
 
-    if outgoing.is_empty() && deposits.is_empty() && withdrawals.is_empty() {
+    if pending_sends.is_empty()
+        && outgoing.is_empty()
+        && deposits.is_empty()
+        && withdrawals.is_empty()
+    {
         println!("No pending eCash transfers or unclaimed outgoing tokens.");
         return Ok(());
     }
 
+    if !pending_sends.is_empty() {
+        println!(
+            "Interrupted Sends (awaiting recovery) ({}):",
+            pending_sends.len()
+        );
+        for ps in &pending_sends {
+            let memo_disp = if ps.memo.is_empty() { "-" } else { &ps.memo };
+            println!(
+                "  {}  {}  mint={}  memo={}",
+                ps.request_id,
+                fmt_xsl(ps.amount_grains),
+                mint_display(&labels, &ps.fed_id),
+                memo_disp
+            );
+        }
+        println!(
+            "  Action: run `scruple ecash --network {} recover` to finalize into Outbox or unlock inputs.",
+            snap.network.as_str()
+        );
+    }
+
     if !outgoing.is_empty() {
-        println!("Outgoing Bearer Tokens ({}):", outgoing.len());
+        if !pending_sends.is_empty() {
+            println!();
+        }
+        println!("Outgoing Bearer Tokens (Outbox) ({}):", outgoing.len());
         println!(
             "  {:<28} {:<20} {:<18} {:<10} {:<10} MEMO",
             "ID", "MINT", "AMOUNT", "AGE", "STATUS"
         );
         for o in &outgoing {
-            let memo_disp = if o.memo.is_empty() { "-" } else { &o.memo };
+            let memo_disp = if !o.memo.is_empty() {
+                o.memo.as_str()
+            } else if o.id.starts_with("restored_") {
+                "(restored from seed)"
+            } else {
+                "-"
+            };
+            let lock_tag = if o.has_lock_descriptor {
+                " [locked]"
+            } else {
+                ""
+            };
             println!(
-                "  {:<28} {:<20} {:<18} {:<10} {:<10} {}",
+                "  {:<28} {:<20} {:<18} {:<10} {:<10} {}{}",
                 o.id,
                 mint_display(&labels, &o.fed_id),
                 fmt_xsl(o.amount_grains),
                 format_age(o.created_unix),
                 format_outgoing_status(o.status),
-                memo_disp
+                memo_disp,
+                lock_tag
             );
         }
         println!(
-            "  Tip: reclaim an unclaimed token with `scruple ecash --network {} reclaim <ID>`",
+            "  Tip: check claim status with `mints sync`, reclaim with `reclaim <ID>`, or dismiss resolved entries with `dismiss <ID>` (network: {}).",
             snap.network.as_str()
         );
     }
 
     if !deposits.is_empty() {
-        if !outgoing.is_empty() {
+        if !pending_sends.is_empty() || !outgoing.is_empty() {
             println!();
         }
         println!(
@@ -1937,6 +2079,26 @@ fn cmd_reclaim(common: &EcashCommonArgs, outgoing_id: &str) -> Result<(), String
         short_id(&res.fed_id),
         fmt_xsl(res.fee_grains)
     );
+    Ok(())
+}
+
+fn cmd_dismiss(common: &EcashCommonArgs, outgoing_id: &str) -> Result<(), String> {
+    let (_w, _p, mut session) = open_session(common, false)?;
+    let id = outgoing_id.trim();
+    let removed = session.dismiss_outgoing(id).map_err(format_ecash_error)?;
+
+    if common.json {
+        return print_json(&serde_json::json!({
+            "outgoing_id": id,
+            "dismissed": removed,
+        }));
+    }
+
+    if removed {
+        println!("Dismissed resolved outgoing token '{id}' from Outbox.");
+    } else {
+        println!("Outgoing token '{id}' not found in Outbox.");
+    }
     Ok(())
 }
 
