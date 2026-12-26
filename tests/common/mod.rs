@@ -31,6 +31,7 @@ struct MockFedState {
     epoch_id: u64,
     epoch_timestamp: u64,
     swap_requests_seen: Vec<SwapRequest>,
+    fail_checkstate_nullifier: Option<Hash32>,
 }
 
 impl MockFedState {
@@ -181,6 +182,7 @@ impl MockFedServer {
             epoch_id: 1,
             epoch_timestamp: 1_750_000_000,
             swap_requests_seen: Vec::new(),
+            fail_checkstate_nullifier: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -272,6 +274,12 @@ impl MockFedServer {
 
     pub fn swap_requests(&self) -> Vec<SwapRequest> {
         self.state.lock().unwrap().swap_requests_seen.clone()
+    }
+
+    /// Inject a transient HTTP 503 failure on `/v1/checkstate` whenever a request queries `nf`
+    /// (pass `None` to restore normal behavior).
+    pub fn fail_checkstate_for_nullifier(&self, nf: Option<Hash32>) {
+        self.state.lock().unwrap().fail_checkstate_nullifier = nf;
     }
 }
 
@@ -383,6 +391,17 @@ fn handle_conn(stream: &mut std::net::TcpStream, state: &Arc<Mutex<MockFedState>
             return;
         };
         let st = state.lock().unwrap();
+        if let Some(target_nf) = st.fail_checkstate_nullifier {
+            if req.nullifiers.contains(&target_nf) {
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    r#"{"code":5030,"detail":"injected checkstate outage"}"#,
+                );
+                return;
+            }
+        }
         let states: Vec<NullifierState> = req
             .nullifiers
             .iter()

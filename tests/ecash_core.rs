@@ -1810,3 +1810,302 @@ fn sdk_outbox_send_sync_reclaim_already_claimed_and_bip39_restore_end_to_end() {
     let _ = fs::remove_dir_all(&bob_dir);
     let _ = fs::remove_dir_all(&restore_dir);
 }
+
+#[test]
+fn sync_federation_is_best_effort_when_sent_token_checkstate_fails() {
+    let mock = common::MockFedServer::start(CoreNetwork::Devnet, 0x73);
+    let fed_hex = hex::encode(mock.fed_id);
+
+    let (alice_dir, alice_wallet_path) = temp_wallet_path("sync_warn_alice");
+    let (bob_dir, bob_wallet_path) = temp_wallet_path("sync_warn_bob");
+    let (alice_l1, alice_mnemonic) = L1Wallet::create_new();
+    let (bob_l1, _bob_mnemonic) = L1Wallet::create_new();
+
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&mock.base_url), None, false)
+        .unwrap();
+    let alice_ecash_dir = alice.dir().to_path_buf();
+    drop(alice);
+    mock.fund_wallet_dir(&alice_ecash_dir, None, &alice_mnemonic, 120_000);
+
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+    let mut bob = EcashSession::open(&bob_wallet_path, &bob_l1, Network::Devnet, None).unwrap();
+    bob.join_federation(std::slice::from_ref(&mock.base_url), None, false)
+        .unwrap();
+
+    // Alice sends 30,000 grains (retaining an unspent change note + 1 unclaimed sent token).
+    let send = alice.send(&fed_hex, 30_000, Some("warn-test")).unwrap();
+    let epoch_before = alice.snapshot().federations[0].epoch_id;
+    let sent_nf_hex = alice
+        .snapshot()
+        .outgoing_tokens
+        .iter()
+        .find(|o| o.id == send.outgoing_id)
+        .unwrap()
+        .nullifiers_hex[0]
+        .clone();
+    let sent_nf: [u8; 32] = hex::decode(&sent_nf_hex).unwrap().try_into().unwrap();
+
+    // Bob claims the sent token (advancing the federation epoch!).
+    let _ = bob.receive(&send.token, false).unwrap();
+
+    // Inject HTTP 503 specifically when `/v1/checkstate` queries the outgoing sent token nullifier,
+    // so federation sync + note-state sync succeed while `sync_sent_token_states` fails transiently.
+    mock.fail_checkstate_for_nullifier(Some(sent_nf));
+
+    let summary = alice
+        .sync_federation(&fed_hex)
+        .expect("sync_federation must succeed best-effort despite sent-token checkstate error");
+    assert_eq!(summary.outgoing_claimed_count, 0);
+    assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
+    assert!(
+        summary.warnings[0].contains("outgoing sent-token status check failed"),
+        "{:?}",
+        summary.warnings
+    );
+    assert!(
+        alice.snapshot().federations[0].epoch_id > epoch_before,
+        "federation epoch update must be preserved even when sent-token status check warns"
+    );
+
+    // Once the transient fault clears, a follow-up sync succeeds with zero warnings and marks Claimed.
+    mock.fail_checkstate_for_nullifier(None);
+    let summary_ok = alice.sync_federation(&fed_hex).unwrap();
+    assert!(summary_ok.warnings.is_empty(), "{:?}", summary_ok.warnings);
+    assert_eq!(summary_ok.outgoing_claimed_count, 1);
+    assert_eq!(
+        alice
+            .snapshot()
+            .outgoing_tokens
+            .iter()
+            .find(|o| o.id == send.outgoing_id)
+            .unwrap()
+            .status,
+        OutgoingTokenStatus::Claimed
+    );
+
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&alice_dir);
+    let _ = fs::remove_dir_all(&bob_dir);
+}
+
+#[test]
+fn has_pending_recovery_work_tracks_all_pending_sources_and_skips_idle_wallets() {
+    use scruple_cash_core::{MintQuote, MintQuoteState};
+    use scruple_cash_wallet::{
+        IssuedMintQuoteRef, PendingMeltRecord, PendingMintQuoteRecord, PendingReceiveMode,
+        PendingReceiveRecord, PendingSendRecord, SentTokenRecord, SentTokenState,
+    };
+
+    let (tmp_dir, wallet_path) = temp_wallet_path("has_pending_recovery");
+    let (l1_wallet, _phrase) = L1Wallet::create_new();
+    let fed_id = [0x44u8; 32];
+    let fed_hex = hex::encode(fed_id);
+
+    let s0 = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    let ecash_dir = s0.dir().to_path_buf();
+    drop(s0);
+
+    let store = WalletStore::new(&ecash_dir, None);
+    let mut base = store.load().unwrap();
+    base.federations.insert(
+        fed_hex.clone(),
+        dummy_fed_record(fed_id, DEFAULT_TESTNET_MINT_URL, 0, vec![]),
+    );
+    base.notes.push(WalletNote {
+        id: "note_idle".into(),
+        fed_id,
+        tree_id: 0,
+        leaf_index: 1,
+        amount: 50_000,
+        lock_hash: BEARER_LOCK_HASH,
+        lock_desc: None,
+        secret: [0x11; 32],
+        hd_counter: Some(0),
+        state: WalletNoteState::Unspent,
+        cached_path: None,
+        cached_anchor_root: None,
+    });
+    base.sent_tokens.insert(
+        "sent_idle".into(),
+        SentTokenRecord {
+            id: "sent_idle".into(),
+            fed_id,
+            tree_id: 0,
+            leaf_index: 2,
+            amount_grains: 10_000,
+            fee_grains: 1,
+            memo: "idle".into(),
+            token: sample_token(fed_id, DEFAULT_TESTNET_MINT_URL, "idle", &[10_000]),
+            nullifier: [0x22; 32],
+            created_unix: 1_750_000_000,
+            state: SentTokenState::Unclaimed,
+            send_counter: Some(0),
+            has_lock_descriptor: false,
+        },
+    );
+    store.save(&base).unwrap();
+
+    // 1. Clean idle wallet (only unspent notes + unclaimed sent tokens) -> false!
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(!s.has_pending_recovery_work());
+    drop(s);
+
+    // 2. pending_sends non-empty -> true!
+    let mut d = base.clone();
+    d.pending_sends.insert(
+        "req_send_1".into(),
+        PendingSendRecord {
+            request_id: "req_send_1".into(),
+            fed_id,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            gateway_url: DEFAULT_TESTNET_MINT_URL.into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            input_note_ids: vec!["note_idle".into()],
+            input_nullifiers: vec![[0x33; 32]],
+            change_counter: Some(1),
+            change_amount: 39_999,
+            recipient_secret: [0x44; 32],
+            recipient_amount: 10_000,
+            recipient_lock_desc: None,
+            out_commitments: vec![],
+            bind_digest: [0u8; 32],
+            recovery_hints: vec![],
+            fee_grains: 1,
+            memo: "interrupted".into(),
+            recipient_send_counter: Some(1),
+        },
+    );
+    store.save(&d).unwrap();
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(s.has_pending_recovery_work());
+    drop(s);
+
+    // 3. pending_receives: empty token_str -> false; non-empty token_str -> true!
+    let mut d = base.clone();
+    d.pending_receives.insert(
+        format!("{fed_hex}:0:aa"),
+        PendingReceiveRecord {
+            out_tree_id: 0,
+            hd_counter: 2,
+            request_id: "req_rx_empty".into(),
+            token_str: String::new(),
+            fee_grains: 1,
+            out_amount: 10_000,
+            out_commitments: vec![],
+            bind_digest: None,
+            recovery_hints: vec![],
+            mode: PendingReceiveMode::Plain,
+        },
+    );
+    store.save(&d).unwrap();
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(!s.has_pending_recovery_work());
+    drop(s);
+
+    d.pending_receives
+        .get_mut(&format!("{fed_hex}:0:aa"))
+        .unwrap()
+        .token_str = "scashA_non_empty".into();
+    store.save(&d).unwrap();
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(s.has_pending_recovery_work());
+    drop(s);
+
+    // 4. pending_melts: non-terminal -> true; terminal (Confirmed/Refunded/Expired) -> false!
+    let mk_melt = |state: MeltState| PendingMeltRecord {
+        quote_id: "mlq_1".into(),
+        request_id: "req_melt_1".into(),
+        fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        target_address: "txsl1qdest".into(),
+        amount_grains: 20_000,
+        fee_reserve_grains: 5_000,
+        input_note_ids: vec![],
+        input_nullifiers: vec![],
+        pending_change_notes: vec![],
+        pending_refund_note: None,
+        refund_note_id: None,
+        refund_lock_hash: None,
+        refund_recovery_hint: None,
+        out_commitments: vec![],
+        bind_digest: [0u8; 32],
+        recovery_hints: vec![],
+        submitted: true,
+        state,
+        l1_txid: None,
+    };
+    for (st, expected) in [
+        (MeltState::Pending, true),
+        (MeltState::Broadcast, true),
+        (MeltState::Confirmed, false),
+        (MeltState::Refunded, false),
+        (MeltState::Expired, false),
+    ] {
+        let mut d = base.clone();
+        d.pending_melts.insert("mlq_1".into(), mk_melt(st));
+        store.save(&d).unwrap();
+        let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+        assert_eq!(s.has_pending_recovery_work(), expected, "melt state {st:?}");
+        drop(s);
+    }
+
+    // 5. pending_mint_quotes -> true!
+    let mut d = base.clone();
+    d.pending_mint_quotes.insert(
+        "mq_1".into(),
+        PendingMintQuoteRecord {
+            fed_id,
+            quote: MintQuote {
+                quote_id: "mq_1".into(),
+                address: "txsl1zdep".into(),
+                amount_grains: 50_000,
+                credited_grains: 0,
+                confirmations: 0,
+                required_confirmations: 1,
+                state: MintQuoteState::Unpaid,
+                expiry_unix: 2_000_000_000,
+                monitor_until_unix: 2_000_086_400,
+                l1_txid: None,
+                claim_pubkey: None,
+                guardian_sigs: vec![],
+                additional_quote_ids: vec![],
+            },
+            allocated_counter: None,
+            claim_key_index: None,
+        },
+    );
+    store.save(&d).unwrap();
+    let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+    assert!(s.has_pending_recovery_work());
+    drop(s);
+
+    // 6. recent_issued_mint_quotes: unexpired or 0 -> true; expired in past -> false!
+    for (monitor_until, expected) in [(u64::MAX / 2, true), (0u64, true), (1u64, false)] {
+        let mut d = base.clone();
+        d.recent_issued_mint_quotes.insert(
+            "mq_recent".into(),
+            IssuedMintQuoteRef {
+                fed_id,
+                monitor_until_unix: monitor_until,
+                claim_key_index: Some(0),
+            },
+        );
+        store.save(&d).unwrap();
+        let s = EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+        assert_eq!(
+            s.has_pending_recovery_work(),
+            expected,
+            "monitor_until_unix={monitor_until}"
+        );
+        drop(s);
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

@@ -1199,11 +1199,12 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                 short_id(&summary.fed_id)
             );
             println!(
-                "  Removed local balance: {}, {} note(s), {} pending deposit(s), {} pending withdrawal(s), {} outgoing token(s)",
+                "  Removed local balance: {}, {} note(s), {} pending deposit(s), {} pending withdrawal(s), {} pending send(s), {} outgoing token(s)",
                 fmt_xsl(summary.removed_available_grains),
                 summary.removed_notes,
                 summary.removed_pending_deposits,
                 summary.removed_pending_withdrawals,
+                summary.removed_pending_sends,
                 summary.removed_outgoing_tokens
             );
             if summary.dismissed_default_mint {
@@ -1415,6 +1416,9 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                     summary.newly_confirmed_withdrawals,
                     summary.outgoing_claimed_count
                 );
+                for w in &summary.warnings {
+                    eprintln!("[warn] {w}");
+                }
                 return Ok(());
             }
 
@@ -1450,6 +1454,13 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                     s.newly_confirmed_withdrawals,
                     s.outgoing_claimed_count
                 );
+                for w in &s.warnings {
+                    eprintln!(
+                        "[warn] {} ({}): {w}",
+                        mint_display(&labels, &s.fed_id),
+                        short_id(&s.fed_id)
+                    );
+                }
             }
             for (fed_id, err) in &errors {
                 eprintln!(

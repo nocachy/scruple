@@ -2462,7 +2462,17 @@ impl EcashSession {
         }
 
         // Quorum-check whether any Unclaimed outgoing sent tokens on this federation were claimed.
-        let outgoing_claimed_count = rt.block_on(self.wallet.sync_sent_token_states(&fed_hash))?;
+        // Best-effort: a transient `/v1/checkstate` failure must NOT abort the entire federation
+        // sync or discard already-updated note/deposit/withdrawal state.
+        let mut warnings = Vec::new();
+        let outgoing_claimed_count =
+            match rt.block_on(self.wallet.sync_sent_token_states(&fed_hash)) {
+                Ok(count) => count,
+                Err(err) => {
+                    warnings.push(format!("outgoing sent-token status check failed: {err}"));
+                    0
+                }
+            };
 
         Ok(SyncSummary {
             fed_id: fed_hex,
@@ -2471,7 +2481,39 @@ impl EcashSession {
             polled_withdrawals,
             outgoing_claimed_count,
             newly_confirmed_withdrawals,
+            warnings,
         })
+    }
+
+    /// Returns `true` if any write-ahead pending operations or monitored deposit quotes exist that
+    /// require [`Self::recover_pending`] to inspect (`pending_sends`, `pending_receives`,
+    /// non-terminal `pending_melts`, `pending_mint_quotes`, or unexpired
+    /// `recent_issued_mint_quotes`).
+    pub fn has_pending_recovery_work(&self) -> bool {
+        let data = self.wallet.data();
+        if !data.pending_sends.is_empty()
+            || data
+                .pending_receives
+                .values()
+                .any(|r| !r.token_str.is_empty())
+        {
+            return true;
+        }
+        if data.pending_melts.values().any(|m| {
+            !matches!(
+                m.state,
+                MeltState::Confirmed | MeltState::Refunded | MeltState::Expired
+            )
+        }) {
+            return true;
+        }
+        if !data.pending_mint_quotes.is_empty() {
+            return true;
+        }
+        let now = now_unix();
+        data.recent_issued_mint_quotes
+            .values()
+            .any(|r| r.monitor_until_unix == 0 || r.monitor_until_unix > now)
     }
 
     /// Quorum-check all `Unclaimed` outgoing sent tokens on a single federation via the SDK's

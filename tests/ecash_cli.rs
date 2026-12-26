@@ -1282,7 +1282,8 @@ fn empty_mint_leave_without_force_succeeds_and_max_on_empty_balance_fails_cleanl
     assert_eq!(lv["removed_available_grains"], 0);
     assert_eq!(lv["dismissed_default_mint"], false);
 
-    // A mint with 0 available balance but an interrupted PENDING_SEND note MUST refuse leave without `--force`.
+    // A mint with 0 available balance but an interrupted PENDING_SEND note + WAL entry MUST refuse
+    // leave without `--force`, and human `--force` output MUST report `removed_pending_sends`.
     let fed_ps = [0x99u8; 32];
     let fed_ps_hex = hex::encode(fed_ps);
     let mut data2 = store.load().unwrap();
@@ -1306,6 +1307,30 @@ fn empty_mint_leave_without_force_succeeds_and_max_on_empty_balance_fails_cleanl
         cached_path: None,
         cached_anchor_root: None,
     });
+    data2.pending_sends.insert(
+        "req_crashed_send".into(),
+        scruple_cash_wallet::PendingSendRecord {
+            request_id: "req_crashed_send".into(),
+            fed_id: fed_ps,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            gateway_url: "https://pending-send.mint.example".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            input_note_ids: vec!["note_wal_send_1".into()],
+            input_nullifiers: vec![[0xaa; 32]],
+            change_counter: None,
+            change_amount: 0,
+            recipient_secret: [0xbb; 32],
+            recipient_amount: 49_999,
+            recipient_lock_desc: None,
+            out_commitments: vec![],
+            bind_digest: [0u8; 32],
+            recovery_hints: vec![],
+            fee_grains: 1,
+            memo: "crashed".into(),
+            recipient_send_counter: Some(0),
+        },
+    );
     store.save(&data2).unwrap();
 
     let leave_ps = run_cli(
@@ -1331,6 +1356,33 @@ fn empty_mint_leave_without_force_succeeds_and_max_on_empty_balance_fails_cleanl
     assert!(
         ps_err.contains("deposit quotes") || ps_err.contains("quote IDs"),
         "expected accurate deposit quote warning in leave safety message, got: {ps_err}"
+    );
+
+    // Human `mints leave --force` output MUST surface `1 pending send(s)`.
+    let leave_ps_force = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "testnet",
+            "--wallet",
+            wallet_arg,
+            "mints",
+            "leave",
+            &fed_ps_hex[..12],
+            "--force",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        leave_ps_force.status.success(),
+        "stderr={}",
+        stderr_str(&leave_ps_force)
+    );
+    let ps_force_out = stdout_str(&leave_ps_force);
+    assert!(
+        ps_force_out.contains("1 pending send(s)"),
+        "expected human leave output to include removed_pending_sends, got: {ps_force_out}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1426,6 +1478,69 @@ fn cli_outbox_balance_pending_sends_dismiss_and_bip39_restore_end_to_end() {
         None,
     );
     assert!(!dismiss_unclaimed.status.success());
+
+    // 2b. Transient `/v1/checkstate` failure on Alice's sent token must NOT fail `mints sync`;
+    //     CLI prints `[warn]` to stderr and exits 0 (and `--json` surfaces `warnings`).
+    let alice_sent_nf: [u8; 32] = {
+        let s = EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+        let nf_hex = s
+            .snapshot()
+            .outgoing_tokens
+            .iter()
+            .find(|o| o.id == sent_id)
+            .unwrap()
+            .nullifiers_hex[0]
+            .clone();
+        hex::decode(&nf_hex).unwrap().try_into().unwrap()
+    };
+    mock.fail_checkstate_for_nullifier(Some(alice_sent_nf));
+    let sync_warn_human = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_wallet_path.to_str().unwrap(),
+            "mints",
+            "sync",
+            fed_prefix,
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        sync_warn_human.status.success(),
+        "mints sync must succeed best-effort on sent-token checkstate failure; stderr={}",
+        stderr_str(&sync_warn_human)
+    );
+    assert!(
+        stderr_str(&sync_warn_human).contains("[warn] outgoing sent-token status check failed"),
+        "expected [warn] on stderr, got: {}",
+        stderr_str(&sync_warn_human)
+    );
+    let sync_warn_json = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_wallet_path.to_str().unwrap(),
+            "mints",
+            "sync",
+            fed_prefix,
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        sync_warn_json.status.success(),
+        "stderr={}",
+        stderr_str(&sync_warn_json)
+    );
+    let swj: serde_json::Value = serde_json::from_str(&stdout_str(&sync_warn_json)).unwrap();
+    assert_eq!(swj["warnings"].as_array().unwrap().len(), 1);
+    mock.fail_checkstate_for_nullifier(None);
 
     // 3. Fresh wallet restored from the SAME 24-word mnemonic via CLI `mints join --restore --json`:
     //    MUST surface `unclaimed_sent_tokens_restored = 1` and `unclaimed_sent_grains = 45_000`

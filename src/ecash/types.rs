@@ -279,6 +279,8 @@ pub struct SyncSummary {
     pub polled_withdrawals: usize,
     pub outgoing_claimed_count: usize,
     pub newly_confirmed_withdrawals: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Result of claiming a `PAID` deposit quote into an eCash note.

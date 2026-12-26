@@ -1201,6 +1201,42 @@ fn auto_claim_paid_deposits(
     }
 }
 
+fn run_conditional_recovery(
+    session: &mut EcashSession,
+) -> Option<Result<scruple::ecash::RecoveryReport, EcashError>> {
+    if !session.has_pending_recovery_work() {
+        return None;
+    }
+    Some(session.recover_pending())
+}
+
+fn extract_recovery_outcome(
+    rec_res: &Option<Result<scruple::ecash::RecoveryReport, EcashError>>,
+) -> (usize, Option<String>) {
+    match rec_res {
+        None => (0, None),
+        Some(Ok(report)) => (
+            report.recovered_sends,
+            report
+                .errors
+                .first()
+                .map(|e| format!("Pending recovery issue: {e}")),
+        ),
+        Some(Err(err)) => (0, Some(format!("Pending recovery failed: {err}"))),
+    }
+}
+
+fn format_dismiss_outgoing_toast(removed: bool) -> (bool, String) {
+    if removed {
+        (false, "Dismissed resolved payment from Outbox.".into())
+    } else {
+        (
+            true,
+            "Payment was not found or was already removed from Outbox.".into(),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ecash_worker_main(
     gen: u64,
@@ -1299,9 +1335,9 @@ fn ecash_worker_main(
             }
         }
     } else if !initial_snap.federations.is_empty() {
-        // Silently recover pending WAL operations & refresh mints on open.
-        let rec_report = session.recover_pending().ok();
-        let (_ok, _errs) = session.sync_all_lenient();
+        // Recover pending WAL operations (only when pending work exists) & refresh mints on open.
+        let rec_res = run_conditional_recovery(&mut session);
+        let (ok, _errs) = session.sync_all_lenient();
         let AutoClaimOutcome {
             claimed,
             newly_failed,
@@ -1315,12 +1351,22 @@ fn ecash_worker_main(
         }
         let snap = session.snapshot();
         let quotes = compute_all_max_quotes(&session);
-        let recovered_sends = rec_report.as_ref().map(|r| r.recovered_sends).unwrap_or(0);
+        let (recovered_sends, recovery_err) = extract_recovery_outcome(&rec_res);
+        let sync_warn = ok.iter().find_map(|s| s.warnings.first()).cloned();
         let toast = if recovered_sends > 0 {
-            Some((
-                false,
-                format!("Recovered {recovered_sends} interrupted payment(s) into your Outbox."),
-            ))
+            if let Some(msg) = recovery_err {
+                Some((
+                    true,
+                    format!(
+                        "Recovered {recovered_sends} interrupted payment(s) into your Outbox ({msg})."
+                    ),
+                ))
+            } else {
+                Some((
+                    false,
+                    format!("Recovered {recovered_sends} interrupted payment(s) into your Outbox."),
+                ))
+            }
         } else if !claimed.is_empty() {
             let total: u64 = claimed
                 .iter()
@@ -1331,8 +1377,10 @@ fn ecash_worker_main(
             ))
         } else if let Some((_, msg)) = newly_failed.first() {
             Some((true, format!("Deposit claim failed: {msg}")))
+        } else if let Some(msg) = recovery_err {
+            Some((true, msg))
         } else {
-            None
+            sync_warn.map(|w| (true, format!("Sync warning: {w}")))
         };
         send_evt(EcashEvent::Updated {
             gen,
@@ -1351,7 +1399,7 @@ fn ecash_worker_main(
             EcashCommand::Shutdown => break,
 
             EcashCommand::SyncAll { silent } => {
-                let rec_report = session.recover_pending().ok();
+                let rec_res = run_conditional_recovery(&mut session);
                 let (ok, errs) = session.sync_all_lenient();
                 let AutoClaimOutcome {
                     claimed,
@@ -1366,15 +1414,33 @@ fn ecash_worker_main(
                 }
                 let snap = session.snapshot();
                 let quotes = compute_all_max_quotes(&session);
-                let recovered_sends = rec_report.as_ref().map(|r| r.recovered_sends).unwrap_or(0);
+                let (recovered_sends, recovery_err) = extract_recovery_outcome(&rec_res);
+                let sync_warn = ok.iter().find_map(|s| s.warnings.first()).cloned();
+                if silent {
+                    if let Some(msg) = &recovery_err {
+                        eprintln!("[ecash] {msg}");
+                    }
+                    if let Some(w) = &sync_warn {
+                        eprintln!("[ecash] sync warning: {w}");
+                    }
+                }
 
                 let toast = if recovered_sends > 0 {
-                    Some((
-                        false,
-                        format!(
-                            "Recovered {recovered_sends} interrupted payment(s) into your Outbox."
-                        ),
-                    ))
+                    if let Some(msg) = recovery_err {
+                        Some((
+                            true,
+                            format!(
+                                "Recovered {recovered_sends} interrupted payment(s) into your Outbox ({msg})."
+                            ),
+                        ))
+                    } else {
+                        Some((
+                            false,
+                            format!(
+                                "Recovered {recovered_sends} interrupted payment(s) into your Outbox."
+                            ),
+                        ))
+                    }
                 } else if !claimed.is_empty() {
                     let total: u64 = claimed
                         .iter()
@@ -1389,9 +1455,9 @@ fn ecash_worker_main(
                 } else if let Some((_, msg)) = newly_failed.first() {
                     Some((true, format!("Deposit claim failed: {msg}")))
                 } else if !silent {
-                    if errs.is_empty() {
-                        Some((false, format!("Synced {} mint(s).", ok.len())))
-                    } else {
+                    if let Some(msg) = recovery_err {
+                        Some((true, msg))
+                    } else if !errs.is_empty() {
                         Some((
                             true,
                             format!(
@@ -1401,6 +1467,10 @@ fn ecash_worker_main(
                                 errs[0].1
                             ),
                         ))
+                    } else if let Some(w) = sync_warn {
+                        Some((true, format!("Synced {} mint(s) (warning: {w})", ok.len())))
+                    } else {
+                        Some((false, format!("Synced {} mint(s).", ok.len())))
                     }
                 } else {
                     None
@@ -1418,9 +1488,10 @@ fn ecash_worker_main(
             }
 
             EcashCommand::SyncFederation { fed_id } => {
-                let rec_report = session.recover_pending().ok();
+                let rec_res = run_conditional_recovery(&mut session);
+                let (recovered_sends, recovery_err) = extract_recovery_outcome(&rec_res);
                 match session.sync_federation(&fed_id) {
-                    Ok(_summary) => {
+                    Ok(summary) => {
                         let AutoClaimOutcome {
                             claimed,
                             newly_failed,
@@ -1434,15 +1505,22 @@ fn ecash_worker_main(
                         }
                         let snap = session.snapshot();
                         let quotes = compute_all_max_quotes(&session);
-                        let recovered_sends =
-                            rec_report.as_ref().map(|r| r.recovered_sends).unwrap_or(0);
                         let toast = if recovered_sends > 0 {
-                            Some((
-                                false,
-                                format!(
-                                    "Synced mint and recovered {recovered_sends} interrupted payment(s) into Outbox."
-                                ),
-                            ))
+                            if let Some(msg) = recovery_err {
+                                Some((
+                                    true,
+                                    format!(
+                                        "Synced mint and recovered {recovered_sends} interrupted payment(s) into Outbox ({msg})."
+                                    ),
+                                ))
+                            } else {
+                                Some((
+                                    false,
+                                    format!(
+                                        "Synced mint and recovered {recovered_sends} interrupted payment(s) into Outbox."
+                                    ),
+                                ))
+                            }
                         } else if !claimed.is_empty() {
                             let total: u64 = claimed
                                 .iter()
@@ -1453,6 +1531,10 @@ fn ecash_worker_main(
                             ))
                         } else if let Some((_, msg)) = newly_failed.first() {
                             Some((true, format!("Deposit claim failed: {msg}")))
+                        } else if let Some(msg) = recovery_err {
+                            Some((true, format!("Mint synced, but {msg}")))
+                        } else if let Some(w) = summary.warnings.first() {
+                            Some((true, format!("Mint synced (warning: {w})")))
                         } else {
                             Some((false, "Mint synced.".into()))
                         };
@@ -1466,13 +1548,19 @@ fn ecash_worker_main(
                             from_auto_poll: false,
                         });
                     }
-                    Err(e) => send_evt(EcashEvent::Error {
-                        gen,
-                        message: format!("Sync failed: {e}"),
-                        silent: false,
-                        clear_busy: true,
-                        from_auto_poll: false,
-                    }),
+                    Err(e) => {
+                        let message = match recovery_err {
+                            Some(rec_msg) => format!("Sync failed: {e} ({rec_msg})"),
+                            None => format!("Sync failed: {e}"),
+                        };
+                        send_evt(EcashEvent::Error {
+                            gen,
+                            message,
+                            silent: false,
+                            clear_busy: true,
+                            from_auto_poll: false,
+                        });
+                    }
                 }
             }
 
@@ -1765,14 +1853,14 @@ fn ecash_worker_main(
 
             EcashCommand::DismissOutgoing { outgoing_id } => {
                 match session.dismiss_outgoing(&outgoing_id) {
-                    Ok(_) => {
+                    Ok(removed) => {
                         let snap = session.snapshot();
                         let quotes = compute_all_max_quotes(&session);
                         send_evt(EcashEvent::Updated {
                             gen,
                             snapshot: Box::new(snap),
                             max_quotes: quotes,
-                            toast: Some((false, "Dismissed resolved payment from Outbox.".into())),
+                            toast: Some(format_dismiss_outgoing_toast(removed)),
                             outcome: EcashOutcome::None,
                             clear_busy: true,
                             from_auto_poll: false,
@@ -2311,5 +2399,86 @@ mod tests {
         ui.close_and_zeroize();
         assert!(ui.last_restore_notice.is_none());
         assert!(!ui.outbox_show_resolved);
+    }
+
+    #[test]
+    fn dismiss_outgoing_toast_distinguishes_removed_and_not_found() {
+        let (is_err_ok, msg_ok) = format_dismiss_outgoing_toast(true);
+        assert!(!is_err_ok);
+        assert!(msg_ok.contains("Dismissed"), "{msg_ok}");
+
+        let (is_err_missing, msg_missing) = format_dismiss_outgoing_toast(false);
+        assert!(is_err_missing);
+        assert!(
+            msg_missing.contains("not found") || msg_missing.contains("already removed"),
+            "{msg_missing}"
+        );
+    }
+
+    #[test]
+    fn extract_recovery_outcome_preserves_errors_and_warnings() {
+        assert_eq!(extract_recovery_outcome(&None), (0, None));
+
+        let clean = Some(Ok(scruple::ecash::RecoveryReport {
+            recovered_sends: 2,
+            recovered_mints: 0,
+            recovered_receives: 0,
+            recovered_melts: 0,
+            errors: vec![],
+        }));
+        assert_eq!(extract_recovery_outcome(&clean), (2, None));
+
+        let with_warn = Some(Ok(scruple::ecash::RecoveryReport {
+            recovered_sends: 1,
+            recovered_mints: 0,
+            recovered_receives: 0,
+            recovered_melts: 0,
+            errors: vec!["send swap_1: guardian unreachable".into()],
+        }));
+        let (sends, warn) = extract_recovery_outcome(&with_warn);
+        assert_eq!(sends, 1);
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("guardian unreachable")),
+            "expected recovery warning preserved, got {warn:?}"
+        );
+
+        let hard_err: Option<Result<scruple::ecash::RecoveryReport, EcashError>> =
+            Some(Err(EcashError::InvalidArgument("injected failure".into())));
+        let (sends2, err_msg) = extract_recovery_outcome(&hard_err);
+        assert_eq!(sends2, 0);
+        assert!(
+            err_msg.as_deref().is_some_and(
+                |m| m.contains("Pending recovery failed") && m.contains("injected failure")
+            ),
+            "expected recovery Err preserved, got {err_msg:?}"
+        );
+    }
+
+    #[test]
+    fn run_conditional_recovery_skips_clean_session_without_network() {
+        let uniq = format!(
+            "scruple-gui-cond-rec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let wallet_path = tmp_dir.join("wallet.json");
+        let (l1_wallet, _phrase) = Wallet::create_new();
+        let mut session =
+            EcashSession::open(&wallet_path, &l1_wallet, Network::Testnet, None).unwrap();
+
+        assert!(!session.has_pending_recovery_work());
+        assert!(
+            run_conditional_recovery(&mut session).is_none(),
+            "idle session with no pending recovery work must skip recover_pending()"
+        );
+
+        drop(session);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

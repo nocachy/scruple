@@ -5383,4 +5383,104 @@ mod tests {
 
         shutdown_headless_test_app(app, tmp_dir);
     }
+
+    #[test]
+    fn delete_wallet_dialog_warns_about_encrypted_outbox_records_and_legacy_secrets() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::ecash::{OutgoingTokenRecord, OutgoingTokenStatus};
+
+        let (mut app, tmp_dir) =
+            make_headless_test_app("delete_wallet_ecash_warning", Tab::Overview);
+        let active_path = {
+            let guard = app.active_wallet.lock().unwrap();
+            guard.as_ref().unwrap().path.clone()
+        };
+
+        // Case A: Open wallet holding a legacy (pre-upgrade, `send_counter: None`) unclaimed outgoing token.
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        let fed_id = ecash_snap.federations[0].federation_id.clone();
+        ecash_snap.outgoing_tokens.push(OutgoingTokenRecord {
+            id: "legacy_out_1".into(),
+            fed_id,
+            amount_grains: 10_000_000,
+            fee_grains: 1_000,
+            memo: "pre-upgrade".into(),
+            token: "scashA_legacy_token".into(),
+            tree_id: 1,
+            leaf_indices: vec![7],
+            nullifiers_hex: vec!["88".repeat(32)],
+            created_unix: 1_700_000_100,
+            status: OutgoingTokenStatus::Unclaimed,
+            send_counter: None,
+            has_lock_descriptor: false,
+        });
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap);
+        app.dialog = Some(Dialog::DeleteWallet {
+            name: "testwallet".into(),
+            path: active_path,
+        });
+
+        let snap = app.snapshot.lock().unwrap().clone();
+        let ctx = egui::Context::default();
+        let render_texts = |app: &mut ScrupleApp| -> Vec<String> {
+            let mut last = Vec::new();
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 860.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+                out.textures_delta.clear();
+                last = collect_painted_texts(&out);
+            }
+            last
+        };
+
+        let open_texts = render_texts(&mut app);
+        assert!(
+            open_texts
+                .iter()
+                .any(|t| t.contains("encrypted outbox token records")),
+            "DeleteWallet must warn about encrypted outbox token records: {open_texts:?}"
+        );
+        assert!(
+            open_texts
+                .iter()
+                .any(|t| t.contains("legacy/pre-upgrade bearer secrets")
+                    && t.contains("cannot be recovered from your 24-word seed")),
+            "DeleteWallet must warn about legacy/pre-upgrade bearer secrets: {open_texts:?}"
+        );
+        assert!(
+            open_texts
+                .iter()
+                .any(|t| t.contains("legacy token(s) NOT recoverable from seed")),
+            "DeleteWallet must explicitly call out open legacy unclaimed tokens: {open_texts:?}"
+        );
+        assert!(
+            !open_texts.iter().any(|t| t.contains("local outbox memos")),
+            "DeleteWallet must not undersell outbox records as 'local outbox memos': {open_texts:?}"
+        );
+
+        // Case B: Closed wallet with an existing `.ecash/` sidecar directory on disk.
+        let closed_wallet_path = tmp_dir.join("closed.wallet");
+        let closed_ecash_dir = scruple::ecash::ecash_sidecar_dir(&closed_wallet_path);
+        std::fs::create_dir_all(&closed_ecash_dir).unwrap();
+        app.dialog = Some(Dialog::DeleteWallet {
+            name: "closed".into(),
+            path: closed_wallet_path,
+        });
+
+        let closed_texts = render_texts(&mut app);
+        assert!(
+            closed_texts
+                .iter()
+                .any(|t| t.contains("pending deposit quote IDs")
+                    && t.contains("encrypted outbox token records")
+                    && t.contains("legacy/pre-upgrade bearer secrets not recoverable from your 24-word seed")),
+            "Closed DeleteWallet with .ecash/ dir must warn about deposit quotes & encrypted outbox records: {closed_texts:?}"
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
 }
