@@ -760,11 +760,11 @@ jobs:
             -A android/assets
 
           javac -source 11 -target 11 -classpath "$PLATFORM_JAR" -d android/build/classes \
-            android/src/com/scruple/miner/LogReceiver.java \
-            android/src/com/scruple/miner/MinerService.java \
-            android/src/com/scruple/miner/MainActivity.java
+            android/src/money/scruple/miner/LogReceiver.java \
+            android/src/money/scruple/miner/MinerService.java \
+            android/src/money/scruple/miner/MainActivity.java
 
-          "$BUILD_TOOLS/d8" --min-api 28 --lib "$PLATFORM_JAR" --output android/build/dex android/build/classes/com/scruple/miner/*.class
+          "$BUILD_TOOLS/d8" --min-api 28 --lib "$PLATFORM_JAR" --output android/build/dex android/build/classes/money/scruple/miner/*.class
 
           python3 -c '
           import zipfile
