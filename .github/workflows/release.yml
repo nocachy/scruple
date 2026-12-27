@@ -712,7 +712,6 @@ jobs:
           CLANG_RT_DIR=$(dirname $($CC_aarch64_linux_android --print-libgcc-file-name))
           RUSTFLAGS="-L native=$CLANG_RT_DIR -l static=clang_rt.builtins-aarch64-android -C link-arg=-Wl,-z,max-page-size=16384" \
             cargo build \
-              --locked \
               --offline \
               --release \
               --bin scruple \
