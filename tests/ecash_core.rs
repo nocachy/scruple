@@ -107,6 +107,7 @@ fn dummy_fed_record(
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         },
         guardian_urls: vec![url.to_string()],
         soft_balance_cap_grains: DEFAULT_SOFT_BALANCE_CAP_GRAINS,
@@ -2301,5 +2302,131 @@ fn sha256_htlc_0x03_capability_gate_create_claim_and_refund_end_to_end() {
 
     drop(alice);
     drop(bob);
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn sip0003_sub_seed_ecash_session_open_reopen_golden_vector_and_mock_fed_restore() {
+    use scruple_cash_core::{derive_note_secret, derive_send_note_secret};
+
+    let (tmp_dir, wallet_path) = temp_wallet_path("sip0003-subseed-e2e");
+
+    // 1. SIP-0003 §3.6 Vector A slot 1 canonical token -> L1 Wallet::from_sub_seed -> EcashSession::open.
+    let vector_a_slot1_token = "xslsubAAQEAAABWn92CGnkCjd5NnzggqBeK-VCu4gHnmEUoxdy41lWLnFqzkd39vEQDiKW2KiwXiFR9dQGTaC92OHe0ypmtXupYToe9lA";
+    let sub_a1 = L1Wallet::from_sub_seed(vector_a_slot1_token, 1).expect("import Vector A slot 1");
+    assert!(sub_a1.is_sub_seed());
+    assert_eq!(sub_a1.subseed_index(), Some(1));
+    assert!(sub_a1.recovery_mnemonic().unwrap().is_none());
+
+    let fp_a1 = sub_a1
+        .ecash_seed_fingerprint_12hex()
+        .unwrap()
+        .expect("sub-seed wallet must produce deterministic ecash seed fingerprint");
+    assert_eq!(fp_a1.len(), 12);
+
+    let sess_a1 = EcashSession::open(&wallet_path, &sub_a1, Network::Devnet, None)
+        .expect("EcashSession::open must succeed for sub-seed wallet");
+    assert!(sess_a1.is_sub_seed());
+    assert_eq!(sess_a1.subseed_index(), Some(1));
+    assert_eq!(
+        sess_a1.dir(),
+        ecash_network_dir(&wallet_path, &fp_a1, Network::Devnet)
+    );
+    let pk_a1 = sess_a1.sqisign_pubkey();
+    let dir_a1 = sess_a1.dir().to_path_buf();
+    drop(sess_a1);
+
+    // Inspect persisted sidecar `WalletData` directly via `WalletStore`.
+    let sidecar_data = WalletStore::new(&dir_a1, None).load().unwrap();
+    assert!(sidecar_data.is_sub_seed());
+    assert_eq!(sidecar_data.subseed_index, Some(1));
+    assert!(sidecar_data.mnemonic.is_empty());
+    let root_a1 = sidecar_data.resolve_root_seed().unwrap();
+    let fed_aa = [0xAAu8; 32];
+    assert_eq!(
+        hex::encode(*derive_note_secret(&root_a1, &fed_aa, 0, 0)),
+        "4558e160691a3d7d4d816896e3d456ad603efb015535efd235a95c56efecddf5"
+    );
+    assert_eq!(
+        hex::encode(*derive_send_note_secret(&root_a1, &fed_aa, 0, 0)),
+        "c201372935b57b9214df78bfdc7ea64d2b53bd9562fbf0751fe25490948c21f4"
+    );
+
+    // Reopen from disk preserves identity & keys.
+    let reopened_a1 = EcashSession::open(&wallet_path, &sub_a1, Network::Devnet, None)
+        .expect("reopen sub-seed EcashSession from disk");
+    assert!(reopened_a1.is_sub_seed());
+    assert_eq!(reopened_a1.subseed_index(), Some(1));
+    assert_eq!(reopened_a1.sqisign_pubkey(), pk_a1);
+    drop(reopened_a1);
+
+    // 2. End-to-end live mock federation flow: primary wallet vs derived sub-seed slot 1!
+    let fed = common::MockFedServer::start(CoreNetwork::Devnet, 0x33);
+    let (primary, _phrase) = L1Wallet::create_new();
+    let tok_slot1 = primary.derive_sub_seed_token(1).unwrap();
+    let sub1 = L1Wallet::from_sub_seed(&tok_slot1, 1).unwrap();
+
+    let primary_wallet_path = tmp_dir.join("primary_wallet.json");
+    let sub1_wallet_path = tmp_dir.join("sub1_wallet.json");
+    let sub1_restore_path = tmp_dir.join("sub1_restore_wallet.json");
+
+    let mut primary_sess =
+        EcashSession::open(&primary_wallet_path, &primary, Network::Devnet, None).unwrap();
+    let mut sub1_sess =
+        EcashSession::open(&sub1_wallet_path, &sub1, Network::Devnet, Some("sub-pass")).unwrap();
+    assert!(!primary_sess.is_sub_seed());
+    assert!(sub1_sess.is_sub_seed());
+    assert_eq!(sub1_sess.subseed_index(), Some(1));
+    assert_ne!(primary_sess.sqisign_pubkey(), sub1_sess.sqisign_pubkey());
+
+    let fed_hex = hex::encode(fed.fed_id);
+    primary_sess
+        .join_federation(std::slice::from_ref(&fed.base_url), None, false)
+        .unwrap();
+    sub1_sess
+        .join_federation(std::slice::from_ref(&fed.base_url), None, false)
+        .unwrap();
+    let sub1_ecash_dir = sub1_sess.dir().to_path_buf();
+    drop(sub1_sess);
+
+    // Fund the sub-seed wallet's sidecar using its `sub_seed_64` root seed and verify balance!
+    fed.fund_wallet_dir_auto(&sub1_ecash_dir, Some("sub-pass"), 120_000);
+
+    let mut sub1_reopened =
+        EcashSession::open(&sub1_wallet_path, &sub1, Network::Devnet, Some("sub-pass")).unwrap();
+    assert_eq!(sub1_reopened.snapshot().total_available_grains, 120_000);
+
+    // Send a bearer token from the sub-seed wallet (proves STARK spend + change derivation under sub_seed_64!).
+    let sent = sub1_reopened
+        .send(&fed_hex, 50_000, Some("sub-seed payment"))
+        .expect("sub-seed wallet must send eCash cleanly");
+    assert_eq!(sent.amount_grains, 50_000);
+    // Change = 120_000 - 50_000 - 1 (swap fee) = 69_999.
+    assert_eq!(sub1_reopened.snapshot().total_available_grains, 69_999);
+    drop(sub1_reopened);
+
+    // Primary wallet restoring on the same federation MUST NOT discover any of sub1's notes!
+    let primary_restore = primary_sess.restore_federation(&fed_hex, 16).unwrap();
+    assert_eq!(primary_restore.unspent_notes_restored, 0);
+    assert_eq!(primary_restore.restored_balance_grains, 0);
+    assert_eq!(primary_restore.unclaimed_sent_tokens_restored, 0);
+    drop(primary_sess);
+
+    // A fresh device importing the SAME sub-seed slot 1 token MUST restore BOTH the 69_999
+    // unspent change note AND the 50_000 unclaimed outgoing bearer token via `restore_federation`!
+    let sub1_fresh = L1Wallet::from_sub_seed(&tok_slot1, 1).unwrap();
+    let mut sub1_restored =
+        EcashSession::open(&sub1_restore_path, &sub1_fresh, Network::Devnet, None).unwrap();
+    let join_res = sub1_restored
+        .join_federation(std::slice::from_ref(&fed.base_url), None, true)
+        .expect("fresh sub-seed wallet must join + restore cleanly");
+    let restore = join_res.restore.expect("restore summary");
+    assert_eq!(restore.unspent_notes_restored, 1);
+    assert_eq!(restore.restored_balance_grains, 69_999);
+    assert_eq!(restore.unclaimed_sent_tokens_restored, 1);
+    assert_eq!(restore.unclaimed_sent_grains, 50_000);
+    assert_eq!(sub1_restored.snapshot().total_available_grains, 69_999);
+
+    drop(sub1_restored);
     let _ = fs::remove_dir_all(&tmp_dir);
 }

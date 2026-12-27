@@ -1864,7 +1864,7 @@ fn check_leave_safety(
         ));
     }
     lines.push(
-        "Recovery note: unspent eCash and deterministic unclaimed sent tokens can be recovered later from your shared 24-word backup phrase (`mints join <URL> --restore`) while the mint stays online. HOWEVER, unclaimed pending L1 deposit quotes (server-random quote IDs), interrupted pending sends, memos, and legacy pre-upgrade sent tokens are NOT auto-discovered from seed alone — claim, recover, or reclaim them first."
+        "Recovery note: unspent eCash and deterministic unclaimed sent tokens can be recovered later from your wallet seed (24-word backup phrase or SIP-0003 sub-seed via `mints join <URL> --restore`) while the mint stays online. HOWEVER, unclaimed pending L1 deposit quotes (server-random quote IDs), interrupted pending sends, memos, and legacy pre-upgrade sent tokens are NOT auto-discovered from seed alone — claim, recover, or reclaim them first."
             .to_string(),
     );
     lines.push(format!(

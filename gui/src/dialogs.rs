@@ -627,9 +627,11 @@ impl ScrupleApp {
                 confirmed,
                 revealed_mnemonic,
                 revealed_master_seed_hex,
+                revealed_subseed_token,
                 show_master_seed_hex,
                 is_hd,
                 has_mnemonic,
+                subseed_index,
                 error,
             } => {
                 if !*confirmed {
@@ -650,7 +652,18 @@ impl ScrupleApp {
                         });
 
                     ui.add_space(12.0);
-                    if !*has_mnemonic && *is_hd {
+                    if let Some(sub_idx) = *subseed_index {
+                        inset_well(ui, p, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "SIP-0003 sub-seed wallet (slot #{sub_idx}): this isolated child wallet intentionally does not store the primary 24-word recovery phrase. Verify below to inspect its backup file path or portable xslsubA… sub-seed envelope."
+                                ))
+                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                .color(p.text_secondary),
+                            );
+                        });
+                        ui.add_space(10.0);
+                    } else if !*has_mnemonic && *is_hd {
                         inset_well(ui, p, |ui| {
                             ui.label(
                                 RichText::new(
@@ -737,6 +750,11 @@ impl ScrupleApp {
                                         && aw.passphrase_str() != Some(passphrase_input.as_str())
                                     {
                                         Err("Incorrect wallet passphrase.".to_string())
+                                    } else if aw.wallet.is_sub_seed() {
+                                        match aw.wallet.sub_seed_token() {
+                                            Ok(tok) => Ok((None, None, tok)),
+                                            Err(e) => Err(e.to_string()),
+                                        }
                                     } else {
                                         match aw.wallet.recovery_mnemonic() {
                                             Ok(mnem) => {
@@ -745,7 +763,7 @@ impl ScrupleApp {
                                                     .master_seed_hex
                                                     .as_ref()
                                                     .map(|s| Zeroizing::new(s.clone()));
-                                                Ok((mnem, seed_hex))
+                                                Ok((mnem, seed_hex, None))
                                             }
                                             Err(e) => Err(e.to_string()),
                                         }
@@ -756,9 +774,10 @@ impl ScrupleApp {
                         };
                         passphrase_input.zeroize();
                         match verify_res {
-                            Ok((mnem, seed_hex)) => {
+                            Ok((mnem, seed_hex, subseed_tok)) => {
                                 *revealed_mnemonic = mnem;
                                 *revealed_master_seed_hex = seed_hex;
+                                *revealed_subseed_token = subseed_tok;
                                 *confirmed = true;
                                 *error = None;
                             }
@@ -785,6 +804,96 @@ impl ScrupleApp {
 
                     ui.add_space(12.0);
                     render_mnemonic_grid(ui, p, "backup_seed_words_grid", mnem);
+
+                    ui.add_space(16.0);
+                    hairline(ui, p);
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(
+                            ui,
+                            p,
+                            "Done — Hide & Zeroize",
+                            Some(Icon::Check),
+                            ButtonTone::Primary,
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                } else if let Some(sub_idx) = *subseed_index {
+                    egui::Frame::new()
+                        .fill(p.tint(p.info))
+                        .stroke(Stroke::new(1.0, p.tint_border(p.info)))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!(
+                                    "SIP-0003 Sub-Seed Wallet (Slot #{sub_idx}): this isolated child wallet intentionally never stores your master 24-word recovery phrase. Re-derive slot #{sub_idx} from your primary wallet's 24-word recovery phrase to recover both Saving (L1) and Spending (eCash) funds."
+                                ))
+                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                .color(p.text_primary),
+                            );
+                        });
+
+                    ui.add_space(12.0);
+                    inset_well(ui, p, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        card_eyebrow(ui, p, "Recommended Backup Options");
+                        ui.label(
+                            RichText::new(format!(
+                                "• Keep your primary wallet's 24-word recovery phrase safe — it deterministically re-derives slot #{sub_idx} (`scruple wallet derive-subseed --index {sub_idx}`).\n\
+                                 • Back up the encrypted wallet file below to offline storage."
+                            ))
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Wallet file: {}", path.display()))
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(p.text_primary),
+                        );
+                    });
+
+                    if let Some(sub_tok) = revealed_subseed_token.as_ref() {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if small_pill_button(
+                                ui,
+                                p,
+                                if *show_master_seed_hex {
+                                    "Hide Portable Sub-Seed Envelope (xslsubA…)"
+                                } else {
+                                    "Show Portable Sub-Seed Envelope (xslsubA…)"
+                                },
+                                Some(Icon::Key),
+                                Some(p.warning),
+                            )
+                            .clicked()
+                            {
+                                *show_master_seed_hex = !*show_master_seed_hex;
+                            }
+                        });
+                        if *show_master_seed_hex {
+                            ui.add_space(6.0);
+                            inset_well(ui, p, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(sub_tok.as_str())
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.warning),
+                                    )
+                                    .wrap()
+                                    .selectable(false),
+                                );
+                            });
+                        }
+                    }
 
                     ui.add_space(16.0);
                     hairline(ui, p);

@@ -1120,7 +1120,10 @@ fn select_quorum_verified_info_from_sources(
     }
 
     let eligible_vote_count = |group: &[&SourcedVote<'_>]| -> usize {
-        let max_votes = group[0].1.custody.guardians.len().max(1);
+        let Some(first) = group.first() else {
+            return 0;
+        };
+        let max_votes = first.1.custody.guardians.len().max(1);
         let mut distinct_voters: BTreeSet<&str> = BTreeSet::new();
         for (src, _, advertised) in group {
             if advertised.is_empty() || advertised.contains(src.as_str()) {
@@ -1142,7 +1145,16 @@ fn select_quorum_verified_info_from_sources(
         .into_values()
         .find(|g| eligible_vote_count(g) >= g[0].1.custody.threshold as usize)
     {
-        return Ok(group[0].1.clone());
+        let threshold = group[0].1.custody.threshold as usize;
+        let disclosure_voters: Vec<&SourcedVote<'_>> = group
+            .iter()
+            .copied()
+            .filter(|(_, info, _)| info.htlc_preimage_disclosure)
+            .collect();
+        let disclosure_votes = eligible_vote_count(&disclosure_voters);
+        let mut chosen = group[0].1.clone();
+        chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
+        return Ok(chosen);
     }
 
     // 2. Mid-tree-rotation fallback: STILL require `>= M` agreement on ALL non-tree
@@ -1163,6 +1175,14 @@ fn select_quorum_verified_info_from_sources(
             )
         })?;
 
+    let threshold = group[0].1.custody.threshold as usize;
+    let disclosure_voters: Vec<&SourcedVote<'_>> = group
+        .iter()
+        .copied()
+        .filter(|(_, info, _)| info.htlc_preimage_disclosure)
+        .collect();
+    let disclosure_votes = eligible_vote_count(&disclosure_voters);
+
     let mut tree_state_counts: BTreeMap<Hash32, (usize, u32, &FederationInfo)> = BTreeMap::new();
     for &(_, info, _) in &group {
         let key = federation_info_quorum_digest(info, true);
@@ -1171,13 +1191,15 @@ fn select_quorum_verified_info_from_sources(
             .and_modify(|e| e.0 += 1)
             .or_insert((1, info.trees.active_tree_id, info));
     }
-    tree_state_counts
+    let mut chosen = tree_state_counts
         .into_values()
         .max_by_key(|(count, active_tid, _)| (*count, *active_tid))
         .map(|(_, _, info)| info.clone())
         .ok_or_else(|| {
             EcashError::InvalidToken("no consistent /v1/info response matched quorum policy".into())
-        })
+        })?;
+    chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
+    Ok(chosen)
 }
 
 /// Extract a quorum-verified `FederationInfo` requiring `>= M` guardians to agree on ALL
@@ -1208,7 +1230,14 @@ fn select_quorum_verified_info(
         .into_values()
         .find(|g| g.len() >= g[0].custody.threshold as usize)
     {
-        return Ok(group[0].clone());
+        let threshold = group[0].custody.threshold as usize;
+        let disclosure_votes = group
+            .iter()
+            .filter(|info| info.htlc_preimage_disclosure)
+            .count();
+        let mut chosen = group[0].clone();
+        chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
+        return Ok(chosen);
     }
 
     // 2. Mid-tree-rotation fallback: STILL require `>= M` agreement on ALL non-tree
@@ -1229,6 +1258,12 @@ fn select_quorum_verified_info(
             )
         })?;
 
+    let threshold = group[0].custody.threshold as usize;
+    let disclosure_votes = group
+        .iter()
+        .filter(|info| info.htlc_preimage_disclosure)
+        .count();
+
     let mut tree_state_counts: BTreeMap<Hash32, (usize, u32, &FederationInfo)> = BTreeMap::new();
     for &info in &group {
         let key = federation_info_quorum_digest(info, true);
@@ -1237,13 +1272,15 @@ fn select_quorum_verified_info(
             .and_modify(|e| e.0 += 1)
             .or_insert((1, info.trees.active_tree_id, info));
     }
-    tree_state_counts
+    let mut chosen = tree_state_counts
         .into_values()
         .max_by_key(|(count, active_tid, _)| (*count, *active_tid))
         .map(|(_, _, info)| info.clone())
         .ok_or_else(|| {
             EcashError::InvalidToken("no consistent /v1/info response matched quorum policy".into())
-        })
+        })?;
+    chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
+    Ok(chosen)
 }
 
 fn read_bounded_http_response<R: Read>(mut reader: R) -> Result<Vec<u8>, EcashError> {
@@ -1677,15 +1714,22 @@ impl std::fmt::Debug for EcashSession {
             .field("dir", &self.dir)
             .field("network", &self.network)
             .field("encrypted", &self.passphrase.is_some())
+            .field("is_sub_seed", &self.wallet.is_sub_seed())
+            .field("subseed_index", &self.wallet.subseed_index())
             .field("federations", &self.wallet.data().federations.len())
             .finish()
     }
 }
 
 impl EcashSession {
-    /// Open (or initialize from the L1 wallet's shared 24-word BIP-39 mnemonic) the eCash store
-    /// bound to `(wallet_path, l1_wallet, network)`.
+    /// Open (or initialize from the L1 wallet's shared 24-word BIP-39 mnemonic OR SIP-0003
+    /// sub-seed per SIP-0003 §3.3) the eCash store bound to `(wallet_path, l1_wallet, network)`.
     ///
+    /// - For primary 24-word mnemonic wallets, initializes the sidecar with
+    ///   [`CashWallet::from_mnemonic`] and shares unified 24-word recovery with L1.
+    /// - For SIP-0003 sub-seed wallets (`l1_wallet.is_sub_seed()`), initializes the sidecar with
+    ///   [`CashWallet::from_sub_seed`] using the derived `xslsubA...` envelope (never storing or
+    ///   requiring a 24-word master mnemonic).
     /// - Returns [`EcashError::WalletMissingMnemonic`] for legacy wallets without a stored 24-word phrase.
     /// - Acquires an exclusive advisory `.lock` file in the sidecar directory so CLI and GUI cannot race.
     pub fn open(
@@ -1694,12 +1738,45 @@ impl EcashSession {
         network: Network,
         passphrase: Option<&str>,
     ) -> Result<Self, EcashError> {
-        let seed_fp = l1_wallet
-            .ecash_seed_fingerprint_12hex()?
-            .ok_or(EcashError::WalletMissingMnemonic)?;
-        let mnemonic = l1_wallet
-            .recovery_mnemonic()?
-            .ok_or(EcashError::WalletMissingMnemonic)?;
+        enum SeedInitMaterial {
+            Mnemonic(Zeroizing<String>),
+            SubSeed {
+                index: u32,
+                token: Zeroizing<String>,
+            },
+        }
+
+        let (seed_fp, expected_root_seed, seed_init) =
+            if let Some(subseed_index) = l1_wallet.subseed_index() {
+                let token = l1_wallet.sub_seed_token()?.ok_or_else(|| {
+                    EcashError::Storage("corrupt sub-seed wallet: missing sub-seed material".into())
+                })?;
+                let root_seed = l1_wallet.master_seed_bytes()?.ok_or_else(|| {
+                    EcashError::Storage("corrupt sub-seed wallet: missing master_seed_hex".into())
+                })?;
+                let seed_fp = l1_wallet.ecash_seed_fingerprint_12hex()?.ok_or_else(|| {
+                    EcashError::Storage("corrupt sub-seed wallet: missing seed fingerprint".into())
+                })?;
+                (
+                    seed_fp,
+                    root_seed,
+                    SeedInitMaterial::SubSeed {
+                        index: subseed_index,
+                        token,
+                    },
+                )
+            } else {
+                let seed_fp = l1_wallet
+                    .ecash_seed_fingerprint_12hex()?
+                    .ok_or(EcashError::WalletMissingMnemonic)?;
+                let mnemonic = l1_wallet
+                    .recovery_mnemonic()?
+                    .ok_or(EcashError::WalletMissingMnemonic)?;
+                let root_seed = l1_wallet
+                    .master_seed_bytes()?
+                    .ok_or(EcashError::WalletMissingMnemonic)?;
+                (seed_fp, root_seed, SeedInitMaterial::Mnemonic(mnemonic))
+            };
 
         let dir = ecash_network_dir(wallet_path, &seed_fp, network);
         ensure_private_dir(&dir)?;
@@ -1720,15 +1797,54 @@ impl EcashSession {
         let pass_opt = norm_pass.map(|s| s.to_string());
         let store = WalletStore::new(&dir, pass_opt.clone());
         let mut wallet = if store.exists() {
-            CashWallet::open(&dir, core_net, pass_opt.clone())?
+            let opened = CashWallet::open(&dir, core_net, pass_opt.clone())?;
+            match &seed_init {
+                SeedInitMaterial::SubSeed { index, .. } => {
+                    if !opened.is_sub_seed() || opened.subseed_index() != Some(*index) {
+                        return Err(EcashError::Storage(format!(
+                            "eCash sidecar at {} does not match SIP-0003 sub-seed slot {} (found is_sub_seed={}, subseed_index={:?})",
+                            dir.display(),
+                            index,
+                            opened.is_sub_seed(),
+                            opened.subseed_index()
+                        )));
+                    }
+                }
+                SeedInitMaterial::Mnemonic(_) => {
+                    if opened.is_sub_seed() {
+                        return Err(EcashError::Storage(format!(
+                            "eCash sidecar at {} is a SIP-0003 sub-seed wallet (slot {:?}) but L1 wallet is a primary mnemonic wallet",
+                            dir.display(),
+                            opened.subseed_index()
+                        )));
+                    }
+                }
+            }
+            let opened_root_seed = opened.data().resolve_root_seed()?;
+            if *opened_root_seed != *expected_root_seed {
+                return Err(EcashError::Storage(format!(
+                    "eCash sidecar at {} root seed does not match L1 wallet seed",
+                    dir.display()
+                )));
+            }
+            opened
         } else {
-            CashWallet::from_mnemonic(
-                &dir,
-                core_net,
-                &mnemonic,
-                pass_opt.clone(),
-                Some(DEFAULT_SOFT_BALANCE_CAP_GRAINS),
-            )?
+            match &seed_init {
+                SeedInitMaterial::SubSeed { token, .. } => CashWallet::from_sub_seed(
+                    &dir,
+                    core_net,
+                    token.as_str(),
+                    pass_opt.clone(),
+                    Some(DEFAULT_SOFT_BALANCE_CAP_GRAINS),
+                )?,
+                SeedInitMaterial::Mnemonic(mnemonic) => CashWallet::from_mnemonic(
+                    &dir,
+                    core_net,
+                    mnemonic.as_str(),
+                    pass_opt.clone(),
+                    Some(DEFAULT_SOFT_BALANCE_CAP_GRAINS),
+                )?,
+            }
         };
 
         // Transparently migrate any pre-upgrade Desktop `outgoing.enc` entries into the canonical
@@ -1767,6 +1883,18 @@ impl EcashSession {
     /// Network this session is bound to (`Mainnet`, `Testnet`, or `Devnet`).
     pub fn network(&self) -> Network {
         self.network
+    }
+
+    /// Returns `true` if this eCash session is backed by a SIP-0003 isolated sub-seed instead
+    /// of a primary 24-word BIP-39 mnemonic.
+    pub fn is_sub_seed(&self) -> bool {
+        self.wallet.is_sub_seed()
+    }
+
+    /// Returns the SIP-0003 child slot index (`>= 1`) if this eCash session is backed by a
+    /// sub-seed, or `None` for primary mnemonic sessions.
+    pub fn subseed_index(&self) -> Option<u32> {
+        self.wallet.subseed_index()
     }
 
     /// This wallet's 83-byte SQIsign Round-3 Level 1 public key used for P2PK/HTLC locks.
@@ -4994,6 +5122,7 @@ mod tests {
                 epoch_timestamp: 1_750_000_000,
                 bft_epoch_seq: None,
                 supported_lock_tags: vec![],
+                htlc_preimage_disclosure: false,
             }
         };
 
@@ -5226,6 +5355,7 @@ mod tests {
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
         let info_body = serde_json::to_string(&info).unwrap();
 
@@ -5376,6 +5506,7 @@ mod tests {
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
         let info_body = serde_json::to_string(&info).unwrap();
 
@@ -5586,6 +5717,7 @@ mod tests {
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         // 1. Byzantine guardian tampers fee + inflates unattested epoch_id: honest 3-of-4 quorum MUST win.
@@ -5871,6 +6003,7 @@ mod tests {
                 epoch_timestamp: 1_750_000_000,
                 bft_epoch_seq: None,
                 supported_lock_tags: vec![],
+                htlc_preimage_disclosure: false,
             }
         };
 
@@ -6293,6 +6426,7 @@ mod tests {
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         // 1. Legacy empty supported_lock_tags implicitly supports [0x01, 0x02] only.
@@ -6360,5 +6494,175 @@ mod tests {
         ])
         .expect("3-of-4 enabled quorum should advertise 0x03");
         assert!(quorum_enabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+    }
+
+    #[test]
+    fn sub_seed_ecash_session_open_reopen_golden_vector_and_isolation() {
+        use scruple_cash_core::{
+            derive_multisig_keypair, derive_note_secret, derive_send_note_secret,
+        };
+        use scruple_cash_wallet::USER_LOCK_SQISIGN_ACCOUNT;
+
+        let (tmp_dir, wallet_path) = temp_wallet_path("sip0003_subseed_session");
+
+        // 1. SIP-0003 §3.6 Vector A (master = [0x11; 64], slot 1) canonical envelope.
+        let vector_a_slot1_token = "xslsubAAQEAAABWn92CGnkCjd5NnzggqBeK-VCu4gHnmEUoxdy41lWLnFqzkd39vEQDiKW2KiwXiFR9dQGTaC92OHe0ypmtXupYToe9lA";
+        let sub_a1 = L1Wallet::from_sub_seed(vector_a_slot1_token, 1)
+            .expect("import SIP-0003 Vector A slot 1 L1 wallet");
+        assert!(sub_a1.is_sub_seed());
+        assert_eq!(sub_a1.subseed_index(), Some(1));
+        assert!(sub_a1.mnemonic_entropy_hex.is_none());
+
+        // Fresh initialization MUST succeed (never WalletMissingMnemonic).
+        let session_a1 = EcashSession::open(&wallet_path, &sub_a1, Network::Testnet, None)
+            .expect("EcashSession::open must succeed for SIP-0003 sub-seed wallet");
+        assert!(session_a1.is_sub_seed());
+        assert_eq!(session_a1.subseed_index(), Some(1));
+        assert!(session_a1.wallet.is_sub_seed());
+        assert_eq!(session_a1.wallet.subseed_index(), Some(1));
+        assert!(session_a1.wallet.mnemonic_opt().is_none());
+        assert!(session_a1.wallet.mnemonic().is_empty());
+
+        // Verify sidecar root seed & derived eCash note secrets match SIP-0003 §3.6 Vector A slot 1.
+        let fed_id = [0xAAu8; 32];
+        let root_a1 = session_a1.wallet.data().resolve_root_seed().unwrap();
+        let note_secret = derive_note_secret(&root_a1, &fed_id, 0, 0);
+        assert_eq!(
+            hex::encode(*note_secret),
+            "4558e160691a3d7d4d816896e3d456ad603efb015535efd235a95c56efecddf5"
+        );
+        let send_secret = derive_send_note_secret(&root_a1, &fed_id, 0, 0);
+        assert_eq!(
+            hex::encode(*send_secret),
+            "c201372935b57b9214df78bfdc7ea64d2b53bd9562fbf0751fe25490948c21f4"
+        );
+        let (expected_pk, _) = derive_multisig_keypair(&root_a1, USER_LOCK_SQISIGN_ACCOUNT, 0);
+        assert_eq!(session_a1.sqisign_pubkey(), expected_pk);
+
+        // Verify persisted sidecar JSON contains subseed_index=1 and NEVER contains a mnemonic.
+        let sidecar_dir = session_a1.dir().to_path_buf();
+        let raw_disk = fs::read_to_string(sidecar_dir.join(WALLET_STATE_FILE)).unwrap();
+        assert!(raw_disk.contains("\"subseed_index\": 1"));
+        assert!(!raw_disk.contains("\"mnemonic\""));
+        drop(session_a1);
+
+        // Reopen from disk MUST succeed and preserve sub-seed identity & derived secrets.
+        let reopened_a1 = EcashSession::open(&wallet_path, &sub_a1, Network::Testnet, None)
+            .expect("EcashSession::open reopen from disk must succeed for sub-seed wallet");
+        assert!(reopened_a1.is_sub_seed());
+        assert_eq!(reopened_a1.subseed_index(), Some(1));
+        assert!(reopened_a1.wallet.is_sub_seed());
+        assert_eq!(reopened_a1.wallet.subseed_index(), Some(1));
+        assert_eq!(reopened_a1.sqisign_pubkey(), expected_pk);
+        let reopened_root = reopened_a1.wallet.data().resolve_root_seed().unwrap();
+        assert_eq!(
+            hex::encode(*derive_note_secret(&reopened_root, &fed_id, 0, 0)),
+            "4558e160691a3d7d4d816896e3d456ad603efb015535efd235a95c56efecddf5"
+        );
+        drop(reopened_a1);
+
+        // 2. Primary mnemonic wallet (SIP-0003 §3.6 Vector B) vs its derived sub-seed slot 1:
+        //    primary fingerprint & session remain unchanged, and sub-seed session is disjoint!
+        let phrase_b = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let primary = L1Wallet::from_mnemonic(phrase_b, 1).expect("primary Vector B wallet");
+        let fp_primary = primary.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        let expected_fp_primary = {
+            let mut h = blake3::Hasher::new();
+            h.update(b"scruple-ecash-seed-fp-v1");
+            h.update(primary.master_seed_bytes().unwrap().unwrap().as_slice());
+            hex::encode(&h.finalize().as_bytes()[..6])
+        };
+        assert_eq!(fp_primary, expected_fp_primary);
+
+        let tok_b1 = primary.derive_sub_seed_token(1).unwrap();
+        let sub_b1 = L1Wallet::from_sub_seed(&tok_b1, 1).unwrap();
+        let fp_sub_b1 = sub_b1.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        assert_ne!(fp_primary, fp_sub_b1);
+
+        let sess_primary =
+            EcashSession::open(&wallet_path, &primary, Network::Testnet, None).unwrap();
+        assert!(!sess_primary.is_sub_seed());
+        assert_eq!(sess_primary.subseed_index(), None);
+        assert_eq!(sess_primary.wallet.mnemonic_opt(), Some(phrase_b));
+
+        let sess_sub_b1 =
+            EcashSession::open(&wallet_path, &sub_b1, Network::Testnet, None).unwrap();
+        assert!(sess_sub_b1.is_sub_seed());
+        assert_eq!(sess_sub_b1.subseed_index(), Some(1));
+        assert_ne!(sess_primary.dir(), sess_sub_b1.dir());
+        assert_ne!(sess_primary.sqisign_pubkey(), sess_sub_b1.sqisign_pubkey());
+
+        let primary_secret = derive_note_secret(
+            &sess_primary.wallet.data().resolve_root_seed().unwrap(),
+            &fed_id,
+            0,
+            0,
+        );
+        let sub_b1_secret = derive_note_secret(
+            &sess_sub_b1.wallet.data().resolve_root_seed().unwrap(),
+            &fed_id,
+            0,
+            0,
+        );
+        assert_ne!(*primary_secret, *sub_b1_secret);
+        drop(sess_primary);
+        drop(sess_sub_b1);
+
+        // 3. Combined L1 + eCash encrypted rekey and in-place rekey MUST work for sub-seed wallets.
+        let sub_wallet_path = tmp_dir.join("sub_b1_wallet.json");
+        sub_b1.save(&sub_wallet_path).unwrap();
+        {
+            let s = EcashSession::open(&sub_wallet_path, &sub_b1, Network::Testnet, None).unwrap();
+            assert!(s.is_sub_seed());
+            assert_eq!(s.subseed_index(), Some(1));
+        }
+        let rekeyed =
+            rekey_wallet_and_ecash_passphrase(&sub_wallet_path, &sub_b1, None, Some("sub-pass-1"))
+                .expect("combined rekey for sub-seed wallet");
+        assert_eq!(rekeyed, 1);
+        assert!(
+            EcashSession::open(&sub_wallet_path, &sub_b1, Network::Testnet, None).is_err(),
+            "plaintext open must fail after encryption"
+        );
+        {
+            let mut s = EcashSession::open(
+                &sub_wallet_path,
+                &sub_b1,
+                Network::Testnet,
+                Some("sub-pass-1"),
+            )
+            .expect("encrypted reopen of sub-seed eCash session");
+            assert!(s.is_sub_seed());
+            assert_eq!(s.subseed_index(), Some(1));
+            s.rekey_in_place(Some("sub-pass-2"))
+                .expect("in-place rekey of sub-seed eCash session");
+        }
+        let s2 = EcashSession::open(
+            &sub_wallet_path,
+            &sub_b1,
+            Network::Testnet,
+            Some("sub-pass-2"),
+        )
+        .expect("reopen after in-place rekey");
+        assert!(s2.is_sub_seed());
+        assert_eq!(s2.subseed_index(), Some(1));
+        drop(s2);
+
+        // 4. Corrupt in-memory sub-seed wallets MUST be rejected cleanly.
+        let mut bad_idx0 = sub_a1.clone();
+        bad_idx0.subseed_index = Some(0);
+        assert!(EcashSession::open(&wallet_path, &bad_idx0, Network::Testnet, None).is_err());
+
+        let mut bad_missing_seed = sub_a1.clone();
+        bad_missing_seed.master_seed_hex = None;
+        assert!(
+            EcashSession::open(&wallet_path, &bad_missing_seed, Network::Testnet, None).is_err()
+        );
+
+        let mut bad_zero_seed = sub_a1.clone();
+        bad_zero_seed.master_seed_hex = Some("00".repeat(64));
+        assert!(EcashSession::open(&wallet_path, &bad_zero_seed, Network::Testnet, None).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

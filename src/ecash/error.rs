@@ -127,6 +127,7 @@ impl From<scruple_cash_wallet::WalletError> for EcashError {
             }
             W::InvalidArgument(msg) => EcashError::InvalidArgument(msg),
             W::Storage(msg) => EcashError::Storage(msg),
+            W::WalletInUse(msg) => EcashError::Locked(msg),
             other => EcashError::Wallet(other.to_string()),
         }
     }

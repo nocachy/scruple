@@ -1157,6 +1157,27 @@ impl Wallet {
         self.subseed_index
     }
 
+    /// Reconstruct this sub-seed wallet's canonical 105-character SIP-0003 `xslsubA...`
+    /// portable envelope (`Zeroizing<String>`).
+    ///
+    /// Returns `Ok(None)` for primary mnemonic or legacy non-sub-seed wallets.
+    /// Returns `Err` if a sub-seed wallet has corrupt/missing key material (e.g. `subseed_index == 0`,
+    /// missing or all-zero `master_seed_hex`, or forbidden `mnemonic_entropy_hex`).
+    pub fn sub_seed_token(&self) -> Result<Option<Zeroizing<String>>, WalletError> {
+        let Some(sub_idx) = self.subseed_index else {
+            return Ok(None);
+        };
+        if self.mnemonic_entropy_hex.is_some() {
+            return Err(WalletError::Msg(
+                "corrupt wallet: sub-seed wallet must not store mnemonic_entropy_hex".into(),
+            ));
+        }
+        let seed = self.decode_master_seed()?.ok_or_else(|| {
+            WalletError::Msg("corrupt wallet: sub-seed wallet missing master_seed_hex".into())
+        })?;
+        Ok(Some(encode_sub_seed_token(sub_idx, &seed)?))
+    }
+
     /// Derive a SIP-0003 `xslsubA...` portable sub-seed envelope for slot `index` (`>= 1`)
     /// from this primary mnemonic-backed HD wallet.
     ///
@@ -1227,10 +1248,11 @@ impl Wallet {
         self.decode_master_seed()
     }
 
-    /// Return a deterministic 12-hex-character BLAKE3 fingerprint of this wallet's HD master seed
-    /// (used to scope eCash sidecar storage per seed so replacing a wallet file at the same path
-    /// with a different seed never collides HD counters). Returns `Ok(None)` for legacy non-HD
-    /// wallets.
+    /// Return a deterministic 12-hex-character BLAKE3 fingerprint of this wallet's 64-byte HD seed
+    /// (`master_seed_64` on primary HD wallets, `sub_seed_64` on SIP-0003 sub-seed wallets),
+    /// used to scope eCash sidecar storage per seed so replacing a wallet file at the same path
+    /// with a different seed never collides HD counters. Returns `Ok(None)` for legacy non-HD
+    /// wallets without `master_seed_hex`.
     pub fn ecash_seed_fingerprint_12hex(&self) -> Result<Option<String>, WalletError> {
         let Some(seed) = self.decode_master_seed()? else {
             return Ok(None);
@@ -10525,8 +10547,29 @@ mod tests {
         assert!(!sub1.has_recovery_mnemonic());
         assert!(sub1.mnemonic_entropy_hex.is_none());
         assert!(sub1.recovery_mnemonic().unwrap().is_none());
+        assert_eq!(
+            sub1.sub_seed_token()
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some(tok1.as_str())
+        );
+        assert!(primary.sub_seed_token().unwrap().is_none());
         assert_eq!(sub1.keys.len(), 1);
         assert_eq!(sub1.keys[0].index, Some(0));
+
+        // eCash seed fingerprints MUST work for both primary and sub-seed wallets, match
+        // `BLAKE3("scruple-ecash-seed-fp-v1" || seed)[..6]`, remain distinct across slots,
+        // and return `None` for legacy non-HD wallets.
+        let fp_primary = primary.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        let fp_sub1 = sub1.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        assert_eq!(fp_primary.len(), 12);
+        assert_eq!(fp_sub1.len(), 12);
+        assert_ne!(fp_primary, fp_sub1);
+        assert!(Wallet::default()
+            .ecash_seed_fingerprint_12hex()
+            .unwrap()
+            .is_none());
 
         // Sub-wallet's L1 keys MUST be disjoint from primary wallet and match derive_child_seed(sub_seed, 0).
         assert_ne!(sub1.keys[0].address, primary.keys[0].address);
@@ -10538,6 +10581,9 @@ mod tests {
         let sub2 = Wallet::from_sub_seed(&tok2, 1).expect("import sub-seed slot 2");
         assert_ne!(sub1.keys[0].address, sub2.keys[0].address);
         assert_eq!(sub2.subseed_index(), Some(2));
+        let fp_sub2 = sub2.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        assert_ne!(fp_sub1, fp_sub2);
+        assert_ne!(fp_primary, fp_sub2);
 
         // Sub-wallet MUST derive receive (even) and change (odd) keys deterministically from sub_seed.
         let recv2 = sub1.try_next_receive_address().unwrap();
