@@ -433,10 +433,61 @@ unsafe impl Send for RandomXEngine {}
 
 const MAX_CACHED_RANDOMX_VMS: usize = 2;
 
+fn recommended_flags() -> RandomXFlag {
+    let flags = RandomXFlag::get_recommended_flags();
+    #[cfg(target_os = "android")]
+    let flags = {
+        let mut f = flags & !RandomXFlag::FLAG_LARGE_PAGES;
+        // Try secure W^X JIT only if mprotect(PROT_READ | PROT_EXEC) succeeds and CPU isn't BTI-enforced;
+        // otherwise strip FLAG_JIT while keeping FLAG_HARD_AES intact.
+        if android_jit_supported() {
+            f |= RandomXFlag::FLAG_SECURE;
+        } else {
+            f &= !RandomXFlag::FLAG_JIT;
+        }
+        f
+    };
+    flags
+}
+
+#[cfg(target_os = "android")]
+fn android_jit_supported() -> bool {
+    // 1. Check if hardware BTI (Branch Target Identification) is active in AT_HWCAP2 (bit 17 on AArch64).
+    // RandomX 1.6.0's assembly lacks BTI landing pads and will SIGSEGV on BTI-enforced devices.
+    const AT_HWCAP2: libc::c_ulong = 26;
+    const HWCAP2_BTI: libc::c_ulong = 1 << 17;
+    let hwcap2 = unsafe { libc::getauxval(AT_HWCAP2) };
+    if (hwcap2 & HWCAP2_BTI) != 0 {
+        return false;
+    }
+
+    // 2. Probe whether SELinux allows transitioning anonymous RW memory to RX (W^X).
+    unsafe {
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        if page_size == 0 {
+            return false;
+        }
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            page_size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if ptr == libc::MAP_FAILED {
+            return false;
+        }
+        let ok = libc::mprotect(ptr, page_size, libc::PROT_READ | libc::PROT_EXEC) == 0;
+        libc::munmap(ptr, page_size);
+        ok
+    }
+}
+
 impl RandomXEngine {
     pub fn new() -> Self {
         // Light mode with recommended CPU optimizations (JIT / AES / Argon2 SIMD where available).
-        let flags = RandomXFlag::get_recommended_flags();
+        let flags = recommended_flags();
         Self {
             flags,
             vms: Vec::with_capacity(MAX_CACHED_RANDOMX_VMS),
@@ -511,7 +562,7 @@ pub struct SharedVerifier {
 impl SharedVerifier {
     pub fn new() -> Self {
         Self {
-            flags: RandomXFlag::get_recommended_flags(),
+            flags: recommended_flags(),
             caches: Mutex::new(Vec::with_capacity(MAX_CACHED_RANDOMX_VMS)),
             cache_builds: AtomicU64::new(0),
         }
@@ -730,7 +781,7 @@ pub struct RandomXMiner {
 
 impl RandomXMiner {
     pub fn new(mode: RandomXMode) -> Self {
-        let flags = RandomXFlag::get_recommended_flags();
+        let flags = recommended_flags();
         Self {
             mode,
             flags,
