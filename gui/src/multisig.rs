@@ -36,7 +36,7 @@ use crate::pairing::{
     push_final_vault_to_phone, LanPairingServer, LanVaultSyncServer, PhoneFetchJob,
 };
 use crate::snapshot::{classify_tx_for_wallet, ChainTxHistoryRow};
-use crate::webcam_qr::{list_cameras, CameraDeviceInfo, WebcamQrScanner};
+use crate::webcam_qr::{list_cameras, CameraDeviceInfo, QrScannerSession, WebcamQrScanner};
 
 /// Label returned by [`SetupWizardState::submit_pasted_device_code`] when a phone Wi-Fi
 /// handoff QR started a background fetch (result arrives via `poll_lan_pairing`).
@@ -2651,6 +2651,8 @@ pub struct MultisigState {
     pub propose_to: String,
     pub propose_amount: String,
     pub propose_fee_rate: u64,
+    pub spend_to_scanner: QrScannerSession,
+    pub spend_awaiting_paste: Option<Instant>,
     // --- PartialTx Cosign workflow ---
     pub partial_json_input: String,
     pub partial_file_path: String,
@@ -2705,6 +2707,8 @@ impl Default for MultisigState {
             propose_to: String::new(),
             propose_amount: String::new(),
             propose_fee_rate: MIN_RELAY_FEE_PER_BYTE,
+            spend_to_scanner: QrScannerSession::default(),
+            spend_awaiting_paste: None,
             partial_json_input: String::new(),
             partial_file_path: String::new(),
             partial_tx: None,
@@ -2750,6 +2754,8 @@ impl MultisigState {
         self.wizard.reset();
         self.recovery.reset();
         self.stop_cosign_webcam();
+        self.spend_to_scanner.stop();
+        self.spend_awaiting_paste = None;
         self.show_cosign_qr = false;
         self.cosign_qr_cache = None;
         self.show_emergency_sign = false;
@@ -2811,6 +2817,18 @@ impl MultisigState {
         if let Some(mut cam) = self.cosign_webcam_scanner.take() {
             cam.shutdown();
         }
+    }
+
+    pub fn stop_all_webcams(&mut self) {
+        self.wizard.stop_webcam();
+        self.stop_cosign_webcam();
+        self.spend_to_scanner.stop();
+    }
+
+    pub fn any_webcam_active(&self) -> bool {
+        self.wizard.webcam_scanner.is_some()
+            || self.cosign_webcam_scanner.is_some()
+            || self.spend_to_scanner.is_active()
     }
 
     /// Poll the cosign webcam QR scanner. When a valid `xslms1:p:...` QR is detected:

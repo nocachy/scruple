@@ -15,10 +15,10 @@ use crate::snapshot::{ChainTxHistoryRow, HistoryKind};
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
     action_button, card, card_eyebrow, explorer_link, explorer_link_wrap, hairline, icon_button,
-    inset_well, pill_badge, qr_card, section_heading, small_pill_button, status_pill,
+    inset_well, pill_badge, qr_card_clickable, section_heading, small_pill_button, status_pill,
     tx_direction_icon, ButtonTone,
 };
-use crate::{fmt_grains, fmt_time, outpoint_key, short, ScrupleApp, Tab};
+use crate::{fmt_grains, fmt_time, outpoint_key, short, Dialog, ScrupleApp, Tab};
 
 pub(crate) enum CoinInspectorAction {
     None,
@@ -692,10 +692,20 @@ impl ScrupleApp {
                 });
             });
 
+            let mut enlarge_qr = false;
             ui.add_space(10.0);
             ui.vertical_centered(|ui| {
-                qr_card(ui, p, address, 178.0);
+                if qr_card_clickable(ui, p, address, 178.0, "Click to enlarge QR code") {
+                    enlarge_qr = true;
+                }
             });
+            if enlarge_qr {
+                self.dialog = Some(Dialog::Qr {
+                    address: address.to_string(),
+                    payment_uri: None,
+                    amount_grains: None,
+                });
+            }
             ui.add_space(10.0);
 
             let addr_url = explorer::address_url(self.network, address);

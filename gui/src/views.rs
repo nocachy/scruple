@@ -4,13 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Margin, Pos2,
     RichText, Sense, Stroke, Ui, Vec2,
 };
 
-use scruple::crypto::{format_address, parse_address, Hash32};
+use scruple::crypto::{format_address, parse_address_for_network, Hash32};
 use scruple::ecash::EcashActivityRecord;
 use scruple::p2p::PeerDirection;
 use scruple::params::{
@@ -29,18 +30,23 @@ use crate::ledger_ui::{
     render_locked_row, resolve_tracks, tabular_xsl_label, ColSpec, LEDGER_COL_GAP, LEDGER_PAD_X,
 };
 use crate::pool_view::PoolSubTab;
+use crate::qr_uri::{
+    format_chain_payment_uri, maybe_extract_chain_uri_input, parse_chain_payment_qr, ChainQrError,
+};
 use crate::snapshot::{merge_history_rows, ChainTxHistoryRow, HistoryKind, UiSnapshot};
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
     action_button, card, card_eyebrow, compact_card, explorer_link, explorer_link_wrap, hairline,
     help_tooltip, icon_button, inset_well, metric_tile_grid, nav_item, pill_badge,
-    prominent_toggle, qr_card, scruple_label, search_input, segmented_control, small_pill_button,
-    status_dot, status_pill, toolbar_row, tx_direction_icon, ButtonTone, MetricTile, ToggleSegment,
+    prominent_toggle, qr_card_clickable, scruple_label, search_input, segmented_control,
+    small_pill_button, status_dot, status_pill, toolbar_row, tx_direction_icon, ButtonTone,
+    MetricTile, ToggleSegment,
 };
 use crate::visualizer::VisualizerView;
+use crate::webcam_qr::{is_webcam_supported, render_inline_webcam_scanner};
 use crate::{
-    fmt_grains, fmt_time, fmt_xsl_clean, fmt_xsl_sym, outpoint_key, short, AddrFilter,
-    AddrHashLookup, DerivationNoticeFormat, Dialog, NodeSubView, ScrupleApp, Tab,
+    fmt_grains, fmt_time, fmt_xsl_clean, fmt_xsl_sym, outpoint_key, parse_scruples, short,
+    AddrFilter, AddrHashLookup, DerivationNoticeFormat, Dialog, NodeSubView, ScrupleApp, Tab,
 };
 
 pub(crate) fn fit_str_middle(s: &str, col_w: f32, char_px: f32, min_keep: usize) -> String {
@@ -3424,6 +3430,58 @@ impl ScrupleApp {
         ui.add_space(14.0);
     }
 
+    /// Apply a scanned QR or one-click pasted payload to the on-chain Send (Saving) form.
+    /// Returns `true` if a valid address (and optional `?amount=`) was accepted.
+    pub(crate) fn apply_chain_send_qr_or_paste(&mut self, raw: &str, from_camera: bool) -> bool {
+        match parse_chain_payment_qr(raw, self.network) {
+            Ok(parsed) => {
+                self.view.send_to = parsed.address;
+                let amt_note = if let Some(amt_str) = parsed.amount_input {
+                    self.view.send_amount = amt_str.clone();
+                    self.view.send_max = false;
+                    Some(amt_str)
+                } else {
+                    None
+                };
+                self.view.send_scanned_wrong_type = None;
+                if from_camera {
+                    self.view.send_qr_scanner.stop();
+                } else {
+                    self.view.send_qr_scanner.notice = None;
+                }
+                let verb = if from_camera { "Scanned" } else { "Pasted" };
+                match amt_note {
+                    Some(a) => self.set_ok(format!(
+                        "{verb} recipient address & amount ({a} {TICKER}) ✓"
+                    )),
+                    None => self.set_ok(format!("{verb} recipient address ✓")),
+                }
+                true
+            }
+            Err(err) => {
+                if from_camera {
+                    self.view.send_qr_scanner.notice = Some(err.user_message());
+                    self.view.send_scanned_wrong_type = Some(err);
+                } else {
+                    match err {
+                        ChainQrError::Empty => {}
+                        ChainQrError::IsEcashToken
+                        | ChainQrError::IsEcashRequest(_)
+                        | ChainQrError::IsMultisigPayload => {
+                            self.set_err(err.user_message());
+                        }
+                        _ => {
+                            // Keep raw pasted text visible in the box so user can see/edit it, while surfacing the error.
+                            self.view.send_to = raw.trim().to_string();
+                            self.set_err(err.user_message());
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
     pub(crate) fn tab_send(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         Self::render_pocket_toggle(ui, p, &mut self.ecash.send_pocket);
         if self.ecash.send_pocket == MoneyPocket::Spending {
@@ -3438,9 +3496,53 @@ impl ScrupleApp {
             );
             return;
         }
+
+        // Fulfill one-click Paste button via egui::Event::Paste (bounded timeout so empty clipboard never lingers)
+        if let Some(ts) = self.view.send_awaiting_paste {
+            if ts.elapsed() > Duration::from_secs(1) {
+                self.view.send_awaiting_paste = None;
+            } else {
+                let pasted = ui.input(|i| {
+                    i.events.iter().find_map(|e| {
+                        if let egui::Event::Paste(text) = e {
+                            Some(text.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(text) = pasted {
+                    self.view.send_awaiting_paste = None;
+                    self.apply_chain_send_qr_or_paste(&text, false);
+                }
+            }
+        }
+
+        // Poll active webcam QR scanner for recipient address / `scruple:<addr>?amount=...` payment QR
+        if let Some(raw_qr) = self.view.send_qr_scanner.poll_payload(false) {
+            self.apply_chain_send_qr_or_paste(&raw_qr, true);
+        }
+
+        // Normalize a complete `scruple:<addr>[?amount=...]` URI pasted directly into the input via Ctrl+V
+        if let Some(parsed) = maybe_extract_chain_uri_input(&self.view.send_to, self.network) {
+            self.view.send_to = parsed.address;
+            if let Some(amt_str) = parsed.amount_input {
+                self.view.send_amount = amt_str.clone();
+                self.view.send_max = false;
+                self.set_ok(format!("Parsed payment link ({amt_str} {TICKER}) ✓"));
+            } else {
+                self.set_ok("Parsed Scruple payment link ✓");
+            }
+        }
+
         let presets = snap.fee_presets;
         let spendable_unfrozen = snap.wallet_balance.map(|b| b.spendable).unwrap_or(0);
-        let parsed_recipient = parse_address(self.view.send_to.trim());
+        let parsed_recipient_net =
+            parse_address_for_network(self.view.send_to.trim(), self.network);
+        let parsed_recipient: Result<(u8, Hash32), String> = parsed_recipient_net
+            .as_ref()
+            .map(|&(v, h, _)| (v, h))
+            .map_err(Clone::clone);
 
         let (preview_ver, preview_hash) = match &parsed_recipient {
             Ok((v, h)) => (*v, *h),
@@ -3517,8 +3619,12 @@ impl ScrupleApp {
         card(ui, p, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
-            // Recipient field
+            // Recipient field + Paste + Live Camera QR Scanner
             let mut open_url: Option<String> = None;
+            let mut toggle_cam = false;
+            let mut switch_to_receive_ecash = false;
+            let mut switch_to_send_ecash: Option<crate::qr_uri::ParsedEcashRequest> = None;
+
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.horizontal(|ui| {
@@ -3545,23 +3651,143 @@ impl ScrupleApp {
                                     pill_badge(ui, p, "Valid Address", p.success);
                                 }
                             }
-                            Err(_) if !self.view.send_to.trim().is_empty() => {
-                                pill_badge(ui, p, "Invalid Address", p.danger);
+                            Err(e) if !self.view.send_to.trim().is_empty() => {
+                                let lbl = if e.contains("address network mismatch") {
+                                    "Wrong Network"
+                                } else {
+                                    "Invalid Address"
+                                };
+                                pill_badge(ui, p, lbl, p.danger);
                             }
                             Err(_) => {}
                         },
                     );
                 });
+
+                let hrp_hint = match self.network {
+                    scruple::params::Network::Testnet => "txsl1… or xsl1:… / scruple:… payment link",
+                    scruple::params::Network::Devnet => "dxsl1… or xsl1:… / scruple:… payment link",
+                    scruple::params::Network::Mainnet => "xsl1… or xsl2… / scruple:… payment link",
+                };
                 ui.add(
                     egui::TextEdit::singleline(&mut self.view.send_to)
                         .font(FontId::new(13.0, FontFamily::Monospace))
-                        .hint_text("xsl1:… or xsl2:…  (Ctrl+V to paste)")
+                        .hint_text(hrp_hint)
                         .margin(Margin::symmetric(12, 9))
                         .desired_width(f32::INFINITY),
                 );
+
+                if let Err(e) = parsed_recipient {
+                    if !self.view.send_to.trim().is_empty()
+                        && e.contains("address network mismatch")
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(e)
+                                    .font(FontId::new(11.5, FontFamily::Proportional))
+                                    .color(p.danger),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+
+                // Inline Paste + Scan QR + Clear controls
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if small_pill_button(ui, p, "Paste", Some(Icon::Copy), None)
+                        .on_hover_text("Paste an address or scruple:<addr>?amount=... payment link")
+                        .clicked()
+                    {
+                        self.view.send_awaiting_paste = Some(Instant::now());
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    }
+                    if is_webcam_supported() {
+                        let cam_on = self.view.send_qr_scanner.is_active();
+                        if small_pill_button(
+                            ui,
+                            p,
+                            if cam_on { "Stop Camera" } else { "Scan QR" },
+                            Some(Icon::Qr),
+                            Some(if cam_on { p.danger } else { p.accent }),
+                        )
+                        .on_hover_text(
+                            "Scan a Scruple address or scruple:<addr>?amount=... payment QR with your camera",
+                        )
+                        .clicked()
+                        {
+                            toggle_cam = true;
+                        }
+                    }
+                    if !self.view.send_to.trim().is_empty()
+                        && small_pill_button(ui, p, "Clear", Some(Icon::Close), None).clicked()
+                    {
+                        self.view.send_to.clear();
+                    }
+                });
+
+                if self.view.send_qr_scanner.is_visible() {
+                    render_inline_webcam_scanner(
+                        ui,
+                        p,
+                        &mut self.view.send_qr_scanner,
+                        "chain_send_qr",
+                        "Hold a Scruple address or payment request QR 6–12 inches from the camera. Closes automatically once scanned.",
+                    );
+                    if let Some(wrong) = self.view.send_scanned_wrong_type.clone() {
+                        match wrong {
+                            ChainQrError::IsEcashToken
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    "Switch to Receive → Spending",
+                                    Some(Icon::Bolt),
+                                    Some(p.accent),
+                                )
+                                .clicked() =>
+                            {
+                                switch_to_receive_ecash = true;
+                            }
+                            ChainQrError::IsEcashRequest(req)
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    "Switch to Send → Spending",
+                                    Some(Icon::Bolt),
+                                    Some(p.accent),
+                                )
+                                .clicked() =>
+                            {
+                                switch_to_send_ecash = Some(req);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             });
+
             if let Some(url) = open_url {
                 self.open_explorer_url(&url);
+            }
+            if toggle_cam {
+                if self.view.send_qr_scanner.is_active() {
+                    self.view.send_qr_scanner.stop();
+                    self.view.send_scanned_wrong_type = None;
+                } else {
+                    self.stop_all_webcams();
+                    self.view.send_qr_scanner.start(Some(ui.ctx().clone()));
+                }
+            }
+            if switch_to_receive_ecash {
+                self.stop_all_webcams();
+                self.ecash.receive_pocket = MoneyPocket::Spending;
+                self.tab = Tab::Receive;
+            } else if let Some(req) = switch_to_send_ecash {
+                self.stop_all_webcams();
+                self.apply_ecash_payment_request(&req);
+                self.ecash.send_pocket = MoneyPocket::Spending;
+                self.tab = Tab::Send;
             }
 
             // Amount field
@@ -3982,8 +4208,8 @@ impl ScrupleApp {
             .next_unused_receive_preview(snap)
             .map(|(idx, address, label)| (idx, self.receive_address_display(&address), label));
         let mut derive = false;
-        let mut copied: Option<String> = None;
-        let mut qr_for: Option<String> = None;
+        let mut copied: Option<(String, String)> = None;
+        let mut qr_modal: Option<(String, Option<String>, Option<u64>)> = None;
         let mut open_url: Option<String> = None;
 
         let keys_and_labels = {
@@ -4006,13 +4232,71 @@ impl ScrupleApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 14.0;
 
-                // 1. HERO RECEIVE CARD
+                // 1. HERO RECEIVE CARD (optional payment request amount QR + click-to-enlarge)
                 card(ui, p, |ui| match &preview {
-                    Some((idx, addr, lbl)) => {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 22.0;
-                            qr_card(ui, p, addr, 196.0);
+                    Some((idx, display_addr, lbl)) => {
+                        let req_trimmed = self.view.recv_request_amount.trim().to_string();
+                        let (req_grains, req_err) = if req_trimmed.is_empty() {
+                            (None, None)
+                        } else {
+                            match parse_scruples(&req_trimmed) {
+                                Ok(0) => (None, Some("Enter an amount greater than 0.".into())),
+                                Ok(g) if g < DUST_FLOOR => (
+                                    None,
+                                    Some(format!(
+                                        "Minimum on-chain amount is {}.",
+                                        fmt_xsl_clean(DUST_FLOOR)
+                                    )),
+                                ),
+                                Ok(g) => (Some(g), None),
+                                Err(_) => (
+                                    None,
+                                    Some("Enter a valid XSL number, like 0.5 or 2.".into()),
+                                ),
+                            }
+                        };
+                        let qr_payload = format_chain_payment_uri(display_addr, req_grains);
+                        let payment_uri_opt = req_grains.map(|_| qr_payload.clone());
+                        let addr_url = explorer::address_url(self.network, display_addr);
+                        let addr_tip =
+                            explorer::explorer_tooltip("address", &addr_url, self.network);
 
+                        let render_qr_col =
+                            |ui: &mut Ui, qr_modal: &mut Option<(String, Option<String>, Option<u64>)>| {
+                                ui.vertical_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    if qr_card_clickable(
+                                        ui,
+                                        p,
+                                        &qr_payload,
+                                        200.0,
+                                        "Click to enlarge QR code",
+                                    ) {
+                                        *qr_modal = Some((
+                                            display_addr.clone(),
+                                            payment_uri_opt.clone(),
+                                            req_grains,
+                                        ));
+                                    }
+                                    let caption = match req_grains {
+                                        Some(g) => format!("Payment request · {}", fmt_xsl_clean(g)),
+                                        None => "Click QR to enlarge".into(),
+                                    };
+                                    ui.label(
+                                        RichText::new(caption)
+                                            .font(FontId::new(11.5, FontFamily::Proportional))
+                                            .color(if req_grains.is_some() {
+                                                p.accent
+                                            } else {
+                                                p.text_muted
+                                            }),
+                                    );
+                                });
+                            };
+
+                        let mut render_details_col =
+                            |ui: &mut Ui,
+                             qr_modal: &mut Option<(String, Option<String>, Option<u64>)>| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 10.0;
                                 ui.horizontal(|ui| {
@@ -4023,15 +4307,12 @@ impl ScrupleApp {
                                     pill_badge(ui, p, &idx_str, p.accent);
                                 });
 
-                                let addr_url = explorer::address_url(self.network, addr);
-                                let addr_tip =
-                                    explorer::explorer_tooltip("address", &addr_url, self.network);
                                 inset_well(ui, p, |ui| {
                                     if explorer_link_wrap(
                                         ui,
                                         p,
-                                        addr,
-                                        FontId::new(14.0, FontFamily::Monospace),
+                                        display_addr,
+                                        FontId::new(13.5, FontFamily::Monospace),
                                         p.text_primary,
                                         &addr_tip,
                                     )
@@ -4048,13 +4329,58 @@ impl ScrupleApp {
                                     });
                                 }
 
+                                // Optional request amount input -> dynamically encodes `scruple:<addr>?amount=<xsl>` in the QR
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                        ui.label(
+                                            RichText::new("Request Amount (optional):")
+                                                .font(FontId::new(12.0, font_semibold()))
+                                                .color(p.text_secondary),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.view.recv_request_amount,
+                                            )
+                                            .font(FontId::new(13.0, FontFamily::Monospace))
+                                            .hint_text("e.g. 0.50 XSL")
+                                            .margin(Margin::symmetric(10, 6))
+                                            .desired_width(140.0),
+                                        );
+                                        if !self.view.recv_request_amount.is_empty()
+                                            && small_pill_button(
+                                                ui,
+                                                p,
+                                                "Clear",
+                                                Some(Icon::Close),
+                                                None,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.view.recv_request_amount.clear();
+                                        }
+                                    });
+                                    if let Some(err) = &req_err {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .font(FontId::new(11.5, FontFamily::Proportional))
+                                                .color(p.danger),
+                                        );
+                                    }
+                                });
+
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let is_copied = self.was_just_copied(addr);
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    let is_copied = self.was_just_copied(display_addr);
                                     if action_button(
                                         ui,
                                         p,
-                                        if is_copied { "Copied to Clipboard" } else { "Copy Address" },
+                                        if is_copied {
+                                            "Copied Address"
+                                        } else {
+                                            "Copy Address"
+                                        },
                                         Some(if is_copied { Icon::Check } else { Icon::Copy }),
                                         ButtonTone::Primary,
                                         true,
@@ -4062,7 +4388,52 @@ impl ScrupleApp {
                                     )
                                     .clicked()
                                     {
-                                        copied = Some(addr.clone());
+                                        copied = Some((
+                                            display_addr.clone(),
+                                            "Receiving address copied to clipboard.".into(),
+                                        ));
+                                    }
+                                    if let Some(ref uri) = payment_uri_opt {
+                                        let uri_copied = self.was_just_copied("recv_payment_uri");
+                                        if action_button(
+                                            ui,
+                                            p,
+                                            if uri_copied {
+                                                "Copied Link"
+                                            } else {
+                                                "Copy Payment Link"
+                                            },
+                                            Some(if uri_copied { Icon::Check } else { Icon::Copy }),
+                                            ButtonTone::Secondary,
+                                            true,
+                                            false,
+                                        )
+                                        .on_hover_text(uri)
+                                        .clicked()
+                                        {
+                                            copied = Some((
+                                                uri.clone(),
+                                                "Payment request link copied to clipboard.".into(),
+                                            ));
+                                            self.mark_copied("recv_payment_uri");
+                                        }
+                                    }
+                                    if action_button(
+                                        ui,
+                                        p,
+                                        "Enlarge QR",
+                                        Some(Icon::Qr),
+                                        ButtonTone::Secondary,
+                                        true,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        *qr_modal = Some((
+                                            display_addr.clone(),
+                                            payment_uri_opt.clone(),
+                                            req_grains,
+                                        ));
                                     }
                                     if action_button(
                                         ui,
@@ -4092,19 +4463,34 @@ impl ScrupleApp {
                                     .on_hover_text(&addr_tip)
                                     .clicked()
                                     {
-                                        open_url = Some(addr_url);
+                                        open_url = Some(addr_url.clone());
                                     }
                                 });
 
-                                ui.label(
-                                    RichText::new(
-                                        "Share this SQIsign-L1 address or QR code to receive XSL. Each payment should use a fresh address for privacy.",
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Share this SQIsign-L1 address or QR code to receive XSL. Add an optional amount to generate a scruple: payment request QR.",
+                                        )
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_muted),
                                     )
-                                    .font(FontId::new(12.0, FontFamily::Proportional))
-                                    .color(p.text_muted),
+                                    .wrap(),
                                 );
                             });
-                        });
+                        };
+
+                        if ui.available_width() >= 600.0 {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 22.0;
+                                render_qr_col(ui, &mut qr_modal);
+                                render_details_col(ui, &mut qr_modal);
+                            });
+                        } else {
+                            render_qr_col(ui, &mut qr_modal);
+                            ui.add_space(10.0);
+                            render_details_col(ui, &mut qr_modal);
+                        }
                     }
                     None => {
                         ui.vertical_centered(|ui| {
@@ -4296,7 +4682,11 @@ impl ScrupleApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    qr_for = Some(display_address.clone());
+                                                    qr_modal = Some((
+                                                        display_address.clone(),
+                                                        None,
+                                                        None,
+                                                    ));
                                                 }
                                                 if icon_button(
                                                     &mut btn_ui,
@@ -4315,7 +4705,11 @@ impl ScrupleApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    copied = Some(display_address.clone());
+                                                    copied = Some((
+                                                        display_address.clone(),
+                                                        "Receiving address copied to clipboard."
+                                                            .into(),
+                                                    ));
                                                 }
                                             });
                                         }
@@ -4327,13 +4721,17 @@ impl ScrupleApp {
                 ui.add_space(16.0);
             });
 
-        if let Some(addr) = copied {
-            ui.ctx().copy_text(addr.clone());
-            self.mark_copied(&addr);
-            self.set_ok("Receiving address copied to clipboard.");
+        if let Some((text, toast)) = copied {
+            ui.ctx().copy_text(text.clone());
+            self.mark_copied(&text);
+            self.set_ok(toast);
         }
-        if let Some(addr) = qr_for {
-            self.dialog = Some(Dialog::Qr { address: addr });
+        if let Some((address, payment_uri, amount_grains)) = qr_modal {
+            self.dialog = Some(Dialog::Qr {
+                address,
+                payment_uri,
+                amount_grains,
+            });
         }
         if let Some(url) = open_url {
             self.open_explorer_url(&url);

@@ -24,7 +24,7 @@ use scruple::params::Network;
 use scruple::wallet::Wallet;
 
 use crate::fmt_xsl_clean;
-use crate::webcam_qr::{list_cameras, CameraDeviceInfo, WebcamQrScanner};
+use crate::webcam_qr::QrScannerSession;
 
 /// Auto-poll interval for active deposits, withdrawals, and unclaimed sent tokens.
 pub const ECASH_AUTO_POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -112,6 +112,7 @@ pub enum EcashModal {
         memo: String,
         token: Zeroizing<String>,
         show_code: bool,
+        animated_qr: bool,
         has_lock_descriptor: bool,
         is_restored: bool,
     },
@@ -300,6 +301,8 @@ pub struct EcashUiState {
     pub send_in_flight: bool,
     pub send_reclaiming: bool,
     pub send_show_code: bool,
+    pub send_qr_animated: bool,
+    pub send_req_scanner: QrScannerSession,
     pub last_sent_token: Option<SendTokenResult>,
 
     // Receive Spending state machine (Paste/Scan -> Preview -> Working -> Received)
@@ -307,11 +310,9 @@ pub struct EcashUiState {
     pub receive_auto_join: bool,
     pub receive_in_flight: bool,
     pub last_received: Option<ReceivedPaymentSummary>,
-    pub awaiting_paste: bool,
-    pub cameras: Vec<CameraDeviceInfo>,
-    pub selected_camera_idx: usize,
-    pub webcam_scanner: Option<WebcamQrScanner>,
-    pub webcam_error: Option<String>,
+    pub awaiting_paste: Option<Instant>,
+    pub receive_scanner: QrScannerSession,
+    pub receive_scanned_wrong_type: Option<crate::qr_uri::NonEcashQrHint>,
 
     // Move Money (Saving <-> Spending) state machine
     pub deposit_fed_id: Option<String>,
@@ -336,6 +337,8 @@ pub struct EcashUiState {
     pub withdraw_speed: MeltSpeed,
     pub withdraw_dest_mode: WithdrawDestMode,
     pub withdraw_custom_addr: String,
+    pub withdraw_awaiting_paste: Option<Instant>,
+    pub withdraw_addr_scanner: QrScannerSession,
     pub withdraw_options_open: bool,
     pub active_withdrawal_quote_id: Option<String>,
     pub transfer_in_flight: bool,
@@ -346,6 +349,8 @@ pub struct EcashUiState {
     pub expanded_mints: HashSet<String>,
     pub last_restore_notice: Option<RestoreSummaryNotice>,
     pub outbox_show_resolved: bool,
+    pub mint_awaiting_paste: Option<Instant>,
+    pub mint_url_scanner: QrScannerSession,
 
     // Active eCash modal (rendered via `ui_kit::show_modal` in `ecash_view.rs`)
     pub modal: Option<EcashModal>,
@@ -382,16 +387,16 @@ impl Default for EcashUiState {
             send_in_flight: false,
             send_reclaiming: false,
             send_show_code: false,
+            send_qr_animated: false,
+            send_req_scanner: QrScannerSession::default(),
             last_sent_token: None,
             receive_input: String::new(),
             receive_auto_join: false,
             receive_in_flight: false,
             last_received: None,
-            awaiting_paste: false,
-            cameras: Vec::new(),
-            selected_camera_idx: 0,
-            webcam_scanner: None,
-            webcam_error: None,
+            awaiting_paste: None,
+            receive_scanner: QrScannerSession::default(),
+            receive_scanned_wrong_type: None,
             deposit_fed_id: None,
             deposit_amount: String::new(),
             active_deposit_quote_id: None,
@@ -406,6 +411,8 @@ impl Default for EcashUiState {
             withdraw_speed: MeltSpeed::Batched,
             withdraw_dest_mode: WithdrawDestMode::MySavingWallet,
             withdraw_custom_addr: String::new(),
+            withdraw_awaiting_paste: None,
+            withdraw_addr_scanner: QrScannerSession::default(),
             withdraw_options_open: false,
             active_withdrawal_quote_id: None,
             transfer_in_flight: false,
@@ -414,6 +421,8 @@ impl Default for EcashUiState {
             expanded_mints: HashSet::new(),
             last_restore_notice: None,
             outbox_show_resolved: false,
+            mint_awaiting_paste: None,
+            mint_url_scanner: QrScannerSession::default(),
             modal: None,
             generation: 0,
             cmd_tx: None,
@@ -432,45 +441,20 @@ impl Drop for EcashUiState {
 }
 
 impl EcashUiState {
-    /// Stop webcam capture cleanly.
+    /// Stop all eCash-related webcam scanners cleanly.
     pub fn stop_webcam(&mut self) {
-        if let Some(mut sc) = self.webcam_scanner.take() {
-            sc.shutdown();
-        }
-        self.webcam_error = None;
+        self.receive_scanner.stop();
+        self.send_req_scanner.stop();
+        self.withdraw_addr_scanner.stop();
+        self.mint_url_scanner.stop();
+        self.receive_scanned_wrong_type = None;
     }
 
-    /// Start or switch the live webcam QR scanner for claiming eCash tokens.
-    pub fn start_webcam(&mut self, repaint_ctx: Option<egui::Context>) {
-        self.stop_webcam();
-        if self.cameras.is_empty() {
-            self.cameras = list_cameras();
-        }
-        let Some(cam) = self
-            .cameras
-            .get(self.selected_camera_idx)
-            .or_else(|| self.cameras.first())
-        else {
-            self.webcam_error =
-                Some("No webcam found. Paste the payment code into the box above instead.".into());
-            return;
-        };
-        match WebcamQrScanner::start(&cam.path, repaint_ctx) {
-            Ok(scanner) => {
-                self.webcam_scanner = Some(scanner);
-                self.webcam_error = None;
-            }
-            Err(e) => {
-                self.webcam_error = Some(e);
-            }
-        }
-    }
-
-    pub fn refresh_cameras(&mut self) {
-        self.cameras = list_cameras();
-        if self.selected_camera_idx >= self.cameras.len() {
-            self.selected_camera_idx = 0;
-        }
+    pub fn any_webcam_active(&self) -> bool {
+        self.receive_scanner.is_active()
+            || self.send_req_scanner.is_active()
+            || self.withdraw_addr_scanner.is_active()
+            || self.mint_url_scanner.is_active()
     }
 
     fn reap_finished_stalled_workers(&mut self) {
@@ -558,9 +542,11 @@ impl EcashUiState {
         self.send_in_flight = false;
         self.send_reclaiming = false;
         self.send_show_code = false;
+        self.send_qr_animated = false;
         self.receive_auto_join = false;
         self.receive_in_flight = false;
         self.last_received = None;
+        self.receive_scanned_wrong_type = None;
         self.deposit_fed_id = None;
         self.active_deposit_quote_id = None;
         self.deposit_show_external = false;
@@ -578,7 +564,9 @@ impl EcashUiState {
         self.expanded_mints.clear();
         self.last_restore_notice = None;
         self.outbox_show_resolved = false;
-        self.awaiting_paste = false;
+        self.awaiting_paste = None;
+        self.withdraw_awaiting_paste = None;
+        self.mint_awaiting_paste = None;
     }
 
     /// Open the eCash worker for an unlocked L1 wallet.
@@ -717,6 +705,8 @@ impl EcashUiState {
                             self.send_in_flight = false;
                             self.send_reclaiming = false;
                             self.send_show_code = false;
+                            self.send_qr_animated = false;
+                            self.send_req_scanner.stop();
                             self.last_sent_token = Some(*res);
                         }
                         EcashOutcome::ReceivedToken {

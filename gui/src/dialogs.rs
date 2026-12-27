@@ -18,13 +18,15 @@ use crate::icons::Icon;
 use crate::snapshot::HistoryKind;
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
-    action_button, card_eyebrow, explorer_link, explorer_link_wrap, hairline, inset_well,
-    pill_badge, progress_bar, qr_card, scruple_label, section_heading, segmented_control,
-    show_modal, small_pill_button, ButtonTone,
+    action_button, adaptive_qr_card, card_eyebrow, explorer_link, explorer_link_wrap, hairline,
+    inset_well, pill_badge, progress_bar, qr_card, scruple_label, section_heading,
+    segmented_control, show_modal, small_pill_button, ButtonTone,
+    ADAPTIVE_QR_ANIMATED_OPT_IN_CHARS,
 };
 use crate::wallet_store::{self, ActiveWallet};
 use crate::{
-    fmt_grains, fmt_time, fmt_xsl_signed, fmt_xsl_sym, outpoint_key, short, Dialog, ScrupleApp, Tab,
+    fmt_grains, fmt_time, fmt_xsl_clean, fmt_xsl_signed, fmt_xsl_sym, outpoint_key, short, Dialog,
+    ScrupleApp, Tab,
 };
 
 pub(crate) fn render_mnemonic_grid(ui: &mut egui::Ui, p: &Palette, id_salt: &str, mnemonic: &str) {
@@ -389,11 +391,25 @@ impl ScrupleApp {
                 Some("This permanently removes the wallet file from disk."),
                 440.0,
             ),
-            Dialog::Qr { .. } => (
+            Dialog::Qr { amount_grains, .. } => (
                 "modal_qr",
-                "Receive Address QR",
-                Some("Scan to copy this Scruple address."),
-                380.0,
+                if amount_grains.is_some() {
+                    "Payment Request QR"
+                } else {
+                    "Receive Address QR"
+                },
+                Some(if amount_grains.is_some() {
+                    "Scan to fill both the Scruple address and requested amount."
+                } else {
+                    "Scan to copy this Scruple address."
+                }),
+                440.0,
+            ),
+            Dialog::EcashTokenQr { .. } => (
+                "modal_ecash_token_qr",
+                "eCash Payment QR",
+                Some("Have the recipient scan this QR code with Scruple to claim immediately."),
+                460.0,
             ),
             Dialog::MultisigSyncQr { payload, .. } => (
                 "modal_multisig_sync_qr",
@@ -1660,12 +1676,30 @@ impl ScrupleApp {
                 });
             }
 
-            Dialog::Qr { address } => {
+            Dialog::Qr {
+                address,
+                payment_uri,
+                amount_grains,
+            } => {
                 let mut open_url: Option<String> = None;
                 let addr_url = explorer::address_url(self.network, address);
                 let addr_tip = explorer::explorer_tooltip("address", &addr_url, self.network);
+                let qr_payload = payment_uri
+                    .as_deref()
+                    .unwrap_or(address.as_str())
+                    .to_string();
+                let payment_uri_clone = payment_uri.clone();
                 ui.vertical_centered(|ui| {
-                    qr_card(ui, p, address, 230.0);
+                    if let Some(amt) = amount_grains {
+                        pill_badge(
+                            ui,
+                            p,
+                            &format!("Requesting {}", fmt_xsl_clean(*amt)),
+                            p.accent,
+                        );
+                        ui.add_space(10.0);
+                    }
+                    qr_card(ui, p, &qr_payload, 300.0);
                     ui.add_space(12.0);
                     inset_well(ui, p, |ui| {
                         if explorer_link_wrap(
@@ -1682,12 +1716,44 @@ impl ScrupleApp {
                         }
                     });
                     ui.add_space(12.0);
+                    if let Some(uri) = &payment_uri_clone {
+                        let copied_uri = self.was_just_copied("modal_qr_uri");
+                        if action_button(
+                            ui,
+                            p,
+                            if copied_uri {
+                                "Copied Payment Link"
+                            } else {
+                                "Copy Payment Link"
+                            },
+                            Some(if copied_uri { Icon::Check } else { Icon::Copy }),
+                            ButtonTone::Primary,
+                            true,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().copy_text(uri.clone());
+                            self.mark_copied("modal_qr_uri");
+                            self.set_ok("Payment link copied to clipboard.");
+                        }
+                        ui.add_space(6.0);
+                    }
+                    let copied_addr = self.was_just_copied(address);
                     if action_button(
                         ui,
                         p,
-                        "Copy Address",
-                        Some(Icon::Copy),
-                        ButtonTone::Primary,
+                        if copied_addr {
+                            "Copied Address"
+                        } else {
+                            "Copy Address"
+                        },
+                        Some(if copied_addr { Icon::Check } else { Icon::Copy }),
+                        if payment_uri_clone.is_some() {
+                            ButtonTone::Secondary
+                        } else {
+                            ButtonTone::Primary
+                        },
                         true,
                         true,
                     )
@@ -1716,6 +1782,63 @@ impl ScrupleApp {
                 if let Some(url) = open_url {
                     self.open_explorer_url(&url);
                 }
+            }
+
+            Dialog::EcashTokenQr {
+                amount_grains,
+                memo,
+                token,
+                animated_mode,
+            } => {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(fmt_xsl_clean(*amount_grains))
+                            .font(FontId::new(22.0, font_bold()))
+                            .color(p.text_primary),
+                    );
+                    if !memo.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(memo.as_str())
+                                .font(FontId::new(13.0, FontFamily::Proportional))
+                                .color(p.text_secondary),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    adaptive_qr_card(ui, p, token.as_str(), 340.0, *animated_mode, None);
+                    if token.len() > ADAPTIVE_QR_ANIMATED_OPT_IN_CHARS
+                        && token.len() <= scruple::multisig_qr::MAX_SINGLE_QR_CHARS
+                    {
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            animated_mode,
+                            "Animated QR mode (larger modules for desktop webcams)",
+                        );
+                    }
+                    ui.add_space(12.0);
+                    let copied = self.was_just_copied("modal_ecash_qr_copy");
+                    if action_button(
+                        ui,
+                        p,
+                        if copied { "Copied" } else { "Copy Payment" },
+                        Some(if copied { Icon::Check } else { Icon::Copy }),
+                        ButtonTone::Primary,
+                        true,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(token.as_str().to_string());
+                        self.mark_copied("modal_ecash_qr_copy");
+                        self.set_ok("Payment copied to clipboard.");
+                    }
+                    ui.add_space(6.0);
+                    if action_button(ui, p, "Done", None, ButtonTone::Secondary, true, true)
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
             }
 
             Dialog::MultisigSyncQr {
