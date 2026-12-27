@@ -40,7 +40,7 @@ use crate::ui_kit::{
 use crate::visualizer::VisualizerView;
 use crate::{
     fmt_grains, fmt_time, fmt_xsl_clean, fmt_xsl_sym, outpoint_key, short, AddrFilter,
-    AddrHashLookup, Dialog, NodeSubView, ScrupleApp, Tab,
+    AddrHashLookup, DerivationNoticeFormat, Dialog, NodeSubView, ScrupleApp, Tab,
 };
 
 pub(crate) fn fit_str_middle(s: &str, col_w: f32, char_px: f32, min_keep: usize) -> String {
@@ -51,6 +51,69 @@ pub(crate) fn fit_str_middle(s: &str, col_w: f32, char_px: f32, min_keep: usize)
         let keep = ((max_chars.saturating_sub(1)) / 2).max(min_keep);
         short(s, keep)
     }
+}
+
+/// Middle-abbreviate `s` to `max_width` using measured per-character widths.
+/// Returns the text and its drawn width. Full text is kept when it fits.
+/// Falls back to a prefix + ellipsis, then to a bare ellipsis, in extremely
+/// narrow columns; it never drops the string entirely.
+pub(crate) fn fit_str_middle_measured(
+    s: &str,
+    widths: &[f32],
+    ellipsis_w: f32,
+    max_width: f32,
+    min_keep: usize,
+) -> (String, f32) {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let total: f32 = widths.iter().sum();
+    if n == 0 || total <= max_width {
+        return (s.to_string(), total);
+    }
+    let mut prefix = vec![0.0f32; n + 1];
+    let mut suffix = vec![0.0f32; n + 1];
+    for i in 0..n {
+        prefix[i + 1] = prefix[i] + widths[i];
+        suffix[i + 1] = suffix[i] + widths[n - 1 - i];
+    }
+    let max_keep = n / 2;
+    let min_keep = min_keep.min(max_keep);
+    let width_for = |keep: usize| prefix[keep] + suffix[keep] + ellipsis_w;
+    if max_keep > 0 && width_for(min_keep) <= max_width {
+        let mut best = min_keep;
+        if max_keep > min_keep {
+            let (mut low, mut high) = (min_keep + 1, max_keep);
+            while low <= high {
+                let mid = low + (high - low) / 2;
+                if width_for(mid) <= max_width {
+                    best = mid;
+                    low = mid + 1;
+                } else {
+                    high = mid.saturating_sub(1);
+                }
+            }
+        }
+        let head: String = chars[..best].iter().collect();
+        let tail: String = chars[n - best..].iter().collect();
+        return (format!("{head}…{tail}"), width_for(best));
+    }
+    // Very narrow: keep as much leading text as fits before the ellipsis.
+    let mut budget = max_width - ellipsis_w;
+    let mut out = String::new();
+    let mut used = ellipsis_w;
+    for (ch, w) in chars.iter().zip(widths.iter()) {
+        if *w > budget || budget <= 0.0 {
+            break;
+        }
+        out.push(*ch);
+        budget -= *w;
+        used += *w;
+    }
+    if out.is_empty() {
+        return ("…".to_string(), ellipsis_w);
+    }
+    out.push('…');
+    (out, used)
 }
 
 impl ScrupleApp {
@@ -2746,7 +2809,7 @@ impl ScrupleApp {
             self.view.selected_address = sel;
         }
         if derive_requested {
-            self.derive_next_receive(&snap.used_addr_hashes);
+            self.derive_next_receive(&snap.used_addr_hashes, DerivationNoticeFormat::Stored);
         }
         if let Some(addr) = copied {
             ui.ctx().copy_text(addr.clone());
@@ -2980,6 +3043,7 @@ impl ScrupleApp {
                                     s.utxo.output.addr_version,
                                     &s.utxo.output.addr_hash,
                                 );
+                                let address_label = labels.get(&addr_str).map(String::as_str);
                                 let amt_col = if frozen {
                                     p.cyan
                                 } else if !s.mature {
@@ -3034,44 +3098,152 @@ impl ScrupleApp {
                                                 Align::LEFT,
                                                 31.0,
                                                 |ui| {
-                                                    let title = if !lbl.is_empty() {
-                                                        lbl.to_string()
+                                                    let full_title = if !lbl.is_empty() {
+                                                        format!("{key} · {lbl}")
                                                     } else if s.utxo.is_coinbase {
                                                         format!("Coinbase {key}")
                                                     } else {
                                                         format!("UTXO {key}")
                                                     };
+                                                    let title_font = FontId::new(12.5, font_semibold());
+                                                    let title_color = if frozen {
+                                                        p.text_muted
+                                                    } else {
+                                                        p.text_primary
+                                                    };
+                                                    let title = if lbl.is_empty() {
+                                                        full_title.clone()
+                                                    } else {
+                                                        let avail = (ui.available_width() - 6.0).max(0.0);
+                                                        let key_w = ui.painter().layout_no_wrap(key.clone(), title_font.clone(), title_color).size().x;
+                                                        let sep_w = ui.painter().layout_no_wrap(" · ".to_owned(), title_font.clone(), title_color).size().x;
+                                                        let ell_w = ui.painter().layout_no_wrap("…".to_owned(), title_font.clone(), title_color).size().x;
+                                                        let label_w = ui.painter().layout_no_wrap(lbl.to_owned(), title_font.clone(), title_color).size().x;
+                                                        let per_char = |s: &str, w: f32| -> Vec<f32> {
+                                                            let n = s.chars().count();
+                                                            vec![w / n.max(1) as f32; n]
+                                                        };
+                                                        let key_widths = per_char(&key, key_w);
+                                                        let label_widths = per_char(lbl, label_w);
+                                                        let label_min_w: f32 = label_widths.iter().take(1).sum::<f32>()
+                                                            + ell_w
+                                                            + label_widths.iter().rev().take(1).sum::<f32>();
+                                                        let key_full_w: f32 = key_widths.iter().sum();
+                                                        let key_budget = if key_full_w <= avail - sep_w - label_min_w {
+                                                            key_full_w
+                                                        } else {
+                                                            ((avail - sep_w) * 0.55).max(0.0)
+                                                        };
+                                                        let (key_shown, key_w) = if key_full_w <= key_budget {
+                                                            (key.clone(), key_full_w)
+                                                        } else {
+                                                            fit_str_middle_measured(
+                                                                &key,
+                                                                &key_widths,
+                                                                ell_w,
+                                                                key_budget,
+                                                                1,
+                                                            )
+                                                        };
+                                                        let label_budget =
+                                                            (avail - key_w - sep_w).max(0.0);
+                                                        let label_full_w: f32 =
+                                                            label_widths.iter().sum();
+                                                        let label_shown = if label_full_w
+                                                            <= label_budget
+                                                        {
+                                                            lbl.to_owned()
+                                                        } else {
+                                                            fit_str_middle_measured(
+                                                                lbl,
+                                                                &label_widths,
+                                                                ell_w,
+                                                                label_budget,
+                                                                1,
+                                                            )
+                                                            .0
+                                                        };
+                                                        format!("{key_shown} · {label_shown}")
+                                                    };
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(title)
-                                                                .font(FontId::new(
-                                                                    12.5,
-                                                                    font_semibold(),
-                                                                ))
-                                                                .color(if frozen {
-                                                                    p.text_muted
-                                                                } else {
-                                                                    p.text_primary
-                                                                }),
+                                                                .font(title_font)
+                                                                .color(title_color),
                                                         )
-                                                        .truncate(),
-                                                    );
-                                                    let shown_addr = fit_str_middle(
-                                                        &addr_str,
-                                                        (cell_rect.width() - 78.0).max(80.0),
-                                                        6.8,
-                                                        7,
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{key} · {shown_addr}"
-                                                        ))
-                                                        .font(FontId::new(
-                                                            11.0,
-                                                            FontFamily::Monospace,
-                                                        ))
-                                                        .color(p.text_muted),
-                                                    );
+                                                        .truncate()
+                                                        .show_tooltip_when_elided(false),
+                                                    )
+                                                    .on_hover_text(full_title);
+                                                    let mono_font = FontId::new(11.0, FontFamily::Monospace);
+                                                    let mono_adv = {
+                                                        let w = ui.painter().layout_no_wrap("0000000000".to_owned(), mono_font.clone(), p.text_muted).size().x / 10.0;
+                                                        if w > 0.0 { w } else { 7.0 }
+                                                    };
+                                                    let ell_w = ui.painter().layout_no_wrap("…".to_owned(), mono_font.clone(), p.text_muted).size().x;
+                                                    let sep_w = ui.painter().layout_no_wrap(" · ".to_owned(), mono_font.clone(), p.text_muted).size().x;
+                                                    let prefix_w = ui.painter().layout_no_wrap("Address: ".to_owned(), mono_font.clone(), p.text_muted).size().x;
+                                                    let width_vec = |s: &str| vec![mono_adv; s.chars().count()];
+                                                    let avail = (ui.available_width() - 2.0).max(0.0);
+                                                    let hover_text = match address_label {
+                                                        Some(label) if !label.is_empty() => {
+                                                            format!("Address label: {label}\nAddress: {addr_str}")
+                                                        }
+                                                        _ => format!("Address: {addr_str}"),
+                                                    };
+                                                    let address_line = match address_label {
+                                                        Some(label) if !label.is_empty() => {
+                                                            let label_widths = width_vec(label);
+                                                            let addr_widths = width_vec(&addr_str);
+                                                            let label_min_w: f32 = label_widths.iter().take(1).sum::<f32>() + ell_w + label_widths.iter().rev().take(1).sum::<f32>();
+                                                            let addr_min_w: f32 = addr_widths.iter().take(7).sum::<f32>() + ell_w + addr_widths.iter().rev().take(7).sum::<f32>();
+                                                            let use_prefix = prefix_w + label_min_w + sep_w + addr_min_w <= avail;
+                                                            let prefix = if use_prefix { "Address: " } else { "" };
+                                                            let body_budget = (avail - if use_prefix { prefix_w } else { 0.0 } - sep_w).max(0.0);
+                                                            let addr_full_w: f32 = addr_widths.iter().sum();
+                                                            let addr_budget = (body_budget - label_min_w).clamp(0.0, addr_full_w);
+                                                            let (addr_shown, addr_w) = if addr_full_w <= addr_budget {
+                                                                (addr_str.clone(), addr_full_w)
+                                                            } else {
+                                                                fit_str_middle_measured(&addr_str, &addr_widths, ell_w, addr_budget, 7)
+                                                            };
+                                                            let label_budget = (body_budget - addr_w).max(0.0);
+                                                            let label_shown = fit_str_middle_measured(label, &label_widths, ell_w, label_budget, 1).0;
+                                                            format!("{prefix}{label_shown} · {addr_shown}")
+                                                        }
+                                                        _ if !lbl.is_empty() => {
+                                                            let addr_widths = width_vec(&addr_str);
+                                                            let addr_full_w: f32 = addr_widths.iter().sum();
+                                                            if addr_full_w <= avail {
+                                                                addr_str.clone()
+                                                            } else {
+                                                                fit_str_middle_measured(&addr_str, &addr_widths, ell_w, avail, 7).0
+                                                            }
+                                                        }
+                                                        _ => {
+                                                            let prefix = format!("{key} · ");
+                                                            let prefix_w: f32 = prefix.chars().count() as f32 * mono_adv;
+                                                            let addr_widths = width_vec(&addr_str);
+                                                            let addr_budget = (avail - prefix_w).max(0.0);
+                                                            let addr_full_w: f32 = addr_widths.iter().sum();
+                                                            let addr_shown = if addr_full_w <= addr_budget {
+                                                                addr_str.clone()
+                                                            } else {
+                                                                fit_str_middle_measured(&addr_str, &addr_widths, ell_w, addr_budget, 7).0
+                                                            };
+                                                            format!("{prefix}{addr_shown}")
+                                                        }
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(address_line)
+                                                                .font(mono_font)
+                                                                .color(p.text_muted),
+                                                        )
+                                                        .truncate()
+                                                        .show_tooltip_when_elided(false),
+                                                    )
+                                                    .on_hover_text(hover_text);
                                                 },
                                             );
                                         }
@@ -3796,7 +3968,19 @@ impl ScrupleApp {
             );
             return;
         }
-        let preview = self.next_unused_receive_preview(snap);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Address format:").color(p.text_secondary));
+            segmented_control(
+                ui,
+                p,
+                &mut self.view.recv_legacy_format,
+                &[(false, "Bech32m"), (true, "Legacy")],
+            );
+        });
+        ui.add_space(8.0);
+        let preview = self
+            .next_unused_receive_preview(snap)
+            .map(|(idx, address, label)| (idx, self.receive_address_display(&address), label));
         let mut derive = false;
         let mut copied: Option<String> = None;
         let mut qr_for: Option<String> = None;
@@ -4000,8 +4184,9 @@ impl ScrupleApp {
                                     .get(&k.address)
                                     .map(String::as_str)
                                     .unwrap_or("");
-                                let is_copied = self.was_just_copied(&k.address);
-                                let row_url = explorer::address_url(self.network, &k.address);
+                                let display_address = self.receive_key_display(k);
+                                let is_copied = self.was_just_copied(&display_address);
+                                let row_url = explorer::address_url(self.network, &display_address);
                                 let row_tip = explorer::explorer_tooltip(
                                     "address",
                                     &row_url,
@@ -4063,7 +4248,7 @@ impl ScrupleApp {
                                                     .truncate(),
                                                 );
                                                 let shown_addr = fit_str_middle(
-                                                    &k.address,
+                                                    &display_address,
                                                     (cell_rect.width() - 18.0).max(95.0),
                                                     7.0,
                                                     9,
@@ -4111,7 +4296,7 @@ impl ScrupleApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    qr_for = Some(k.address.clone());
+                                                    qr_for = Some(display_address.clone());
                                                 }
                                                 if icon_button(
                                                     &mut btn_ui,
@@ -4130,7 +4315,7 @@ impl ScrupleApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    copied = Some(k.address.clone());
+                                                    copied = Some(display_address.clone());
                                                 }
                                             });
                                         }
@@ -4154,7 +4339,7 @@ impl ScrupleApp {
             self.open_explorer_url(&url);
         }
         if derive {
-            self.derive_next_receive(&snap.used_addr_hashes);
+            self.derive_next_receive(&snap.used_addr_hashes, DerivationNoticeFormat::Receive);
         }
     }
 
@@ -5688,7 +5873,51 @@ impl ScrupleApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_str_middle, fmt_duration_compact};
+    use super::{fit_str_middle, fit_str_middle_measured, fmt_duration_compact};
+
+    #[test]
+    fn measured_fit_preserves_full_text_and_middle_when_space_allows() {
+        let label = "Savings February account";
+        let widths = vec![7.0f32; label.chars().count()];
+        // Plenty of room: full text returned.
+        let (full, w) = fit_str_middle_measured(label, &widths, 7.0, 1000.0, 1);
+        assert_eq!(full, label);
+        assert!((w - 168.0).abs() < 0.01);
+        // Wide column: keeps many characters on both sides, not a 7+ellipsis+7 collapse.
+        let (wide, _) = fit_str_middle_measured(label, &widths, 7.0, 180.0, 1);
+        assert!(
+            wide.contains("Feb"),
+            "distinctive middle must survive: {wide}"
+        );
+        assert!(
+            wide.chars().count() > 15,
+            "must use available space: {wide}"
+        );
+        // Moderate column: still more than the old fixed 15-char form.
+        let (mid, _) = fit_str_middle_measured(label, &widths, 7.0, 120.0, 1);
+        assert!(mid.chars().count() >= 15, "uses available width: {mid}");
+    }
+
+    #[test]
+    fn measured_fit_never_drops_text_or_breaks_unicode() {
+        for label in [
+            "Savings February account",
+            "Zażółć gęślą jaźń",
+            "貯蓄口座",
+            "👩🏽‍💻 Savings",
+            "abc",
+        ] {
+            let widths: Vec<f32> = label
+                .chars()
+                .map(|ch| if ch.is_ascii() { 7.0 } else { 12.0 })
+                .collect();
+            for max_w in [0.0, 1.0, 20.0, 50.0, 90.0, 150.0, 400.0] {
+                let (out, _) = fit_str_middle_measured(label, &widths, 7.0, max_w, 1);
+                assert!(!out.is_empty(), "label {label:?} vanished at {max_w}");
+                assert!(out.contains('…') || out == label, "{out:?}");
+            }
+        }
+    }
 
     #[test]
     fn fit_str_middle_reveals_full_or_scales_by_column_width() {

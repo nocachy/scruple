@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Bech32m Receive Address Display with Format Selector (`gui/src/{main,views}.rs`):**
+  - Added an `Address format: Bech32m | Legacy` selector to the desktop GUI **Receive** tab. Bech32m is the default; the selection is applied consistently to the next-unused receive preview and every **Recent Addresses** row (displayed text, clipboard copy, QR code payload, and explorer link), for both receive and change addresses on mainnet, testnet, and devnet.
+  - The wallet continues to store addresses and key labels by their original representation; only the presented text changes. Mining payout display and the Addresses tab keep their previous behavior.
+- **Address Labels on Coin Rows (`gui/src/views.rs`):**
+  - Coins & Addresses (Coins/UTXOs) rows now show the owning address's label alongside the coin, preserving the outpoint identifier and keeping identifying address prefix/suffix characters visible in narrow layouts (full text available on hover).
+
 ## [0.1.1] - 2026-12-22
 
 Security patch release remediating all 8 verified findings from the `v0.1.0` security audit (#56–#59, PR #60) and updating `fips204` to `0.5.2` for `RUSTSEC-2026-0707` (no consensus changes; fully backward-compatible with existing nodes and eCash mints).
