@@ -188,6 +188,7 @@ fn dummy_fed_record(
             epoch_id: 17,
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
+            supported_lock_tags: vec![],
         },
         guardian_urls: vec![url.to_string(), second_url],
         soft_balance_cap_grains: DEFAULT_SOFT_BALANCE_CAP_GRAINS,
@@ -1668,6 +1669,173 @@ fn cli_outbox_balance_pending_sends_dismiss_and_bip39_restore_end_to_end() {
     );
     let dj: serde_json::Value = serde_json::from_str(&stdout_str(&dismiss_ok)).unwrap();
     assert_eq!(dj["dismissed"], true);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_sha256_htlc_0x03_decode_receive_guard_and_mints_info_supported_locks() {
+    use scruple::ecash::{
+        compute_htlc_sha256_digest, HtlcSha256Lock, LockDescriptor, LOCK_TAG_HTLC,
+        LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, PK_LEN,
+    };
+
+    let dir = temp_dir("sha256-htlc-cli");
+    let wallet_path = dir.join("wallet.json");
+    let wallet_arg = wallet_path.to_str().unwrap();
+    let (l1_wallet, _phrase) = L1Wallet::create_new();
+    l1_wallet.save_with_passphrase(&wallet_path, None).unwrap();
+
+    // 1. Offline decode of a 0x03 SHA-256 HTLC token (human-readable & JSON) with zero secret leak.
+    let preimage: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let payment_hash = compute_htlc_sha256_digest(&preimage);
+    let fed_id = [0x5au8; 32];
+    let lock = HtlcSha256Lock {
+        htlc_digest: payment_hash,
+        receiver_pk: [0x22u8; PK_LEN],
+        locktime: 1_800_000_600,
+        refund_pk: [0x33u8; PK_LEN],
+    };
+    let tok = TokenV1 {
+        version: TOKEN_VERSION_V1,
+        suite_id: SUITE_PQ_STARK_BLAKE3,
+        fed_id,
+        gateway_url: DEFAULT_TESTNET_MINT_URL.to_string(),
+        memo: "ln-atomic-swap".to_string(),
+        notes: vec![CompactNote {
+            tree_id: 0,
+            leaf_index: 3,
+            amount: 25_000,
+            secret: [0x99u8; 32],
+            lock_desc: Some(LockDescriptor::HtlcSha256(lock).to_bytes()),
+        }],
+    };
+    let raw = tok.encode_string().unwrap();
+
+    let out_human = run_cli(&["ecash", "decode", &raw], &[], None);
+    assert!(
+        out_human.status.success(),
+        "stderr={}",
+        stderr_str(&out_human)
+    );
+    let human = stdout_str(&out_human);
+    assert!(human.contains("htlc_sha256"), "{human}");
+    assert!(human.contains("0x03"), "{human}");
+    assert!(human.contains(&hex::encode(payment_hash)), "{human}");
+
+    let out_json = run_cli(&["ecash", "decode", &raw, "--json"], &[], None);
+    assert!(
+        out_json.status.success(),
+        "stderr={}",
+        stderr_str(&out_json)
+    );
+    let json_str = stdout_str(&out_json);
+    assert!(!json_str.contains(&raw), "must not leak raw token secret");
+    let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(v["has_lock_descriptor"], true);
+    assert_eq!(v["lock_descriptors"][0]["type"], "htlc_sha256");
+    assert_eq!(
+        v["lock_descriptors"][0]["htlc_digest"],
+        hex::encode(payment_hash)
+    );
+    assert_eq!(v["lock_descriptors"][0]["locktime"], 1_800_000_600);
+
+    // 2. Plain `ecash receive` rejects 0x03 HTLC token cleanly (even with --auto-join).
+    let out_recv = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            wallet_arg,
+            "receive",
+            &raw,
+            "--auto-join",
+        ],
+        &[],
+        None,
+    );
+    assert!(!out_recv.status.success());
+    let recv_err = stderr_str(&out_recv);
+    assert!(
+        recv_err.contains("HTLC-locked") && recv_err.contains("htlc_sha256"),
+        "expected HTLC receive guard error, got: {recv_err}"
+    );
+
+    // 3. `mints info` exposes `supported_lock_tags` in both human-readable and JSON output!
+    let mock = common::MockFedServer::start(CoreNetwork::Devnet, 0x83);
+    let join_out = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            wallet_arg,
+            "mints",
+            "join",
+            &mock.base_url,
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        join_out.status.success(),
+        "stderr={}",
+        stderr_str(&join_out)
+    );
+    let jv: serde_json::Value = serde_json::from_str(&stdout_str(&join_out)).unwrap();
+    assert_eq!(
+        jv["federation"]["supported_lock_tags"],
+        serde_json::json!([LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256])
+    );
+
+    let info_human = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            wallet_arg,
+            "mints",
+            "info",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        info_human.status.success(),
+        "stderr={}",
+        stderr_str(&info_human)
+    );
+    let info_txt = stdout_str(&info_human);
+    assert!(info_txt.contains("Supported locks:"), "{info_txt}");
+    assert!(info_txt.contains("htlc_sha256 (0x03)"), "{info_txt}");
+
+    let info_json = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            wallet_arg,
+            "mints",
+            "info",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        info_json.status.success(),
+        "stderr={}",
+        stderr_str(&info_json)
+    );
+    let iv: serde_json::Value = serde_json::from_str(&stdout_str(&info_json)).unwrap();
+    assert_eq!(
+        iv["supported_lock_tags"],
+        serde_json::json!([LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256])
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

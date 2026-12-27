@@ -17,10 +17,12 @@ use serde::Serialize;
 
 use scruple::crypto::{format_address_bech32m, parse_address_for_network};
 use scruple::ecash::{
-    decode_token_preview, parse_mint_urls, CustodyMode, EcashActivityKind, EcashError,
+    decode_token_preview, format_lock_descriptor_summary, format_lock_tag_name,
+    lock_descriptor_type_name, parse_mint_urls, CustodyMode, EcashActivityKind, EcashError,
     EcashSession, EcashSnapshot, FederationStatus, FederationSummary, LeaveSummary, MeltSpeed,
     MeltState, MintQuoteState, OutgoingTokenStatus, PendingDepositView, PendingWithdrawalView,
-    TokenPreview, DEFAULT_RESTORE_GAP_LIMIT, DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+    TokenPreview, DEFAULT_RESTORE_GAP_LIMIT, DEFAULT_SOFT_BALANCE_CAP_GRAINS, LOCK_TAG_HTLC,
+    LOCK_TAG_P2PK,
 };
 use scruple::params::{Network, ADDR_VERSION_SQISIGN_L1, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER};
 use scruple::rpc::{call_rpc, call_rpc_classified, ChainInfo, RpcCallError};
@@ -511,6 +513,7 @@ fn token_preview_json(preview: &TokenPreview) -> serde_json::Value {
         "note_count": preview.note_count,
         "total_amount_grains": preview.total_amount_grains,
         "has_lock_descriptor": preview.has_lock_descriptor,
+        "lock_descriptors": preview.lock_descriptors,
     })
 }
 
@@ -739,14 +742,16 @@ fn cmd_decode(raw_token: &str, as_json: bool) -> Result<(), String> {
         "  Format:       v{} / suite {}",
         preview.version, preview.suite_id
     );
-    println!(
-        "  Lock:         {}",
-        if preview.has_lock_descriptor {
-            "locked (descriptor present)"
-        } else {
-            "bearer (anyone with token can claim)"
-        }
-    );
+    if preview.has_lock_descriptor {
+        let summaries: Vec<String> = preview
+            .lock_descriptors
+            .iter()
+            .map(format_lock_descriptor_summary)
+            .collect();
+        println!("  Lock:         {}", summaries.join("; "));
+    } else {
+        println!("  Lock:         bearer (anyone with token can claim)");
+    }
     Ok(())
 }
 
@@ -1345,6 +1350,16 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                 fed.epoch_id,
                 format_utc_timestamp(fed.epoch_timestamp)
             );
+            let effective_tags: Vec<u8> = if fed.supported_lock_tags.is_empty() {
+                vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+            } else {
+                fed.supported_lock_tags.clone()
+            };
+            let lock_labels: Vec<String> = effective_tags
+                .into_iter()
+                .map(format_lock_tag_name)
+                .collect();
+            println!("  Supported locks:    {}", lock_labels.join(", "));
             Ok(())
         }
         MintAction::Select { mint } => {
@@ -1769,6 +1784,17 @@ fn cmd_send(
 fn cmd_receive(common: &EcashCommonArgs, raw_token: &str, auto_join: bool) -> Result<(), String> {
     let input = read_token_arg(raw_token)?;
     let preview = decode_token_preview(&input).map_err(format_ecash_error)?;
+    if preview.has_htlc_lock() {
+        let lock_summary = preview
+            .lock_descriptors
+            .iter()
+            .map(format_lock_descriptor_summary)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "HTLC-locked token ({lock_summary}) cannot be claimed via plain `receive`; use HTLC claim (with preimage) or refund (after locktime)"
+        ));
+    }
 
     let (_w, _p, mut session) = open_session(common, false)?;
     let snap = session.snapshot();
@@ -1970,9 +1996,22 @@ fn cmd_pending(
                 "-"
             };
             let lock_tag = if o.has_lock_descriptor {
-                " [locked]"
+                let lock_names: Vec<&'static str> = decode_token_preview(&o.token)
+                    .ok()
+                    .map(|p| {
+                        p.lock_descriptors
+                            .iter()
+                            .map(lock_descriptor_type_name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if lock_names.is_empty() {
+                    " [locked]".to_string()
+                } else {
+                    format!(" [locked: {}]", lock_names.join(","))
+                }
             } else {
-                ""
+                String::new()
             };
             println!(
                 "  {:<28} {:<20} {:<18} {:<10} {:<10} {}{}",

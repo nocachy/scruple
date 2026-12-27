@@ -1236,8 +1236,42 @@ impl ScrupleApp {
                                 }
                             }
 
+                            let is_htlc_locked = prev.has_htlc_lock();
+                            if is_htlc_locked {
+                                let lock_title = if prev.has_sha256_htlc_lock() {
+                                    "SHA-256 HTLC payment (0x03) — preimage required"
+                                } else {
+                                    "HTLC-locked payment (0x02) — preimage required"
+                                };
+                                egui::Frame::new()
+                                    .fill(p.tint(p.info))
+                                    .stroke(Stroke::new(1.0, p.tint_border(p.info)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.label(
+                                            RichText::new(lock_title)
+                                                .font(FontId::new(12.5, font_semibold()))
+                                                .color(p.info),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "This payment is hash-time-locked and cannot be accepted as a plain bearer payment. Claim it with the secret preimage or refund it after locktime expiry.",
+                                                )
+                                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                                .color(p.text_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+
                             let busy = self.ecash.busy_label.is_some();
                             let can_claim = !busy
+                                && !is_htlc_locked
                                 && (known_mint || (has_gateway_url && self.ecash.receive_auto_join));
                             let accept_label = if known_mint {
                                 format!("Accept {}", fmt_xsl_clean(prev.total_amount_grains))

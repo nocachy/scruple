@@ -2,10 +2,16 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use scruple_cash_core::{
-    CustodyMode, FederationStatus, MeltSpeed, MeltState, MintQuoteState, DEFAULT_RESTORE_GAP_LIMIT,
-    MAX_MEMO_LEN, MAX_SWAP_INPUTS,
+    compute_htlc_digest, compute_htlc_sha256_digest, CustodyMode, FederationStatus, HtlcLock,
+    HtlcSha256Lock, LockDescriptor, MeltSpeed, MeltState, MintQuoteState, P2pkLock,
+    DEFAULT_RESTORE_GAP_LIMIT, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, MAX_MEMO_LEN,
+    MAX_SWAP_INPUTS, PK_LEN,
 };
 pub use scruple_cash_wallet::DEFAULT_SOFT_BALANCE_CAP_GRAINS;
+
+fn default_supported_lock_tags() -> Vec<u8> {
+    vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+}
 
 use crate::params::Network;
 
@@ -161,6 +167,29 @@ pub struct FederationSummary {
     pub soft_balance_cap_grains: u64,
     pub is_default: bool,
     pub needs_consolidation: bool,
+    /// Supported conditional lock descriptor wire tags advertised by this federation
+    /// (defaults to `[LOCK_TAG_P2PK, LOCK_TAG_HTLC]` when older mints omit `supported_lock_tags`).
+    #[serde(default = "default_supported_lock_tags")]
+    pub supported_lock_tags: Vec<u8>,
+}
+
+impl FederationSummary {
+    /// Return whether this federation advertises support for conditional lock descriptor `tag`.
+    ///
+    /// Empty `supported_lock_tags` implicitly supports only [`LOCK_TAG_P2PK`] (`0x01`) and
+    /// [`LOCK_TAG_HTLC`] (`0x02`).
+    pub fn supports_lock_tag(&self, tag: u8) -> bool {
+        if self.supported_lock_tags.is_empty() {
+            tag == LOCK_TAG_P2PK || tag == LOCK_TAG_HTLC
+        } else {
+            self.supported_lock_tags.contains(&tag)
+        }
+    }
+
+    /// Return whether this federation advertises Lightning-compatible SHA-256 HTLC support (`0x03`).
+    pub fn supports_sha256_htlc(&self) -> bool {
+        self.supports_lock_tag(LOCK_TAG_HTLC_SHA256)
+    }
 }
 
 /// Summary view of a tracked eCash note (zero secret material).
@@ -349,8 +378,28 @@ pub struct TokenPreview {
     pub total_amount_grains: u64,
     #[zeroize(skip)]
     pub has_lock_descriptor: bool,
+    /// Decoded conditional lock descriptors present on notes in this token (empty for bearer tokens).
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_descriptors: Vec<LockDescriptor>,
     /// Sensitive normalized `scashA...` bearer token string (zeroized on drop, redacted in `Debug`).
     pub normalized_token: String,
+}
+
+impl TokenPreview {
+    /// Return `true` if any note in this token is locked with a BLAKE3 (`0x02`) or SHA-256 (`0x03`) HTLC.
+    pub fn has_htlc_lock(&self) -> bool {
+        self.lock_descriptors
+            .iter()
+            .any(|d| matches!(d, LockDescriptor::Htlc(_) | LockDescriptor::HtlcSha256(_)))
+    }
+
+    /// Return `true` if any note in this token is locked with a Lightning-compatible SHA-256 HTLC (`0x03`).
+    pub fn has_sha256_htlc_lock(&self) -> bool {
+        self.lock_descriptors
+            .iter()
+            .any(|d| matches!(d, LockDescriptor::HtlcSha256(_)))
+    }
 }
 
 impl std::fmt::Debug for TokenPreview {
@@ -364,6 +413,7 @@ impl std::fmt::Debug for TokenPreview {
             .field("note_count", &self.note_count)
             .field("total_amount_grains", &self.total_amount_grains)
             .field("has_lock_descriptor", &self.has_lock_descriptor)
+            .field("lock_descriptors", &self.lock_descriptors)
             .field("normalized_token", &"[REDACTED]")
             .finish()
     }

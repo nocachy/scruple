@@ -2295,6 +2295,11 @@ mod tests {
                 soft_balance_cap_grains: 10_000_000_000,
                 is_default: true,
                 needs_consolidation: false,
+                supported_lock_tags: vec![
+                    scruple::ecash::LOCK_TAG_P2PK,
+                    scruple::ecash::LOCK_TAG_HTLC,
+                    scruple::ecash::LOCK_TAG_HTLC_SHA256,
+                ],
             }],
             notes: vec![],
             pending_deposits: vec![PendingDepositView {
