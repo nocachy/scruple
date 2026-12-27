@@ -14,7 +14,8 @@ const TOKEN_URI_PREFIXES: &[&str] = &[
     "scash:",
 ];
 
-fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+/// Strip `prefix` from `input` case-insensitively (ASCII), returning the remainder.
+pub fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     let head = input.get(..prefix.len())?;
     if head.eq_ignore_ascii_case(prefix) {
         input.get(prefix.len()..)

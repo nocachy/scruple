@@ -6,6 +6,7 @@
 //! and zero cypherpunk jargon.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Margin, Pos2,
@@ -23,27 +24,35 @@ use scruple::ecash::{
     DEFAULT_RESTORE_GAP_LIMIT, DEFAULT_SOFT_BALANCE_CAP_GRAINS, MAX_MEMO_LEN,
 };
 use scruple::params::{
-    Network, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE,
-    TICKER,
+    Network, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MIN_RELAY_FEE_PER_BYTE, TICKER,
 };
 use scruple::types::{OutPoint, Transaction, Utxo};
 use scruple::wallet::{TxBuildPreview, TxDirection};
 
 use crate::ecash::{
     is_deposit_active, is_withdrawal_active, normalize_deposit_address, ActivityPocketFilter,
-    EcashCommand, EcashModal, TransferDirection, WithdrawDestMode,
+    EcashCommand, EcashModal, MoneyPocket, TransferDirection, WithdrawDestMode,
 };
 use crate::explorer;
 use crate::icons::{paint_icon, Icon};
+use crate::qr_uri::{
+    classify_non_ecash_qr, format_chain_payment_uri, maybe_extract_chain_uri_input,
+    parse_chain_payment_qr, parse_ecash_request_qr, parse_mint_urls_qr, NonEcashQrHint,
+    ParsedEcashRequest,
+};
 use crate::snapshot::{ChainTxHistoryRow, HistoryKind, UiSnapshot};
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
-    action_button, card, card_eyebrow, compact_card, explorer_link, explorer_link_wrap, hairline,
-    icon_button, inset_well, pill_badge, progress_bar, qr_card, segmented_control, show_modal,
-    small_pill_button, toolbar_row, ButtonTone,
+    action_button, adaptive_qr_card, card, card_eyebrow, compact_card, explorer_link,
+    explorer_link_wrap, hairline, icon_button, inset_well, pill_badge, progress_bar,
+    qr_card_clickable, segmented_control, show_modal, small_pill_button, toolbar_row, ButtonTone,
+    ADAPTIVE_QR_ANIMATED_OPT_IN_CHARS,
 };
-use crate::webcam_qr::is_webcam_supported;
-use crate::{fmt_fee_plain, fmt_time, fmt_xsl_clean, parse_scruples, short, ScrupleApp, Tab};
+use crate::webcam_qr::{is_webcam_supported, render_inline_webcam_scanner};
+use crate::{
+    fmt_fee_plain, fmt_time, fmt_xsl_clean, format_xsl_plain, parse_scruples, short, Dialog,
+    ScrupleApp, Tab,
+};
 
 const CENTERED_CARD_MAX_W: f32 = 520.0;
 
@@ -67,18 +76,6 @@ fn custody_quorum_label(fed: &FederationSummary) -> String {
         CustodyMode::FederatedXsl2Tiered => {
             format!("{} of {} guardians", fed.threshold, fed.guardians_total)
         }
-    }
-}
-
-fn format_xsl_plain(grains: u64) -> String {
-    let whole = grains / GRAINS_PER_SCRUPLE;
-    let frac = grains % GRAINS_PER_SCRUPLE;
-    if frac == 0 {
-        whole.to_string()
-    } else {
-        format!("{whole}.{frac:08}")
-            .trim_end_matches('0')
-            .to_string()
     }
 }
 
@@ -556,9 +553,66 @@ impl ScrupleApp {
 
     // ------------------------------------------------------------ Send (Spending)
 
+    /// Pre-fill Send → Spending from a scanned `scruple-ecash:` payment request QR.
+    pub(crate) fn apply_ecash_payment_request(&mut self, req: &ParsedEcashRequest) {
+        self.ecash.send_amount = format_xsl_plain(req.amount_grains);
+        self.ecash.send_memo = req.memo.clone().unwrap_or_default();
+        let exact_id = self.ecash.snapshot.as_ref().and_then(|s| {
+            s.federations
+                .iter()
+                .find(|f| f.federation_id.eq_ignore_ascii_case(&req.fed_id))
+                .map(|f| f.federation_id.clone())
+        });
+        if let Some(exact_id) = exact_id {
+            self.ecash.send_fed_id = Some(exact_id);
+            self.ecash.send_unjoined_request = None;
+            self.set_ok(format!(
+                "Scanned payment request ({}) ✓",
+                fmt_xsl_clean(req.amount_grains)
+            ));
+        } else {
+            self.ecash.send_fed_id = None;
+            self.ecash.send_unjoined_request = Some(req.clone());
+            if let Some(url) = &req.mint_url {
+                self.set_err(format!(
+                    "Requested mint ({}) isn't joined yet — sending paused until you add it or clear the request.",
+                    clean_host_label(url),
+                ));
+            } else {
+                self.set_err(format!(
+                    "Requested mint ({}) isn't joined yet — sending paused until you add it in Mints or clear the request.",
+                    short(&req.fed_id, 8),
+                ));
+            }
+        }
+    }
+
     /// Strict 3-state Send Spending view: Compose -> Working -> Payment Ready.
     /// Never shows Compose and Ready together; never shows Receive here.
     pub(crate) fn render_send_spending(&mut self, ui: &mut Ui, p: &Palette) {
+        // Poll optional payment-request QR scanner while on Compose
+        if !self.ecash.send_in_flight && self.ecash.last_sent_token.is_none() {
+            if let Some(raw_qr) = self.ecash.send_req_scanner.poll_payload(true) {
+                if let Some(req) = parse_ecash_request_qr(&raw_qr) {
+                    self.ecash.send_req_scanner.stop();
+                    self.apply_ecash_payment_request(&req);
+                } else if decode_token_preview(&raw_qr).is_ok() {
+                    self.ecash.send_req_scanner.notice = Some(
+                        "That's an eCash payment to receive — switch to Receive → Spending to claim it."
+                            .into(),
+                    );
+                } else if parse_chain_payment_qr(&raw_qr, self.network).is_ok() {
+                    self.ecash.send_req_scanner.notice = Some(
+                        "That's an on-chain Saving address — switch to Send → Saving to pay it."
+                            .into(),
+                    );
+                } else {
+                    self.ecash.send_req_scanner.notice =
+                        Some("Expected an eCash payment request QR (scruple-ecash:…).".into());
+                }
+            }
+        }
+
         egui::ScrollArea::vertical()
             .id_salt("send_spending_scroll")
             .auto_shrink([false; 2])
@@ -618,6 +672,7 @@ impl ScrupleApp {
 
                     // STATE C — Payment Ready (completely replaces Compose)
                     if let Some(sent) = self.ecash.last_sent_token.clone() {
+                        let mut open_large_qr = false;
                         card(ui, p, |ui| {
                             ui.spacing_mut().item_spacing.y = 14.0;
                             ui.vertical_centered(|ui| {
@@ -639,8 +694,40 @@ impl ScrupleApp {
                                     );
                                 }
                                 ui.add_space(10.0);
-                                let qr_px = (ui.available_width() - 48.0).clamp(160.0, 210.0);
-                                qr_card(ui, p, &sent.token, qr_px);
+                                let qr_px = (ui.available_width() - 48.0).clamp(180.0, 240.0);
+                                let qr_res = adaptive_qr_card(
+                                    ui,
+                                    p,
+                                    &sent.token,
+                                    qr_px,
+                                    self.ecash.send_qr_animated,
+                                    Some("Click to enlarge QR code"),
+                                );
+                                if qr_res.clicked {
+                                    open_large_qr = true;
+                                }
+                                ui.add_space(4.0);
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    "Enlarge QR",
+                                    Some(Icon::Qr),
+                                    Some(p.accent),
+                                )
+                                .clicked()
+                                {
+                                    open_large_qr = true;
+                                }
+                                if sent.token.len() > ADAPTIVE_QR_ANIMATED_OPT_IN_CHARS
+                                    && sent.token.len()
+                                        <= scruple::multisig_qr::MAX_SINGLE_QR_CHARS
+                                {
+                                    ui.add_space(4.0);
+                                    ui.checkbox(
+                                        &mut self.ecash.send_qr_animated,
+                                        "Animated QR mode (larger modules for desktop webcams)",
+                                    );
+                                }
                             });
 
                             inset_well(ui, p, |ui| {
@@ -743,6 +830,7 @@ impl ScrupleApp {
                             if clicked_done {
                                 self.ecash.last_sent_token = None;
                                 self.ecash.send_show_code = false;
+                                self.ecash.send_qr_animated = false;
                             } else if clicked_cancel {
                                 self.ecash.send_in_flight = true;
                                 self.ecash.send_reclaiming = true;
@@ -754,82 +842,320 @@ impl ScrupleApp {
                                 );
                             }
                         });
+                        if open_large_qr {
+                            self.dialog = Some(Dialog::EcashTokenQr {
+                                amount_grains: sent.amount_grains,
+                                memo: sent.memo.clone(),
+                                token: Zeroizing::new(sent.token.clone()),
+                                animated_mode: self.ecash.send_qr_animated,
+                            });
+                        }
                         return;
                     }
 
                     // STATE A — Compose
+                    // Auto-resolve any pending unjoined payment request once that federation is joined.
+                    if let Some(req) = self.ecash.send_unjoined_request.clone() {
+                        if let Some(matched) = feds
+                            .iter()
+                            .find(|f| f.federation_id.eq_ignore_ascii_case(&req.fed_id))
+                        {
+                            self.ecash.send_fed_id = Some(matched.federation_id.clone());
+                            self.ecash.send_unjoined_request = None;
+                        }
+                    }
+                    let unjoined_req = self.ecash.send_unjoined_request.clone();
+
                     if feds.is_empty() {
+                        if let Some(req) = unjoined_req {
+                            let mut open_join_url: Option<String> = None;
+                            let mut clear_req = false;
+                            card(ui, p, |ui| {
+                                ui.spacing_mut().item_spacing.y = 10.0;
+                                ui.label(
+                                    RichText::new("Requested mint not joined — sending blocked")
+                                        .font(FontId::new(13.5, font_semibold()))
+                                        .color(p.warning),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Scanned request for {} on federation {}. Join that mint first to pay this request.",
+                                            fmt_xsl_clean(req.amount_grains),
+                                            short(&req.fed_id, 12)
+                                        ))
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                                if let Some(url) = &req.mint_url {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(url)
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(p.text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    if let Some(url) = &req.mint_url {
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Add Requested Mint",
+                                            Some(Icon::Bank),
+                                            Some(p.accent),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_join_url = Some(url.clone());
+                                        }
+                                    }
+                                    if small_pill_button(
+                                        ui,
+                                        p,
+                                        "Clear Request",
+                                        Some(Icon::Close),
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        clear_req = true;
+                                    }
+                                });
+                            });
+                            if let Some(url) = open_join_url {
+                                self.open_join_mint_modal_with_urls(url);
+                            } else if clear_req {
+                                self.ecash.send_unjoined_request = None;
+                                self.ecash.send_amount.clear();
+                                self.ecash.send_memo.clear();
+                            }
+                        }
                         self.render_no_mint_card(ui, p);
                         return;
                     }
 
-                    let selected_id = self
-                        .ecash
-                        .send_fed_id
-                        .clone()
-                        .filter(|id| feds.iter().any(|f| &f.federation_id == id))
-                        .unwrap_or_else(|| feds[0].federation_id.clone());
-                    self.ecash.send_fed_id = Some(selected_id.clone());
-                    let fed = feds
-                        .iter()
-                        .find(|f| f.federation_id == selected_id)
-                        .unwrap_or(&feds[0]);
+                    let (selected_id, fed): (Option<String>, Option<&FederationSummary>) =
+                        if unjoined_req.is_some() {
+                            // Never silently fall back to an unrelated mint while an unjoined request is active.
+                            self.ecash.send_fed_id = None;
+                            (None, None)
+                        } else {
+                            let id = self
+                                .ecash
+                                .send_fed_id
+                                .clone()
+                                .filter(|id| feds.iter().any(|f| &f.federation_id == id))
+                                .unwrap_or_else(|| feds[0].federation_id.clone());
+                            self.ecash.send_fed_id = Some(id.clone());
+                            let found = feds.iter().find(|f| f.federation_id == id);
+                            (Some(id), found)
+                        };
 
-                    let max_quote = self
-                        .ecash
-                        .max_quotes
-                        .get(&fed.federation_id)
+                    let max_quote = fed
+                        .and_then(|f| self.ecash.max_quotes.get(&f.federation_id))
                         .map(|q| q.send);
-                    let max_send_now = max_quote.map(|q| q.max_grains).unwrap_or_else(|| {
-                        fed.available_grains.saturating_sub(fed.swap_fee_grains)
-                    });
+                    let max_send_now = fed
+                        .map(|f| {
+                            max_quote.map(|q| q.max_grains).unwrap_or_else(|| {
+                                f.available_grains.saturating_sub(f.swap_fee_grains)
+                            })
+                        })
+                        .unwrap_or(0);
                     let best_max = max_quote
                         .map(|q| q.max_after_consolidation_grains.max(q.max_grains))
                         .unwrap_or(max_send_now);
 
+                    let mut toggle_send_req_cam = false;
+                    let mut open_join_mint_url: Option<String> = None;
+                    let mut open_mints_tab = false;
+                    let mut clear_unjoined_req = false;
                     card(ui, p, |ui| {
                         ui.spacing_mut().item_spacing.y = 14.0;
 
-                        // Mint picker ONLY when more than one mint is joined
-                        if feds.len() > 1 {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                card_eyebrow(ui, p, "From Mint");
-                                egui::ComboBox::from_id_salt("send_spending_mint_picker")
-                                    .selected_text(format!(
-                                        "{} ({})",
-                                        fed.display_name,
-                                        fmt_xsl_clean(fed.available_grains)
-                                    ))
-                                    .width(ui.available_width())
-                                    .show_ui(ui, |ui| {
-                                        for f in &feds {
-                                            let lbl = format!(
-                                                "{} · {}",
-                                                f.display_name,
-                                                fmt_xsl_clean(f.available_grains)
-                                            );
-                                            if ui
-                                                .selectable_label(
-                                                    f.federation_id == selected_id,
-                                                    lbl,
-                                                )
-                                                .clicked()
+                        if is_webcam_supported() {
+                            toolbar_row(
+                                ui,
+                                24.0,
+                                145.0,
+                                |ui| {
+                                    card_eyebrow(ui, p, "Instant eCash Payment");
+                                },
+                                |ui| {
+                                    let cam_on = self.ecash.send_req_scanner.is_active();
+                                    if small_pill_button(
+                                        ui,
+                                        p,
+                                        if cam_on {
+                                            "Stop Camera"
+                                        } else {
+                                            "Scan Request QR"
+                                        },
+                                        Some(Icon::Qr),
+                                        Some(if cam_on { p.danger } else { p.accent }),
+                                    )
+                                    .on_hover_text(
+                                        "Scan a scruple-ecash: payment request QR to pre-fill mint, amount, and note",
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_send_req_cam = true;
+                                    }
+                                },
+                            );
+                            if self.ecash.send_req_scanner.is_visible() {
+                                render_inline_webcam_scanner(
+                                    ui,
+                                    p,
+                                    &mut self.ecash.send_req_scanner,
+                                    "ecash_send_req_qr",
+                                    "Hold a ScruplePay eCash payment request QR (scruple-ecash:…) 6–12 inches from the camera.",
+                                );
+                            }
+                        }
+
+                        if let Some(req) = &unjoined_req {
+                            egui::Frame::new()
+                                .fill(p.tint(p.warning))
+                                .stroke(Stroke::new(1.0, p.tint_border(p.warning)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.label(
+                                        RichText::new(
+                                            "Requested mint not joined — sending blocked",
+                                        )
+                                        .font(FontId::new(12.5, font_semibold()))
+                                        .color(p.warning),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "This payment request requires federation {}, which isn't joined yet. Sending from another mint is blocked until you join it or clear the request.",
+                                                short(&req.fed_id, 12)
+                                            ))
+                                            .font(FontId::new(12.0, FontFamily::Proportional))
+                                            .color(p.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(url) = &req.mint_url {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(url)
+                                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                                    .color(p.text_primary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                        if let Some(url) = &req.mint_url {
+                                            if small_pill_button(
+                                                ui,
+                                                p,
+                                                "Add Requested Mint",
+                                                Some(Icon::Bank),
+                                                Some(p.accent),
+                                            )
+                                            .clicked()
                                             {
-                                                self.ecash.send_fed_id =
-                                                    Some(f.federation_id.clone());
+                                                open_join_mint_url = Some(url.clone());
                                             }
+                                        } else if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Open Mints",
+                                            Some(Icon::Bank),
+                                            Some(p.accent),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_mints_tab = true;
+                                        }
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Clear Request",
+                                            Some(Icon::Close),
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            clear_unjoined_req = true;
                                         }
                                     });
+                                });
+                        }
+
+                        // Mint picker / active mint indicator
+                        if let Some(req) = &unjoined_req {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                card_eyebrow(ui, p, "From Mint");
+                                let label = match &req.mint_url {
+                                    Some(url) => {
+                                        format!("Not joined · {}", clean_host_label(url))
+                                    }
+                                    None => format!("Not joined · {}", short(&req.fed_id, 10)),
+                                };
+                                ui.label(
+                                    RichText::new(label)
+                                        .font(FontId::new(13.0, font_semibold()))
+                                        .color(p.warning),
+                                );
                             });
+                        } else if feds.len() > 1 {
+                            if let (Some(sel_id), Some(active_fed)) = (&selected_id, fed) {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    card_eyebrow(ui, p, "From Mint");
+                                    egui::ComboBox::from_id_salt("send_spending_mint_picker")
+                                        .selected_text(format!(
+                                            "{} ({})",
+                                            active_fed.display_name,
+                                            fmt_xsl_clean(active_fed.available_grains)
+                                        ))
+                                        .width(ui.available_width())
+                                        .show_ui(ui, |ui| {
+                                            for f in &feds {
+                                                let lbl = format!(
+                                                    "{} · {}",
+                                                    f.display_name,
+                                                    fmt_xsl_clean(f.available_grains)
+                                                );
+                                                if ui
+                                                    .selectable_label(
+                                                        &f.federation_id == sel_id,
+                                                        lbl,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.ecash.send_fed_id =
+                                                        Some(f.federation_id.clone());
+                                                }
+                                            }
+                                        });
+                                });
+                            }
                         }
 
                         // Amount field + inline Max button
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
                             card_eyebrow(ui, p, "Amount");
-                            let max_btn_w = 56.0_f32;
-                            let input_w = (ui.available_width() - max_btn_w - 8.0).max(120.0);
+                            let max_btn_w = if fed.is_some() { 56.0_f32 } else { 0.0_f32 };
+                            let input_w = (ui.available_width()
+                                - max_btn_w
+                                - if fed.is_some() { 8.0 } else { 0.0 })
+                            .max(120.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(ui.available_width(), 44.0),
                                 Layout::left_to_right(Align::Center),
@@ -842,26 +1168,35 @@ impl ScrupleApp {
                                             .margin(Margin::symmetric(12, 10))
                                             .hint_text("0.00 XSL"),
                                     );
-                                    if small_pill_button(ui, p, "Max", None, Some(p.accent))
-                                        .on_hover_text(format!(
-                                            "Send all available ({})",
-                                            fmt_xsl_clean(best_max)
-                                        ))
-                                        .clicked()
+                                    if fed.is_some()
+                                        && small_pill_button(ui, p, "Max", None, Some(p.accent))
+                                            .on_hover_text(format!(
+                                                "Send all available ({})",
+                                                fmt_xsl_clean(best_max)
+                                            ))
+                                            .clicked()
                                         && best_max > 0
                                     {
                                         self.ecash.send_amount = format_xsl_plain(best_max);
                                     }
                                 },
                             );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Available: {}",
-                                    fmt_xsl_clean(fed.available_grains)
-                                ))
-                                .font(FontId::new(12.0, FontFamily::Proportional))
-                                .color(p.text_muted),
-                            );
+                            if let Some(active_fed) = fed {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Available: {}",
+                                        fmt_xsl_clean(active_fed.available_grains)
+                                    ))
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Join the requested mint first to pay this request.")
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_muted),
+                                );
+                            }
                         });
 
                         // Optional Note field
@@ -889,11 +1224,15 @@ impl ScrupleApp {
                                 0
                             }
                             Some(Ok(g)) => {
-                                if g.saturating_add(fed.swap_fee_grains) > fed.available_grains {
-                                    validation_err = Some(format!(
-                                        "Not enough in Spending (available: {}).",
-                                        fmt_xsl_clean(fed.available_grains)
-                                    ));
+                                if let Some(active_fed) = fed {
+                                    if g.saturating_add(active_fed.swap_fee_grains)
+                                        > active_fed.available_grains
+                                    {
+                                        validation_err = Some(format!(
+                                            "Not enough in Spending (available: {}).",
+                                            fmt_xsl_clean(active_fed.available_grains)
+                                        ));
+                                    }
                                 }
                                 *g
                             }
@@ -909,11 +1248,13 @@ impl ScrupleApp {
                         }
 
                         // Quiet 1-line muted fee text (no inset box, no grains)
-                        ui.label(
-                            RichText::new(fmt_fee_plain(fed.swap_fee_grains))
-                                .font(FontId::new(12.0, FontFamily::Proportional))
-                                .color(p.text_muted),
-                        );
+                        if let Some(active_fed) = fed {
+                            ui.label(
+                                RichText::new(fmt_fee_plain(active_fed.swap_fee_grains))
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                            );
+                        }
 
                         if let Some(err) = &validation_err {
                             ui.label(
@@ -924,7 +1265,11 @@ impl ScrupleApp {
                         }
 
                         let busy = self.ecash.busy_label.is_some();
-                        let can_send = !busy && amt_grains > 0 && validation_err.is_none();
+                        let can_send = !busy
+                            && fed.is_some()
+                            && unjoined_req.is_none()
+                            && amt_grains > 0
+                            && validation_err.is_none();
                         if action_button(
                             ui,
                             p,
@@ -936,23 +1281,25 @@ impl ScrupleApp {
                         )
                         .clicked()
                         {
-                            let memo = self.ecash.send_memo.trim().to_string();
-                            self.ecash.send_in_flight = true;
-                            self.ecash.send_reclaiming = false;
-                            self.ecash.send_command(
-                                EcashCommand::SendToken {
-                                    fed_id: fed.federation_id.clone(),
-                                    amount_grains: amt_grains,
-                                    memo: if memo.is_empty() { None } else { Some(memo) },
-                                },
-                                Some("Preparing payment…"),
-                            );
+                            if let Some(active_fed) = fed {
+                                let memo = self.ecash.send_memo.trim().to_string();
+                                self.ecash.send_in_flight = true;
+                                self.ecash.send_reclaiming = false;
+                                self.ecash.send_command(
+                                    EcashCommand::SendToken {
+                                        fed_id: active_fed.federation_id.clone(),
+                                        amount_grains: amt_grains,
+                                        memo: if memo.is_empty() { None } else { Some(memo) },
+                                    },
+                                    Some("Preparing payment…"),
+                                );
+                            }
                         }
 
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Created payments are saved in your Outbox until claimed so you can re-copy or reclaim them anytime.",
+                                    "Created payments show a scannable QR code and are saved in your Outbox until claimed so you can re-share or reclaim them anytime.",
                                 )
                                 .font(FontId::new(11.5, FontFamily::Proportional))
                                 .color(p.text_muted),
@@ -960,6 +1307,25 @@ impl ScrupleApp {
                             .wrap(),
                         );
                     });
+
+                    if let Some(url) = open_join_mint_url {
+                        self.open_join_mint_modal_with_urls(url);
+                    } else if open_mints_tab {
+                        self.tab = Tab::Mints;
+                    } else if clear_unjoined_req {
+                        self.ecash.send_unjoined_request = None;
+                        self.ecash.send_amount.clear();
+                        self.ecash.send_memo.clear();
+                    }
+
+                    if toggle_send_req_cam {
+                        if self.ecash.send_req_scanner.is_active() {
+                            self.ecash.send_req_scanner.stop();
+                        } else {
+                            self.stop_all_webcams();
+                            self.ecash.send_req_scanner.start(Some(ui.ctx().clone()));
+                        }
+                    }
 
                     let unclaimed_cnt = self.ecash.unclaimed_outgoing_count();
                     if unclaimed_cnt > 0 {
@@ -993,38 +1359,53 @@ impl ScrupleApp {
 
     // ------------------------------------------------------------ Receive (Spending)
 
+    /// Handle a QR payload scanned while on Receive → Spending (accepts single or animated chunked
+    /// `scashA...` bearer tokens and surfaces helpful cross-type guidance for other Scruple QRs).
+    pub(crate) fn apply_receive_ecash_qr(&mut self, qr_text: &str) -> bool {
+        let trimmed = qr_text.trim();
+        if decode_token_preview(trimmed).is_ok() {
+            self.ecash.receive_input = trimmed.to_string();
+            self.ecash.receive_auto_join = false;
+            self.ecash.receive_scanned_wrong_type = None;
+            self.ecash.receive_scanner.stop();
+            self.set_ok("Scanned eCash payment ✓");
+            true
+        } else {
+            let hint = classify_non_ecash_qr(trimmed, self.network);
+            self.ecash.receive_scanner.notice = Some(hint.user_message());
+            self.ecash.receive_scanned_wrong_type = Some(hint);
+            false
+        }
+    }
+
     /// Strict 4-state Receive Spending view:
     /// Paste/Scan -> Preview & Confirm -> Working -> Received.
     pub(crate) fn render_receive_spending(&mut self, ui: &mut Ui, p: &Palette) {
-        // Fulfill one-click Paste button via egui::Event::Paste
-        if self.ecash.awaiting_paste {
-            let pasted = ui.input(|i| {
-                i.events.iter().find_map(|e| {
-                    if let egui::Event::Paste(text) = e {
-                        Some(text.clone())
-                    } else {
-                        None
-                    }
-                })
-            });
-            if let Some(text) = pasted {
-                self.ecash.receive_input = text.trim().to_string();
-                self.ecash.receive_auto_join = false;
-                self.ecash.awaiting_paste = false;
+        // Fulfill one-click Paste button via egui::Event::Paste (bounded timeout so empty clipboard never lingers)
+        if let Some(ts) = self.ecash.awaiting_paste {
+            if ts.elapsed() > Duration::from_secs(1) {
+                self.ecash.awaiting_paste = None;
+            } else {
+                let pasted = ui.input(|i| {
+                    i.events.iter().find_map(|e| {
+                        if let egui::Event::Paste(text) = e {
+                            Some(text.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(text) = pasted {
+                    self.ecash.receive_input = text.trim().to_string();
+                    self.ecash.receive_auto_join = false;
+                    self.ecash.awaiting_paste = None;
+                }
             }
         }
 
-        // Poll active webcam QR scanner for incoming payments
-        if let Some(scanner) = &self.ecash.webcam_scanner {
-            if let Some(qr_text) = scanner.take_detected_qr() {
-                self.ecash.receive_input = qr_text.trim().to_string();
-                self.ecash.receive_auto_join = false;
-                if decode_token_preview(&self.ecash.receive_input).is_ok() {
-                    self.ecash.stop_webcam();
-                }
-            } else if let Some(err) = scanner.last_error() {
-                self.ecash.webcam_error = Some(err);
-            }
+        // Poll active webcam QR scanner for incoming eCash payments (supports both static and animated chunked QRs)
+        if let Some(qr_text) = self.ecash.receive_scanner.poll_payload(true) {
+            self.apply_receive_ecash_qr(&qr_text);
         }
 
         egui::ScrollArea::vertical()
@@ -1377,6 +1758,10 @@ impl ScrupleApp {
                             );
                         }
 
+                        let mut toggle_recv_cam = false;
+                        let mut jump_send_chain: Option<crate::qr_uri::ParsedChainQr> = None;
+                        let mut jump_send_ecash: Option<ParsedEcashRequest> = None;
+
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                             if action_button(
@@ -1390,12 +1775,12 @@ impl ScrupleApp {
                             )
                             .clicked()
                             {
-                                self.ecash.awaiting_paste = true;
+                                self.ecash.awaiting_paste = Some(Instant::now());
                                 ui.ctx()
                                     .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                             }
                             if is_webcam_supported() {
-                                let cam_on = self.ecash.webcam_scanner.is_some();
+                                let cam_on = self.ecash.receive_scanner.is_active();
                                 if action_button(
                                     ui,
                                     p,
@@ -1404,106 +1789,89 @@ impl ScrupleApp {
                                     if cam_on {
                                         ButtonTone::Danger
                                     } else {
-                                        ButtonTone::Secondary
+                                        ButtonTone::Primary
                                     },
                                     true,
                                     false,
                                 )
+                                .on_hover_text(
+                                    "Scan an eCash payment QR code (supports both static and animated QR codes)",
+                                )
                                 .clicked()
                                 {
-                                    if cam_on {
-                                        self.ecash.stop_webcam();
-                                    } else {
-                                        self.ecash.start_webcam(Some(ui.ctx().clone()));
-                                    }
+                                    toggle_recv_cam = true;
                                 }
                             }
                         });
 
-                        if self.ecash.webcam_scanner.is_some() || self.ecash.webcam_error.is_some()
-                        {
-                            self.render_ecash_webcam_box(ui, p);
+                        if self.ecash.receive_scanner.is_visible() {
+                            render_inline_webcam_scanner(
+                                ui,
+                                p,
+                                &mut self.ecash.receive_scanner,
+                                "ecash_receive_qr",
+                                "Hold the sender's eCash payment QR 6–12 inches from the camera (supports animated multi-frame QRs). Closes automatically once scanned.",
+                            );
+                            if let Some(hint) = self.ecash.receive_scanned_wrong_type.clone() {
+                                match hint {
+                                    NonEcashQrHint::ChainAddress(parsed)
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Switch to Send → Saving",
+                                            Some(Icon::Send),
+                                            Some(p.info),
+                                        )
+                                        .clicked() =>
+                                    {
+                                        jump_send_chain = Some(parsed);
+                                    }
+                                    NonEcashQrHint::EcashRequest(req)
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Switch to Send → Spending",
+                                            Some(Icon::Bolt),
+                                            Some(p.accent),
+                                        )
+                                        .clicked() =>
+                                    {
+                                        jump_send_ecash = Some(req);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+
+                        if toggle_recv_cam {
+                            if self.ecash.receive_scanner.is_active() {
+                                self.ecash.receive_scanner.stop();
+                                self.ecash.receive_scanned_wrong_type = None;
+                            } else {
+                                self.stop_all_webcams();
+                                self.ecash.receive_scanner.start(Some(ui.ctx().clone()));
+                            }
+                        }
+                        if let Some(parsed) = jump_send_chain {
+                            self.stop_all_webcams();
+                            self.view.send_to = parsed.address;
+                            if let Some(amt) = parsed.amount_input {
+                                self.view.send_amount = amt;
+                                self.view.send_max = false;
+                            }
+                            self.ecash.send_pocket = MoneyPocket::Saving;
+                            self.tab = Tab::Send;
+                        } else if let Some(req) = jump_send_ecash {
+                            self.stop_all_webcams();
+                            self.apply_ecash_payment_request(&req);
+                            self.ecash.send_pocket = MoneyPocket::Spending;
+                            self.tab = Tab::Send;
                         }
                     });
                 });
 
                 ui.add_space(16.0);
             });
-    }
-
-    fn render_ecash_webcam_box(&mut self, ui: &mut Ui, p: &Palette) {
-        let mut switched_cam = false;
-        let mut do_refresh = false;
-        inset_well(ui, p, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            if self.ecash.cameras.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    let cur = self
-                        .ecash
-                        .selected_camera_idx
-                        .min(self.ecash.cameras.len() - 1);
-                    let lbl = self.ecash.cameras[cur].label.clone();
-                    egui::ComboBox::from_id_salt("ecash_cam_picker")
-                        .selected_text(lbl)
-                        .show_ui(ui, |ui| {
-                            for (i, cam) in self.ecash.cameras.iter().enumerate() {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.ecash.selected_camera_idx,
-                                        i,
-                                        &cam.label,
-                                    )
-                                    .changed()
-                                {
-                                    switched_cam = true;
-                                }
-                            }
-                        });
-                    if small_pill_button(ui, p, "Refresh", Some(Icon::Refresh), None).clicked() {
-                        do_refresh = true;
-                    }
-                });
-            }
-            if let Some(err) = &self.ecash.webcam_error {
-                ui.label(
-                    RichText::new(err)
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(p.danger),
-                );
-            }
-            if let Some(scanner) = self.ecash.webcam_scanner.as_mut() {
-                if let Some(tex) = scanner.poll_preview(ui.ctx()) {
-                    let ts = tex.resolution_vec2();
-                    let dw = ui.available_width().clamp(200.0, 420.0);
-                    let dh = if ts.x > 0.0 {
-                        (dw * (ts.y / ts.x)).clamp(150.0, 280.0)
-                    } else {
-                        220.0
-                    };
-                    ui.vertical_centered(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(dw, dh), Sense::hover());
-                        ui.painter().image(
-                            tex.id(),
-                            rect,
-                            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(8),
-                            Stroke::new(1.5, p.accent),
-                            egui::StrokeKind::Inside,
-                        );
-                    });
-                }
-            }
-        });
-        if do_refresh {
-            self.ecash.refresh_cameras();
-        }
-        if switched_cam && self.ecash.webcam_scanner.is_some() {
-            self.ecash.start_webcam(Some(ui.ctx().clone()));
-        }
     }
 
     // ------------------------------------------------------------ Tab::Transfer (Move Money)
@@ -2031,6 +2399,85 @@ impl ScrupleApp {
                     let mut custom_addr: Option<String> = None;
                     let dest_ready: bool;
 
+                    // Handle Paste & Scan QR for custom withdrawal destination address
+                    if self.ecash.withdraw_options_open
+                        && self.ecash.withdraw_dest_mode == WithdrawDestMode::CustomAddress
+                    {
+                        if let Some(ts) = self.ecash.withdraw_awaiting_paste {
+                            if ts.elapsed() > Duration::from_secs(1) {
+                                self.ecash.withdraw_awaiting_paste = None;
+                            } else {
+                                let pasted = ui.input(|i| {
+                                    i.events.iter().find_map(|e| {
+                                        if let egui::Event::Paste(text) = e {
+                                            Some(text.clone())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                                if let Some(text) = pasted {
+                                    self.ecash.withdraw_awaiting_paste = None;
+                                    match parse_chain_payment_qr(&text, self.network) {
+                                        Ok(parsed) => {
+                                            self.ecash.withdraw_custom_addr =
+                                                format_address_bech32m(
+                                                    self.network,
+                                                    parsed.version,
+                                                    &parsed.addr_hash,
+                                                );
+                                            if let Some(amt) = parsed.amount_input {
+                                                self.ecash.withdraw_amount = amt;
+                                            }
+                                            self.set_ok("Pasted destination address ✓");
+                                        }
+                                        Err(e) => {
+                                            self.ecash.withdraw_custom_addr =
+                                                text.trim().to_string();
+                                            self.set_err(e.user_message());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(raw_qr) = self.ecash.withdraw_addr_scanner.poll_payload(false) {
+                            match parse_chain_payment_qr(&raw_qr, self.network) {
+                                Ok(parsed) => {
+                                    self.ecash.withdraw_custom_addr = format_address_bech32m(
+                                        self.network,
+                                        parsed.version,
+                                        &parsed.addr_hash,
+                                    );
+                                    if let Some(amt) = parsed.amount_input {
+                                        self.ecash.withdraw_amount = amt;
+                                    }
+                                    self.ecash.withdraw_addr_scanner.stop();
+                                    self.set_ok("Scanned destination address ✓");
+                                }
+                                Err(e) => {
+                                    self.ecash.withdraw_addr_scanner.notice =
+                                        Some(e.user_message());
+                                }
+                            }
+                        }
+
+                        if let Some(parsed) = maybe_extract_chain_uri_input(
+                            &self.ecash.withdraw_custom_addr,
+                            self.network,
+                        ) {
+                            self.ecash.withdraw_custom_addr = format_address_bech32m(
+                                self.network,
+                                parsed.version,
+                                &parsed.addr_hash,
+                            );
+                            if let Some(amt) = parsed.amount_input {
+                                self.ecash.withdraw_amount = amt;
+                            }
+                        }
+                    }
+
+                    let mut toggle_wd_cam = false;
                     if self.ecash.withdraw_options_open {
                         inset_well(ui, p, |ui| {
                             ui.spacing_mut().item_spacing.y = 10.0;
@@ -2061,6 +2508,51 @@ impl ScrupleApp {
                                     .margin(Margin::symmetric(10, 8))
                                     .hint_text(format!("Enter address ({hrp_hint})")),
                                 );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    if small_pill_button(ui, p, "Paste", Some(Icon::Copy), None)
+                                        .clicked()
+                                    {
+                                        self.ecash.withdraw_awaiting_paste = Some(Instant::now());
+                                        ui.ctx()
+                                            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                                    }
+                                    if is_webcam_supported() {
+                                        let cam_on = self.ecash.withdraw_addr_scanner.is_active();
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            if cam_on { "Stop Camera" } else { "Scan QR" },
+                                            Some(Icon::Qr),
+                                            Some(if cam_on { p.danger } else { p.accent }),
+                                        )
+                                        .clicked()
+                                        {
+                                            toggle_wd_cam = true;
+                                        }
+                                    }
+                                    if !self.ecash.withdraw_custom_addr.trim().is_empty()
+                                        && small_pill_button(
+                                            ui,
+                                            p,
+                                            "Clear",
+                                            Some(Icon::Close),
+                                            None,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ecash.withdraw_custom_addr.clear();
+                                    }
+                                });
+                                if self.ecash.withdraw_addr_scanner.is_visible() {
+                                    render_inline_webcam_scanner(
+                                        ui,
+                                        p,
+                                        &mut self.ecash.withdraw_addr_scanner,
+                                        "ecash_withdraw_addr_qr",
+                                        "Hold a Scruple on-chain address QR 6–12 inches from the camera.",
+                                    );
+                                }
                             }
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
@@ -2080,6 +2572,16 @@ impl ScrupleApp {
                                 );
                             });
                         });
+                    }
+                    if toggle_wd_cam {
+                        if self.ecash.withdraw_addr_scanner.is_active() {
+                            self.ecash.withdraw_addr_scanner.stop();
+                        } else {
+                            self.stop_all_webcams();
+                            self.ecash
+                                .withdraw_addr_scanner
+                                .start(Some(ui.ctx().clone()));
+                        }
                     }
 
                     // Validate custom address even if Options was closed after typing
@@ -2406,15 +2908,35 @@ impl ScrupleApp {
                     }
                 };
 
+                let mut enlarge_dep_qr: Option<(String, String, u64)> = None;
                 if show_external_panel {
                     let dep_addr_url = explorer::address_url(self.network, &dep.address);
                     let dep_addr_tip =
                         explorer::explorer_tooltip("deposit address", &dep_addr_url, self.network);
+                    let dep_uri = format_chain_payment_uri(&dep.address, Some(dep.amount_grains));
                     inset_well(ui, p, |ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
                         ui.vertical_centered(|ui| {
-                            let qr_px = (ui.available_width() - 40.0).clamp(140.0, 185.0);
-                            qr_card(ui, p, &dep.address, qr_px);
+                            let qr_px = (ui.available_width() - 40.0).clamp(150.0, 200.0);
+                            if qr_card_clickable(
+                                ui,
+                                p,
+                                &dep_uri,
+                                qr_px,
+                                "Click to enlarge deposit QR",
+                            ) {
+                                enlarge_dep_qr =
+                                    Some((dep.address.clone(), dep_uri.clone(), dep.amount_grains));
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Scan to send {} to this deposit address (click QR to enlarge)",
+                                    fmt_xsl_clean(dep.amount_grains)
+                                ))
+                                .font(FontId::new(11.5, FontFamily::Proportional))
+                                .color(p.text_muted),
+                            );
                         });
                         if explorer_link_wrap(
                             ui,
@@ -2445,6 +2967,13 @@ impl ScrupleApp {
                             self.mark_copied(&ckey);
                             self.set_ok("Deposit address copied.");
                         }
+                    });
+                }
+                if let Some((address, uri, amt)) = enlarge_dep_qr {
+                    self.dialog = Some(Dialog::Qr {
+                        address,
+                        payment_uri: Some(uri),
+                        amount_grains: Some(amt),
                     });
                 }
 
@@ -3599,6 +4128,7 @@ impl ScrupleApp {
                                 memo: tok.memo.clone(),
                                 token: Zeroizing::new(tok.token.clone()),
                                 show_code: false,
+                                animated_qr: false,
                                 has_lock_descriptor: tok.has_lock_descriptor,
                                 is_restored,
                             });
@@ -5034,8 +5564,12 @@ impl ScrupleApp {
     }
 
     pub(crate) fn open_join_mint_modal(&mut self) {
+        self.open_join_mint_modal_with_urls(String::new());
+    }
+
+    pub(crate) fn open_join_mint_modal_with_urls(&mut self, urls_input: String) {
         self.ecash.modal = Some(EcashModal::JoinMint {
-            urls_input: String::new(),
+            urls_input,
             soft_cap_xsl: format_xsl_plain(DEFAULT_SOFT_BALANCE_CAP_GRAINS),
             restore_from_seed: false,
             error: None,
@@ -5069,7 +5603,7 @@ impl ScrupleApp {
                 "modal_ecash_outgoing_qr",
                 "Payment Waiting to Be Claimed",
                 Some(fed_name.clone()),
-                440.0,
+                470.0,
             ),
             EcashModal::ActivityDetail { fed_name, .. } => (
                 "modal_ecash_activity_detail",
@@ -5087,6 +5621,44 @@ impl ScrupleApp {
                     restore_from_seed,
                     error,
                 } => {
+                    // Fulfill Paste & Scan QR for mint URL(s)
+                    if let Some(ts) = self.ecash.mint_awaiting_paste {
+                        if ts.elapsed() > Duration::from_secs(1) {
+                            self.ecash.mint_awaiting_paste = None;
+                        } else {
+                            let pasted = ui.input(|i| {
+                                i.events.iter().find_map(|e| {
+                                    if let egui::Event::Paste(text) = e {
+                                        Some(text.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+                            if let Some(text) = pasted {
+                                self.ecash.mint_awaiting_paste = None;
+                                if let Some(extracted) = parse_mint_urls_qr(&text) {
+                                    *urls_input = extracted;
+                                    *error = None;
+                                } else {
+                                    *urls_input = text.trim().to_string();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(raw_qr) = self.ecash.mint_url_scanner.poll_payload(false) {
+                        if let Some(extracted) = parse_mint_urls_qr(&raw_qr) {
+                            *urls_input = extracted;
+                            *error = None;
+                            self.ecash.mint_url_scanner.stop();
+                            self.set_ok("Scanned mint URL ✓");
+                        } else {
+                            self.ecash.mint_url_scanner.notice =
+                                Some("Expected a mint URL (https://…) QR code.".into());
+                        }
+                    }
+
+                    let mut toggle_mint_cam = false;
                     ui.spacing_mut().item_spacing.y = 10.0;
                     card_eyebrow(ui, p, "Mint URL(s)");
                     let mint_hint = self
@@ -5100,6 +5672,45 @@ impl ScrupleApp {
                             .font(egui::TextStyle::Monospace)
                             .hint_text(mint_hint),
                     );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        if small_pill_button(ui, p, "Paste", Some(Icon::Copy), None).clicked() {
+                            self.ecash.mint_awaiting_paste = Some(Instant::now());
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        }
+                        if is_webcam_supported() {
+                            let cam_on = self.ecash.mint_url_scanner.is_active();
+                            if small_pill_button(
+                                ui,
+                                p,
+                                if cam_on { "Stop Camera" } else { "Scan QR" },
+                                Some(Icon::Qr),
+                                Some(if cam_on { p.danger } else { p.accent }),
+                            )
+                            .clicked()
+                            {
+                                toggle_mint_cam = true;
+                            }
+                        }
+                    });
+                    if self.ecash.mint_url_scanner.is_visible() {
+                        render_inline_webcam_scanner(
+                            ui,
+                            p,
+                            &mut self.ecash.mint_url_scanner,
+                            "ecash_join_mint_qr",
+                            "Hold a mint URL QR code 6–12 inches from the camera.",
+                        );
+                    }
+                    if toggle_mint_cam {
+                        if self.ecash.mint_url_scanner.is_active() {
+                            self.ecash.mint_url_scanner.stop();
+                        } else {
+                            self.stop_all_webcams();
+                            self.ecash.mint_url_scanner.start(Some(ui.ctx().clone()));
+                        }
+                    }
 
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Balance Limit (XSL):").color(p.text_secondary));
@@ -5355,6 +5966,7 @@ impl ScrupleApp {
                     memo,
                     token,
                     show_code,
+                    animated_qr,
                     has_lock_descriptor,
                     is_restored,
                     ..
@@ -5377,7 +5989,16 @@ impl ScrupleApp {
                             );
                         }
                         ui.add_space(6.0);
-                        qr_card(ui, p, token.as_str(), 210.0);
+                        adaptive_qr_card(ui, p, token.as_str(), 260.0, *animated_qr, None);
+                        if token.len() > ADAPTIVE_QR_ANIMATED_OPT_IN_CHARS
+                            && token.len() <= scruple::multisig_qr::MAX_SINGLE_QR_CHARS
+                        {
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                animated_qr,
+                                "Animated QR mode (larger modules for desktop webcams)",
+                            );
+                        }
                     });
 
                     let copied = self.was_just_copied("modal_out_tok");
@@ -5640,6 +6261,7 @@ impl ScrupleApp {
         });
 
         if close || dismissed {
+            self.ecash.mint_url_scanner.stop();
             modal.zeroize_secrets();
             self.ecash.modal = None;
         } else {

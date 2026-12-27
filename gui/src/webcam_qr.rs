@@ -12,7 +12,15 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, FontFamily, FontId, Pos2, RichText, Sense, Stroke,
+    TextureHandle, TextureOptions, Ui, Vec2,
+};
+use scruple::multisig_qr::ChunkedQrAssembler;
+
+use crate::icons::Icon;
+use crate::theme::Palette;
+use crate::ui_kit::{action_button, inset_well, pill_badge, small_pill_button, ButtonTone};
 
 /// Maximum preview width uploaded to egui (keeps UI silky smooth while decoding at full res).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -751,6 +759,376 @@ impl WebcamQrScanner {
 impl Drop for WebcamQrScanner {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Reusable camera + optional animated-QR (`xslms1:c:`) reassembly state shared across
+/// Send (Saving / Spending / Vaults), Receive (Spending), Move Money (Withdraw), and Add Mint.
+#[derive(Default)]
+pub struct QrScannerSession {
+    pub cameras: Vec<CameraDeviceInfo>,
+    pub selected_camera_idx: usize,
+    pub scanner: Option<WebcamQrScanner>,
+    pub chunks: ChunkedQrAssembler,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl QrScannerSession {
+    pub fn is_active(&self) -> bool {
+        self.scanner.is_some()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.scanner.is_some() || self.error.is_some() || self.notice.is_some()
+    }
+
+    /// Stop capturing, close the camera device immediately, and clear transient scanner state.
+    pub fn stop(&mut self) {
+        if let Some(mut sc) = self.scanner.take() {
+            sc.shutdown();
+        }
+        self.chunks.reset();
+        self.error = None;
+        self.notice = None;
+    }
+
+    /// Re-enumerate system video capture devices while keeping the previously selected path if available.
+    pub fn refresh_cameras(&mut self) {
+        let prev_path = self
+            .cameras
+            .get(self.selected_camera_idx)
+            .map(|c| c.path.clone());
+        self.cameras = list_cameras();
+        if let Some(prev) = prev_path {
+            if let Some(idx) = self.cameras.iter().position(|c| c.path == prev) {
+                self.selected_camera_idx = idx;
+                return;
+            }
+        }
+        if self.selected_camera_idx >= self.cameras.len() {
+            self.selected_camera_idx = 0;
+        }
+    }
+
+    /// Open and start streaming from the selected camera.
+    pub fn start(&mut self, repaint_ctx: Option<egui::Context>) {
+        self.stop();
+        if self.cameras.is_empty() {
+            self.refresh_cameras();
+        }
+        let Some(cam) = self
+            .cameras
+            .get(self.selected_camera_idx)
+            .or_else(|| self.cameras.first())
+        else {
+            self.error = Some(
+                "No webcam found. Connect a camera and click Refresh, or paste the code instead."
+                    .into(),
+            );
+            return;
+        };
+        let path = cam.path.clone();
+        match WebcamQrScanner::start(&path, repaint_ctx) {
+            Ok(scanner) => {
+                self.scanner = Some(scanner);
+                self.error = None;
+                self.notice = None;
+            }
+            Err(e) => {
+                self.error = Some(e);
+            }
+        }
+    }
+
+    /// Poll for the next completed QR payload. When `accept_chunked` is `true`, transparently
+    /// reassembles `xslms1:c:` animated QR frames and returns `Some(full_payload)` once complete.
+    pub fn poll_payload(&mut self, accept_chunked: bool) -> Option<String> {
+        let scanner = self.scanner.as_ref()?;
+        if let Some(err) = scanner.last_error() {
+            self.error = Some(err);
+            if let Some(mut sc) = self.scanner.take() {
+                sc.shutdown();
+            }
+            return None;
+        }
+        while let Some(raw) = scanner.take_detected_qr() {
+            if accept_chunked && ChunkedQrAssembler::is_chunk_frame(&raw) {
+                match self.chunks.feed(&raw) {
+                    Ok(prog) => {
+                        self.error = None;
+                        if let Some(done) = prog.completed {
+                            self.chunks.reset();
+                            return Some(done);
+                        }
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("Animated QR frame error: {e}"));
+                    }
+                }
+            } else {
+                return Some(raw);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for QrScannerSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Paint a mirrored webcam preview with a clean rounded frame and corner viewfinder brackets.
+fn paint_viewfinder_preview(ui: &mut Ui, p: &Palette, tex: &TextureHandle, max_w: f32) {
+    let ts = tex.resolution_vec2();
+    let dw = ui.available_width().clamp(200.0, max_w);
+    let dh = if ts.x > 0.0 {
+        (dw * (ts.y / ts.x)).clamp(150.0, 290.0)
+    } else {
+        220.0
+    };
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(dw, dh), Sense::hover());
+        ui.painter().image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
+        let pad_x = rect.width() * 0.22;
+        let pad_y = rect.height() * 0.14;
+        let target = egui::Rect::from_min_max(
+            rect.min + Vec2::new(pad_x, pad_y),
+            rect.max - Vec2::new(pad_x, pad_y),
+        );
+        let corner = (target.width().min(target.height()) * 0.16).clamp(12.0, 20.0);
+        let stroke = Stroke::new(2.5, p.success);
+        let painter = ui.painter();
+        // Top-left
+        painter.line_segment(
+            [
+                target.left_top(),
+                target.left_top() + Vec2::new(corner, 0.0),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                target.left_top(),
+                target.left_top() + Vec2::new(0.0, corner),
+            ],
+            stroke,
+        );
+        // Top-right
+        painter.line_segment(
+            [
+                target.right_top(),
+                target.right_top() - Vec2::new(corner, 0.0),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                target.right_top(),
+                target.right_top() + Vec2::new(0.0, corner),
+            ],
+            stroke,
+        );
+        // Bottom-left
+        painter.line_segment(
+            [
+                target.left_bottom(),
+                target.left_bottom() + Vec2::new(corner, 0.0),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                target.left_bottom(),
+                target.left_bottom() - Vec2::new(0.0, corner),
+            ],
+            stroke,
+        );
+        // Bottom-right
+        painter.line_segment(
+            [
+                target.right_bottom(),
+                target.right_bottom() - Vec2::new(corner, 0.0),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                target.right_bottom(),
+                target.right_bottom() - Vec2::new(0.0, corner),
+            ],
+            stroke,
+        );
+    });
+}
+
+/// Render a consistent, polished inline live webcam QR scanner box inside an `inset_well`.
+/// Handles camera switching, Refresh Cameras, live viewfinder preview, animated-QR chunk progress,
+/// error/hint banners, and Stop/Retry controls cleanly in place.
+pub fn render_inline_webcam_scanner(
+    ui: &mut Ui,
+    p: &Palette,
+    session: &mut QrScannerSession,
+    id_salt: &str,
+    helper_caption: &str,
+) {
+    if !session.is_visible() {
+        return;
+    }
+    let mut do_stop = false;
+    let mut do_restart = false;
+    let mut do_refresh = false;
+
+    inset_well(ui, p, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        // Top controls & status pills
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            if let Some(sc) = session.scanner.as_ref() {
+                let res = sc.resolution_label();
+                let live_lbl = if res.is_empty() {
+                    "Camera Live".to_string()
+                } else {
+                    format!("Camera Live · {res}")
+                };
+                pill_badge(ui, p, &live_lbl, p.success);
+                let decoded_n = sc.decoded_count();
+                if decoded_n > 0 {
+                    pill_badge(ui, p, &format!("QR Lock · {decoded_n}"), p.accent);
+                }
+            } else if session.error.is_some()
+                && is_webcam_supported()
+                && small_pill_button(ui, p, "Try Again", Some(Icon::Qr), Some(p.accent)).clicked()
+            {
+                do_restart = true;
+            }
+
+            if session.cameras.len() > 1 {
+                let cur = session.selected_camera_idx.min(session.cameras.len() - 1);
+                let lbl = session.cameras[cur].label.clone();
+                egui::ComboBox::from_id_salt((id_salt, "cam_picker"))
+                    .selected_text(lbl)
+                    .show_ui(ui, |ui| {
+                        for (i, cam) in session.cameras.iter().enumerate() {
+                            if ui
+                                .selectable_value(&mut session.selected_camera_idx, i, &cam.label)
+                                .changed()
+                            {
+                                do_restart = true;
+                            }
+                        }
+                    });
+            }
+
+            if is_webcam_supported()
+                && small_pill_button(ui, p, "Refresh Cameras", Some(Icon::Refresh), None).clicked()
+            {
+                do_refresh = true;
+            }
+
+            if action_button(
+                ui,
+                p,
+                if session.scanner.is_some() {
+                    "Stop Camera"
+                } else {
+                    "Dismiss"
+                },
+                Some(Icon::Close),
+                ButtonTone::Subtle,
+                true,
+                false,
+            )
+            .clicked()
+            {
+                do_stop = true;
+            }
+        });
+
+        if let Some(err) = &session.error {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(err)
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(p.danger),
+                )
+                .wrap(),
+            );
+        }
+
+        if let Some(notice) = &session.notice {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(notice)
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(p.warning),
+                )
+                .wrap(),
+            );
+        }
+
+        if let Some(scanner) = session.scanner.as_mut() {
+            if let Some(tex) = scanner.poll_preview(ui.ctx()) {
+                paint_viewfinder_preview(ui, p, tex, 420.0);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                    ui.label(
+                        RichText::new("Starting webcam…")
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.text_muted),
+                    );
+                });
+            }
+
+            if let Some((got, total)) = session.chunks.progress() {
+                let frac = (got as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                let pct = (frac * 100.0).round() as u32;
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!(
+                            "Scanning animated QR · {got} / {total} frames ({pct}%)"
+                        ))
+                        .desired_width(ui.available_width().clamp(200.0, 420.0)),
+                );
+            }
+
+            ui.add(
+                egui::Label::new(
+                    RichText::new(helper_caption)
+                        .font(FontId::new(11.5, FontFamily::Proportional))
+                        .color(p.text_muted),
+                )
+                .wrap(),
+            );
+        }
+    });
+
+    if do_refresh {
+        let was_active = session.is_active();
+        session.refresh_cameras();
+        if was_active || session.error.is_some() {
+            do_restart = true;
+        }
+    }
+    if do_stop {
+        session.stop();
+    } else if do_restart {
+        session.start(Some(ui.ctx().clone()));
     }
 }
 
@@ -1604,5 +1982,44 @@ mod tests {
             "expected at least one decoded frame from {}",
             cams[0].path
         );
+    }
+
+    #[test]
+    fn decode_qr_from_luma_roundtrips_chain_uri_and_animated_chunked_ecash_token() {
+        use crate::qr_uri::{format_chain_payment_uri, parse_chain_payment_qr};
+        use scruple::crypto::format_address_bech32m;
+        use scruple::multisig_qr::{encode_chunked_qr, DEFAULT_QR_CHUNK_CHARS};
+        use scruple::params::{Network, ADDR_VERSION_SQISIGN_L1};
+
+        // 1. On-chain payment URI QR roundtrip through `qrcode` -> `decode_qr_from_luma` -> `parse_chain_payment_qr`
+        let addr = format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &[0x5au8; 32]);
+        let uri = format_chain_payment_uri(&addr, Some(275_000_000));
+        let (w, h, luma) = render_qr_luma(&uri, 4, 4);
+        let decoded = decode_qr_from_luma(w, h, &luma).expect("decode chain payment URI QR");
+        let parsed = parse_chain_payment_qr(&decoded, Network::Mainnet).expect("parse chain URI");
+        assert_eq!(parsed.address, addr);
+        assert_eq!(parsed.amount_grains, Some(275_000_000));
+        assert_eq!(parsed.amount_input.as_deref(), Some("2.75"));
+
+        // 2. Oversized multi-note eCash token (> MAX_SINGLE_QR_CHARS) roundtrips cleanly via
+        //    animated `xslms1:c:` chunked QR frames + `ChunkedQrAssembler`!
+        let large_token = format!("scashA{}", "AbCdEf0123456789-_".repeat(190));
+        assert!(large_token.len() > scruple::multisig_qr::MAX_SINGLE_QR_CHARS);
+        let frames =
+            encode_chunked_qr(&large_token, DEFAULT_QR_CHUNK_CHARS).expect("chunk large token");
+        assert!(frames.len() >= 10);
+
+        let mut assembler = ChunkedQrAssembler::new();
+        let mut completed = None;
+        for frame in &frames {
+            let (fw, fh, fluma) = render_qr_luma(frame, 4, 4);
+            let scanned = decode_qr_from_luma(fw, fh, &fluma).expect("decode animated chunk frame");
+            assert!(ChunkedQrAssembler::is_chunk_frame(&scanned));
+            let prog = assembler.feed(&scanned).expect("feed animated chunk frame");
+            if let Some(done) = prog.completed {
+                completed = Some(done);
+            }
+        }
+        assert_eq!(completed.as_deref(), Some(large_token.as_str()));
     }
 }

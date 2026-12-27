@@ -26,6 +26,7 @@ use scruple::wallet::{
 };
 
 use crate::dialogs::{render_byoe_entropy_selector, render_mnemonic_two_columns};
+use crate::ecash::MoneyPocket;
 use crate::explorer;
 use crate::icons::Icon;
 use crate::multisig::{
@@ -35,6 +36,7 @@ use crate::multisig::{
     RecoveryMode, SpendBroadcastStatus, VaultBalanceSummary, VaultPreset, VaultSyncKey, WizardStep,
 };
 use crate::pairing::DEFAULT_LAN_PAIR_PORT;
+use crate::qr_uri::{maybe_extract_chain_uri_input, parse_chain_payment_qr};
 use crate::snapshot::{ChainTxHistoryRow, HistoryKind, UiSnapshot};
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
@@ -42,7 +44,7 @@ use crate::ui_kit::{
     inset_well, pill_badge, progress_bar, qr_card, scruple_label, segmented_control,
     small_pill_button, status_pill, tx_direction_icon, ButtonTone,
 };
-use crate::webcam_qr::is_webcam_supported;
+use crate::webcam_qr::{is_webcam_supported, render_inline_webcam_scanner};
 use crate::{fmt_grains, fmt_xsl, fmt_xsl_sym, parse_scruples, short, Dialog, ScrupleApp, Tab};
 
 type LocalKeyTuple = (Option<u32>, bool, String, String);
@@ -941,6 +943,7 @@ impl ScrupleApp {
             self.multisig.wizard.stop_webcam();
         }
         if do_start || (switched_cam && is_running) {
+            self.stop_all_webcams();
             self.multisig.wizard.start_webcam(Some(ui.ctx().clone()));
         }
     }
@@ -2327,6 +2330,7 @@ impl ScrupleApp {
             if self.multisig.cosign_webcam_scanner.is_some() {
                 self.multisig.stop_cosign_webcam();
             } else {
+                self.stop_all_webcams();
                 self.multisig.start_cosign_webcam(Some(ui.ctx().clone()));
             }
         }
@@ -2607,6 +2611,76 @@ impl ScrupleApp {
 
             // 2. Clean Inline Send Form (only visible when user clicks Send)
             if self.multisig.show_send_form && mature_sum > 0 {
+                if let Some(ts) = self.multisig.spend_awaiting_paste {
+                    if ts.elapsed() > Duration::from_secs(1) {
+                        self.multisig.spend_awaiting_paste = None;
+                    } else {
+                        let pasted = ui.input(|i| {
+                            i.events.iter().find_map(|e| {
+                                if let egui::Event::Paste(text) = e {
+                                    Some(text.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        if let Some(text) = pasted {
+                            self.multisig.spend_awaiting_paste = None;
+                            match parse_chain_payment_qr(&text, self.network) {
+                                Ok(parsed) => {
+                                    self.multisig.propose_to = parsed.address;
+                                    if let Some(amt) = parsed.amount_input {
+                                        self.multisig.propose_amount = amt;
+                                    }
+                                    status_update =
+                                        Some((false, "Pasted recipient address ✓".into()));
+                                }
+                                Err(e) => {
+                                    self.multisig.propose_to = text.trim().to_string();
+                                    status_update = Some((true, e.user_message()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(raw_qr) = self.multisig.spend_to_scanner.poll_payload(false) {
+                    match parse_chain_payment_qr(&raw_qr, self.network) {
+                        Ok(parsed) => {
+                            self.multisig.propose_to = parsed.address;
+                            let amt_note = parsed.amount_input.clone();
+                            if let Some(amt) = parsed.amount_input {
+                                self.multisig.propose_amount = amt;
+                            }
+                            self.multisig.spend_to_scanner.stop();
+                            status_update = Some((
+                                false,
+                                match amt_note {
+                                    Some(a) => {
+                                        format!(
+                                            "Scanned recipient address & amount ({a} {TICKER}) ✓"
+                                        )
+                                    }
+                                    None => "Scanned recipient address ✓".into(),
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            self.multisig.spend_to_scanner.notice = Some(e.user_message());
+                        }
+                    }
+                }
+
+                if let Some(parsed) =
+                    maybe_extract_chain_uri_input(&self.multisig.propose_to, self.network)
+                {
+                    self.multisig.propose_to = parsed.address;
+                    if let Some(amt) = parsed.amount_input {
+                        self.multisig.propose_amount = amt;
+                    }
+                }
+
+                let mut toggle_vault_send_cam = false;
                 ui.add_space(12.0);
                 hairline(ui, p);
                 ui.add_space(12.0);
@@ -2616,8 +2690,27 @@ impl ScrupleApp {
                         egui::TextEdit::singleline(&mut self.multisig.propose_to)
                             .hint_text("Recipient address (xsl1…)")
                             .margin(Margin::symmetric(10, 7))
-                            .desired_width(300.0),
+                            .desired_width(280.0),
                     );
+                    if small_pill_button(ui, p, "Paste", Some(Icon::Copy), None).clicked() {
+                        self.multisig.spend_awaiting_paste = Some(Instant::now());
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    }
+                    if is_webcam_supported() {
+                        let cam_on = self.multisig.spend_to_scanner.is_active();
+                        if small_pill_button(
+                            ui,
+                            p,
+                            if cam_on { "Stop Camera" } else { "Scan QR" },
+                            Some(Icon::Qr),
+                            Some(if cam_on { p.danger } else { p.accent }),
+                        )
+                        .clicked()
+                        {
+                            toggle_vault_send_cam = true;
+                        }
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.multisig.propose_amount)
                             .hint_text("Amount (XSL)")
@@ -2646,6 +2739,7 @@ impl ScrupleApp {
                                     rate,
                                 ) {
                                     Ok(fee) => {
+                                        self.multisig.spend_to_scanner.stop();
                                         status_update = Some((
                                             false,
                                             format!(
@@ -2667,6 +2761,24 @@ impl ScrupleApp {
                         }
                     }
                 });
+                if self.multisig.spend_to_scanner.is_visible() {
+                    ui.add_space(8.0);
+                    render_inline_webcam_scanner(
+                        ui,
+                        p,
+                        &mut self.multisig.spend_to_scanner,
+                        "vault_send_to_qr",
+                        "Hold a Scruple address or payment request QR 6–12 inches from the camera.",
+                    );
+                }
+                if toggle_vault_send_cam {
+                    if self.multisig.spend_to_scanner.is_active() {
+                        self.multisig.spend_to_scanner.stop();
+                    } else {
+                        self.stop_all_webcams();
+                        self.multisig.spend_to_scanner.start(Some(ui.ctx().clone()));
+                    }
+                }
             }
 
             // 3. Quiet Utility Footer inside Hero Card (Deposit / Copy / Refresh / Details)
@@ -2951,13 +3063,18 @@ impl ScrupleApp {
             self.set_ok("Copied vault address to clipboard.");
         }
         if let Some(addr) = qr_req {
-            self.dialog = Some(Dialog::Qr { address: addr });
+            self.dialog = Some(Dialog::Qr {
+                address: addr,
+                payment_uri: None,
+                amount_grains: None,
+            });
         }
         if let Some(url) = open_url {
             self.open_explorer_url(&url);
         }
         if let Some(addr) = jump_send_to {
             self.view.send_to = addr;
+            self.ecash.send_pocket = MoneyPocket::Saving;
             self.tab = Tab::Send;
         }
         if let Some(v) = sync_vault {
@@ -3149,6 +3266,7 @@ impl ScrupleApp {
             self.multisig.stop_cosign_webcam();
         }
         if switched_cam && is_running {
+            self.stop_all_webcams();
             self.multisig.start_cosign_webcam(Some(ui.ctx().clone()));
         }
     }
@@ -3723,6 +3841,7 @@ impl ScrupleApp {
             if self.multisig.cosign_webcam_scanner.is_some() {
                 self.multisig.stop_cosign_webcam();
             } else {
+                self.stop_all_webcams();
                 self.multisig.start_cosign_webcam(Some(ui.ctx().clone()));
             }
         }

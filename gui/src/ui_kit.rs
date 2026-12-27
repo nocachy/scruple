@@ -1454,10 +1454,26 @@ pub fn sparkline_chart(ui: &mut Ui, p: &Palette, samples: &[u64], color: Color32
     );
 }
 
-/// Rounded, shadowed white QR card with crisp module rendering.
-/// Uses `EcLevel::L` for longer payloads (`> 260` bytes, e.g. `xslms1:v:` / `xslms1:p:`)
-/// and a full ISO 18004 4-module white quiet zone for fast phone & webcam scanning.
-pub fn qr_card(ui: &mut Ui, p: &Palette, text: &str, size: f32) {
+/// Payload character threshold above which an optional webcam-friendly animated QR toggle is offered.
+pub const ADAPTIVE_QR_ANIMATED_OPT_IN_CHARS: usize = 700;
+
+/// Result returned by [`adaptive_qr_card`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AdaptiveQrResult {
+    pub clicked: bool,
+    #[allow(dead_code)]
+    pub is_animated: bool,
+    #[allow(dead_code)]
+    pub frame_count: usize,
+}
+
+fn qr_card_inner(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &str,
+    size: f32,
+    click_tooltip: Option<&str>,
+) -> bool {
     let ec = if text.len() > 260 {
         qrcode::EcLevel::L
     } else {
@@ -1471,14 +1487,34 @@ pub fn qr_card(ui: &mut Ui, p: &Palette, text: &str, size: f32) {
             let n = w + quiet * 2;
             let cell = size / n as f32;
             let outer_pad = 10.0;
-            let (outer_rect, _) =
-                ui.allocate_exact_size(Vec2::splat(size + outer_pad * 2.0), Sense::hover());
+            let sense = if click_tooltip.is_some() {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (outer_rect, mut resp) =
+                ui.allocate_exact_size(Vec2::splat(size + outer_pad * 2.0), sense);
+            if let Some(tip) = click_tooltip {
+                resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+            }
+            let border_col = if click_tooltip.is_some() && resp.hovered() {
+                p.accent
+            } else {
+                p.border_default
+            };
+            let border_w = if click_tooltip.is_some() && resp.hovered() {
+                1.5
+            } else {
+                1.0
+            };
             let painter = ui.painter();
             painter.rect(
                 outer_rect,
                 CornerRadius::same(14),
                 Color32::WHITE,
-                Stroke::new(1.0, p.border_default),
+                Stroke::new(border_w, border_col),
                 egui::StrokeKind::Outside,
             );
             let inner_min = outer_rect.min + Vec2::splat(outer_pad);
@@ -1489,16 +1525,99 @@ pub fn qr_card(ui: &mut Ui, p: &Palette, text: &str, size: f32) {
                     if colors[y * w + x] == qrcode::Color::Dark {
                         let min = origin + Vec2::new(x as f32 * cell, y as f32 * cell);
                         painter.rect_filled(
-                            Rect::from_min_size(min, Vec2::splat(cell + 0.35)),
-                            0.5,
+                            Rect::from_min_size(min, Vec2::splat(cell + 0.15)),
+                            0.0,
                             dark_col,
                         );
                     }
                 }
             }
+            resp.clicked()
         }
         Err(e) => {
             ui.label(RichText::new(format!("QR error: {e}")).color(p.danger));
+            false
+        }
+    }
+}
+
+/// Rounded, shadowed white QR card with crisp module rendering.
+/// Uses `EcLevel::L` for longer payloads (`> 260` bytes, e.g. `xslms1:v:` / `xslms1:p:`)
+/// and a full ISO 18004 4-module white quiet zone for fast phone & webcam scanning.
+pub fn qr_card(ui: &mut Ui, p: &Palette, text: &str, size: f32) {
+    let _ = qr_card_inner(ui, p, text, size, None);
+}
+
+/// Clickable variant of [`qr_card`] (e.g. click to open an enlarged QR dialog).
+/// Returns `true` when clicked.
+pub fn qr_card_clickable(ui: &mut Ui, p: &Palette, text: &str, size: f32, tooltip: &str) -> bool {
+    qr_card_inner(ui, p, text, size, Some(tooltip))
+}
+
+/// Smart QR renderer for arbitrary ASCII payment payloads (including large multi-note `scashA...`
+/// eCash tokens):
+/// - Renders a single static QR when `!force_animated && payload.len() <= MAX_SINGLE_QR_CHARS`.
+/// - Automatically switches to `xslms1:c:` animated chunked QR frames (360 chars/frame, QR v12)
+///   when `payload.len() > MAX_SINGLE_QR_CHARS` or when `force_animated` is enabled for webcams.
+pub fn adaptive_qr_card(
+    ui: &mut Ui,
+    p: &Palette,
+    payload: &str,
+    size: f32,
+    force_animated: bool,
+    click_tooltip: Option<&str>,
+) -> AdaptiveQrResult {
+    let must_animate = payload.len() > scruple::multisig_qr::MAX_SINGLE_QR_CHARS;
+    if !must_animate && !force_animated {
+        let clicked = qr_card_inner(ui, p, payload, size, click_tooltip);
+        return AdaptiveQrResult {
+            clicked,
+            is_animated: false,
+            frame_count: 1,
+        };
+    }
+
+    match scruple::multisig_qr::encode_chunked_qr(
+        payload,
+        scruple::multisig_qr::DEFAULT_QR_CHUNK_CHARS,
+    ) {
+        Ok(frames) if frames.len() > 1 => {
+            let t = ui.input(|i| i.time);
+            let frame_idx = ((t / 0.36) as usize) % frames.len();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(360));
+            let clicked = qr_card_inner(ui, p, &frames[frame_idx], size, click_tooltip);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Animated QR · Frame {} / {}",
+                    frame_idx + 1,
+                    frames.len()
+                ))
+                .font(FontId::new(11.5, FontFamily::Proportional))
+                .color(p.text_muted),
+            );
+            AdaptiveQrResult {
+                clicked,
+                is_animated: true,
+                frame_count: frames.len(),
+            }
+        }
+        Ok(frames) if frames.len() == 1 => {
+            let clicked = qr_card_inner(ui, p, &frames[0], size, click_tooltip);
+            AdaptiveQrResult {
+                clicked,
+                is_animated: false,
+                frame_count: 1,
+            }
+        }
+        _ => {
+            ui.label(
+                RichText::new("Payment code is too large for QR — use Copy Payment below.")
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .color(p.warning),
+            );
+            AdaptiveQrResult::default()
         }
     }
 }
