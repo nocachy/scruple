@@ -2,10 +2,16 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use scruple_cash_core::{
-    CustodyMode, FederationStatus, MeltSpeed, MeltState, MintQuoteState, DEFAULT_RESTORE_GAP_LIMIT,
-    MAX_MEMO_LEN, MAX_SWAP_INPUTS,
+    compute_htlc_digest, compute_htlc_sha256_digest, effective_supported_lock_tags, CustodyMode,
+    FederationStatus, HtlcLock, HtlcSha256Lock, LockDescriptor, MeltSpeed, MeltState,
+    MintQuoteState, P2pkLock, DEFAULT_RESTORE_GAP_LIMIT, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256,
+    LOCK_TAG_P2PK, MAX_MEMO_LEN, MAX_SWAP_INPUTS, PK_LEN,
 };
 pub use scruple_cash_wallet::DEFAULT_SOFT_BALANCE_CAP_GRAINS;
+
+fn default_supported_lock_tags() -> Vec<u8> {
+    effective_supported_lock_tags(&[])
+}
 
 use crate::params::Network;
 
@@ -161,6 +167,31 @@ pub struct FederationSummary {
     pub soft_balance_cap_grains: u64,
     pub is_default: bool,
     pub needs_consolidation: bool,
+    /// Supported conditional lock descriptor wire tags advertised by this federation
+    /// (defaults to `[LOCK_TAG_P2PK, LOCK_TAG_HTLC]` when older mints omit `supported_lock_tags`).
+    #[serde(default = "default_supported_lock_tags")]
+    pub supported_lock_tags: Vec<u8>,
+}
+
+impl FederationSummary {
+    /// Return the canonical sorted, deduplicated list of supported conditional lock descriptor
+    /// wire tags for this federation (normalizing empty/omitted tags to `[0x01, 0x02]`).
+    pub fn effective_supported_lock_tags(&self) -> Vec<u8> {
+        effective_supported_lock_tags(&self.supported_lock_tags)
+    }
+
+    /// Return whether this federation advertises support for conditional lock descriptor `tag`.
+    ///
+    /// Empty `supported_lock_tags` implicitly supports only [`LOCK_TAG_P2PK`] (`0x01`) and
+    /// [`LOCK_TAG_HTLC`] (`0x02`).
+    pub fn supports_lock_tag(&self, tag: u8) -> bool {
+        self.effective_supported_lock_tags().contains(&tag)
+    }
+
+    /// Return whether this federation advertises Lightning-compatible SHA-256 HTLC support (`0x03`).
+    pub fn supports_sha256_htlc(&self) -> bool {
+        self.supports_lock_tag(LOCK_TAG_HTLC_SHA256)
+    }
 }
 
 /// Summary view of a tracked eCash note (zero secret material).
@@ -349,8 +380,28 @@ pub struct TokenPreview {
     pub total_amount_grains: u64,
     #[zeroize(skip)]
     pub has_lock_descriptor: bool,
+    /// Decoded conditional lock descriptors present on notes in this token (empty for bearer tokens).
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_descriptors: Vec<LockDescriptor>,
     /// Sensitive normalized `scashA...` bearer token string (zeroized on drop, redacted in `Debug`).
     pub normalized_token: String,
+}
+
+impl TokenPreview {
+    /// Return `true` if any note in this token is locked with a BLAKE3 (`0x02`) or SHA-256 (`0x03`) HTLC.
+    pub fn has_htlc_lock(&self) -> bool {
+        self.lock_descriptors
+            .iter()
+            .any(|d| matches!(d, LockDescriptor::Htlc(_) | LockDescriptor::HtlcSha256(_)))
+    }
+
+    /// Return `true` if any note in this token is locked with a Lightning-compatible SHA-256 HTLC (`0x03`).
+    pub fn has_sha256_htlc_lock(&self) -> bool {
+        self.lock_descriptors
+            .iter()
+            .any(|d| matches!(d, LockDescriptor::HtlcSha256(_)))
+    }
 }
 
 impl std::fmt::Debug for TokenPreview {
@@ -364,6 +415,7 @@ impl std::fmt::Debug for TokenPreview {
             .field("note_count", &self.note_count)
             .field("total_amount_grains", &self.total_amount_grains)
             .field("has_lock_descriptor", &self.has_lock_descriptor)
+            .field("lock_descriptors", &self.lock_descriptors)
             .field("normalized_token", &"[REDACTED]")
             .finish()
     }
@@ -428,4 +480,81 @@ pub struct RecoveryReport {
     pub recovered_receives: usize,
     pub recovered_melts: usize,
     pub errors: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn federation_summary_effective_supported_lock_tags_delegates_to_core() {
+        let base_json = serde_json::json!({
+            "federation_id": "00".repeat(32),
+            "display_name": "Test Mint",
+            "network": "testnet",
+            "status": "ACTIVE",
+            "migration_target_fed_id": null,
+            "migration_deadline_unix": null,
+            "custody_mode": "single_node_dev",
+            "threshold": 1,
+            "guardians_total": 1,
+            "guardian_urls": ["https://mint.example"],
+            "guardian_names": ["g0"],
+            "active_tree_id": 0,
+            "retired_tree_count": 0,
+            "earliest_retired_sunset_unix": null,
+            "retired_note_count": 0,
+            "retired_grains": 0,
+            "swap_fee_grains": 1,
+            "min_melt_fee_reserve_grains": 5000,
+            "min_mint_grains": 5000,
+            "max_mint_grains": 100_000_000_000u64,
+            "min_melt_grains": 5000,
+            "max_melt_grains": 50_000_000_000u64,
+            "standard_confirmations": 1,
+            "melt_batch_interval_secs": 120,
+            "epoch_id": 1,
+            "epoch_timestamp": 1_750_000_000u64,
+            "available_grains": 0,
+            "pending_melt_grains": 0,
+            "pending_change_grains": 0,
+            "pending_withdrawal_grains": 0,
+            "unspent_note_count": 0,
+            "soft_balance_cap_grains": DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+            "is_default": false,
+            "needs_consolidation": false
+        });
+        let mut summary: FederationSummary = serde_json::from_value(base_json).unwrap();
+        assert_eq!(
+            summary.supported_lock_tags,
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
+        assert_eq!(
+            summary.effective_supported_lock_tags(),
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
+        assert!(summary.supports_lock_tag(LOCK_TAG_P2PK));
+        assert!(summary.supports_lock_tag(LOCK_TAG_HTLC));
+        assert!(!summary.supports_sha256_htlc());
+
+        summary.supported_lock_tags.clear();
+        assert_eq!(
+            summary.effective_supported_lock_tags(),
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
+        assert!(summary.supports_lock_tag(LOCK_TAG_HTLC));
+        assert!(!summary.supports_sha256_htlc());
+
+        summary.supported_lock_tags = vec![
+            LOCK_TAG_HTLC_SHA256,
+            LOCK_TAG_P2PK,
+            LOCK_TAG_HTLC,
+            LOCK_TAG_HTLC_SHA256,
+        ];
+        assert_eq!(
+            summary.effective_supported_lock_tags(),
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+        );
+        assert!(summary.supports_sha256_htlc());
+    }
 }

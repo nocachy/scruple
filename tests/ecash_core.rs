@@ -106,6 +106,7 @@ fn dummy_fed_record(
             epoch_id: 42,
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
+            supported_lock_tags: vec![],
         },
         guardian_urls: vec![url.to_string()],
         soft_balance_cap_grains: DEFAULT_SOFT_BALANCE_CAP_GRAINS,
@@ -2107,5 +2108,198 @@ fn has_pending_recovery_work_tracks_all_pending_sources_and_skips_idle_wallets()
         drop(s);
     }
 
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn sha256_htlc_0x03_capability_gate_create_claim_and_refund_end_to_end() {
+    use scruple::ecash::{
+        compute_htlc_sha256_digest, LockDescriptor, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256,
+        LOCK_TAG_P2PK,
+    };
+
+    let (tmp_dir, alice_wallet_path) = temp_wallet_path("sha256_htlc_alice");
+    let bob_wallet_path = tmp_dir.join("bob_wallet.json");
+    let (alice_l1, alice_phrase) = L1Wallet::create_new();
+    let (bob_l1, _) = L1Wallet::create_new();
+
+    // 1. Legacy/disabled federation (omits supported_lock_tags => implicitly [0x01, 0x02]):
+    //    EcashSession::htlc_create_sha256_note MUST refuse before locking any funds!
+    let disabled_fed = common::MockFedServer::start(CoreNetwork::Devnet, 0x61);
+    disabled_fed.set_supported_lock_tags(vec![]);
+    let disabled_id_hex = hex::encode(disabled_fed.fed_id);
+
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+    let bob = EcashSession::open(&bob_wallet_path, &bob_l1, Network::Devnet, None).unwrap();
+    let bob_pk = bob.sqisign_pubkey();
+    drop(bob);
+
+    let join_disabled = alice
+        .join_federation(std::slice::from_ref(&disabled_fed.base_url), None, false)
+        .unwrap();
+    assert_eq!(
+        join_disabled.federation.supported_lock_tags,
+        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+    );
+    assert!(!join_disabled.federation.supports_sha256_htlc());
+    assert!(alice
+        .federation_supports_lock_tag(&disabled_id_hex, LOCK_TAG_HTLC)
+        .unwrap());
+    assert!(!alice
+        .federation_supports_lock_tag(&disabled_id_hex, LOCK_TAG_HTLC_SHA256)
+        .unwrap());
+
+    let alice_dir = alice.dir().to_path_buf();
+    drop(alice);
+    disabled_fed.fund_wallet_dir(&alice_dir, None, &alice_phrase, 100_000);
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+
+    let preimage: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let payment_hash = compute_htlc_sha256_digest(&preimage);
+    assert_eq!(
+        hex::encode(payment_hash),
+        "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd"
+    );
+
+    let err_legacy = alice
+        .htlc_create_sha256_note(
+            &disabled_id_hex,
+            40_000,
+            payment_hash,
+            bob_pk,
+            600,
+            Some("ln-refused"),
+        )
+        .unwrap_err();
+    assert!(
+        err_legacy.to_string().contains("0x03"),
+        "expected capability gate error mentioning 0x03, got: {err_legacy}"
+    );
+    assert_eq!(alice.snapshot().total_available_grains, 100_000);
+
+    // Explicit [0x01, 0x02] is also refused!
+    disabled_fed.set_supported_lock_tags(vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]);
+    let err_disabled = alice
+        .htlc_create_sha256_note(
+            &disabled_id_hex,
+            40_000,
+            payment_hash,
+            bob_pk,
+            600,
+            Some("ln-refused-2"),
+        )
+        .unwrap_err();
+    assert!(err_disabled.to_string().contains("0x03"));
+    assert_eq!(alice.snapshot().total_available_grains, 100_000);
+
+    // 2. Enabled federation ([0x01, 0x02, 0x03]): full create -> guard -> claim & refund lifecycle!
+    let enabled_fed = common::MockFedServer::start(CoreNetwork::Devnet, 0x72);
+    let enabled_id_hex = hex::encode(enabled_fed.fed_id);
+    let join_enabled = alice
+        .join_federation(std::slice::from_ref(&enabled_fed.base_url), None, false)
+        .unwrap();
+    assert_eq!(
+        join_enabled.federation.supported_lock_tags,
+        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+    );
+    assert!(join_enabled.federation.supports_sha256_htlc());
+    assert!(alice
+        .federation_supports_lock_tag(&enabled_id_hex, LOCK_TAG_HTLC_SHA256)
+        .unwrap());
+
+    drop(alice);
+    enabled_fed.fund_wallet_dir(&alice_dir, None, &alice_phrase, 200_000);
+    let mut alice =
+        EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+
+    // Create 0x03 SHA-256 HTLC note for Bob to claim.
+    let (send_claim, lock_claim) = alice
+        .htlc_create_sha256_note(
+            &enabled_id_hex,
+            60_000,
+            payment_hash,
+            bob_pk,
+            600,
+            Some("ln-claim"),
+        )
+        .unwrap();
+    assert_eq!(lock_claim.htlc_digest, payment_hash);
+    assert_eq!(lock_claim.receiver_pk, bob_pk);
+    assert_eq!(lock_claim.refund_pk, alice.sqisign_pubkey());
+
+    // Offline preview decodes 0x03 lock descriptor cleanly.
+    let prev = decode_token_preview(&send_claim.token).unwrap();
+    assert!(prev.has_lock_descriptor);
+    assert!(prev.has_htlc_lock());
+    assert!(prev.has_sha256_htlc_lock());
+    assert_eq!(
+        prev.lock_descriptors,
+        vec![LockDescriptor::HtlcSha256(lock_claim)]
+    );
+
+    // Outbox tracks the locked 0x03 token and refuses bearer reclaim_outgoing().
+    let outbox = alice.sent_tokens(Some(&enabled_id_hex)).unwrap();
+    let rec = outbox
+        .iter()
+        .find(|o| o.id == send_claim.outgoing_id)
+        .expect("0x03 token recorded in outbox");
+    assert!(rec.has_lock_descriptor);
+    assert_eq!(rec.status, OutgoingTokenStatus::Unclaimed);
+    assert!(alice.reclaim_outgoing(&rec.id).is_err());
+
+    // Bob (not yet joined to enabled_fed) calling plain receive(..., true) MUST be rejected
+    // BEFORE auto-joining the mint!
+    let mut bob = EcashSession::open(&bob_wallet_path, &bob_l1, Network::Devnet, None).unwrap();
+    let err_plain_unjoined = bob.receive(&send_claim.token, true).unwrap_err();
+    assert!(
+        err_plain_unjoined.to_string().contains("HTLC"),
+        "expected HTLC plain-receive rejection, got: {err_plain_unjoined}"
+    );
+    assert!(
+        bob.snapshot().federations.is_empty(),
+        "plain receive() on HTLC token must not auto-join unknown mints"
+    );
+
+    // Join Bob, verify wrong preimage fails and valid SHA-256 preimage claims cleanly!
+    bob.join_federation(std::slice::from_ref(&enabled_fed.base_url), None, false)
+        .unwrap();
+    assert!(bob.receive(&send_claim.token, false).is_err());
+    assert!(bob.htlc_claim(&send_claim.token, [0x00u8; 32]).is_err());
+
+    let claimed = bob.htlc_claim(&send_claim.token, preimage).unwrap();
+    assert_eq!(claimed.amount_grains, 59_999);
+    assert_eq!(bob.snapshot().total_available_grains, 59_999);
+
+    // 3. Create a second 0x03 HTLC note for refund after locktime expiry!
+    let (send_refund, lock_refund) = alice
+        .htlc_create_sha256_note(
+            &enabled_id_hex,
+            40_000,
+            payment_hash,
+            bob_pk,
+            60,
+            Some("ln-refund"),
+        )
+        .unwrap();
+    // Early refund before locktime MUST fail.
+    assert!(alice.htlc_refund(&send_refund.token).is_err());
+
+    // Advance consensus timestamp past locktime -> Bob cannot claim, Alice refunds cleanly!
+    enabled_fed.advance_epoch_timestamp(lock_refund.locktime + 5);
+    assert!(bob.htlc_claim(&send_refund.token, preimage).is_err());
+
+    let refunded = alice.htlc_refund(&send_refund.token).unwrap();
+    assert_eq!(refunded.amount_grains, 39_999);
+    let outbox_after = alice.sent_tokens(Some(&enabled_id_hex)).unwrap();
+    let refunded_rec = outbox_after
+        .iter()
+        .find(|o| o.id == send_refund.outgoing_id)
+        .unwrap();
+    assert_eq!(refunded_rec.status, OutgoingTokenStatus::Reclaimed);
+
+    drop(alice);
+    drop(bob);
     let _ = fs::remove_dir_all(&tmp_dir);
 }

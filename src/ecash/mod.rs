@@ -24,12 +24,18 @@ pub use storage::{
     ecash_network_dir, ecash_root_dir, ecash_sidecar_dir, EcashDirLock, ACTIVITY_FILE, LOCK_FILE,
     META_FILE, OUTGOING_FILE,
 };
-pub use token::{decode_token_preview, normalize_token_input};
+pub use token::{
+    decode_token_preview, format_lock_descriptor_summary, format_lock_tag_name,
+    lock_descriptor_type_name, normalize_token_input,
+};
 pub use types::{
-    ClaimResult, CustodyMode, EcashActivityKind, EcashActivityRecord, EcashMeta, EcashSnapshot,
-    FederationStatus, FederationSummary, JoinResult, LeaveSummary, MaxAmountQuote, MeltSpeed,
-    MeltState, MigrateResult, MintQuoteState, NoteSummary, OutgoingTokenRecord,
-    OutgoingTokenStatus, PendingDepositView, PendingSendView, PendingWithdrawalView,
-    ReceiveTokenResult, RecoveryReport, RestoreResult, SendTokenResult, SyncSummary, TokenPreview,
-    DEFAULT_RESTORE_GAP_LIMIT, DEFAULT_SOFT_BALANCE_CAP_GRAINS, MAX_MEMO_LEN, MAX_SWAP_INPUTS,
+    compute_htlc_digest, compute_htlc_sha256_digest, effective_supported_lock_tags, ClaimResult,
+    CustodyMode, EcashActivityKind, EcashActivityRecord, EcashMeta, EcashSnapshot,
+    FederationStatus, FederationSummary, HtlcLock, HtlcSha256Lock, JoinResult, LeaveSummary,
+    LockDescriptor, MaxAmountQuote, MeltSpeed, MeltState, MigrateResult, MintQuoteState,
+    NoteSummary, OutgoingTokenRecord, OutgoingTokenStatus, P2pkLock, PendingDepositView,
+    PendingSendView, PendingWithdrawalView, ReceiveTokenResult, RecoveryReport, RestoreResult,
+    SendTokenResult, SyncSummary, TokenPreview, DEFAULT_RESTORE_GAP_LIMIT,
+    DEFAULT_SOFT_BALANCE_CAP_GRAINS, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK,
+    MAX_MEMO_LEN, MAX_SWAP_INPUTS, PK_LEN,
 };

@@ -17,8 +17,8 @@ use scruple_cash_core::{
     FederationStatus, FeePolicy, GuardianDescriptor, GuardianSignature, Hash32, HintTag,
     IncrementalMerkleTree, L1Policy, MerkleRootResponse, MerkleSubtreeResponse, MintLimits,
     Network as CoreNetwork, NullifierState, RestoreHintEntry, RestoreRequest, RestoreResponse,
-    SwapRequest, SwapResponse, TreeState, TreesInfo, BEARER_LOCK_HASH, MLDSA65_BFT_CONTEXT,
-    SUITE_PQ_STARK_BLAKE3,
+    SwapRequest, SwapResponse, TreeState, TreesInfo, BEARER_LOCK_HASH, LOCK_TAG_HTLC,
+    LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, MLDSA65_BFT_CONTEXT, SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_cash_wallet::{WalletNote, WalletNoteState, WalletStore, SUBTREE_BUCKET_HEIGHT};
 
@@ -171,6 +171,7 @@ impl MockFedServer {
             epoch_id: 1,
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
+            supported_lock_tags: vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256],
         };
 
         let state = Arc::new(Mutex::new(MockFedState {
@@ -280,6 +281,20 @@ impl MockFedServer {
     /// (pass `None` to restore normal behavior).
     pub fn fail_checkstate_for_nullifier(&self, nf: Option<Hash32>) {
         self.state.lock().unwrap().fail_checkstate_nullifier = nf;
+    }
+
+    /// Override `supported_lock_tags` advertised by this mock federation's `/v1/info`.
+    pub fn set_supported_lock_tags(&self, tags: Vec<u8>) {
+        self.state.lock().unwrap().info.supported_lock_tags = tags;
+    }
+
+    /// Advance the mock federation's BFT epoch & consensus timestamp (for HTLC refund tests).
+    pub fn advance_epoch_timestamp(&self, new_ts: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.epoch_id += 1;
+        st.epoch_timestamp = st.epoch_timestamp.max(new_ts);
+        st.info.epoch_id = st.epoch_id;
+        st.info.epoch_timestamp = st.epoch_timestamp;
     }
 }
 

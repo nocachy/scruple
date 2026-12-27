@@ -14,9 +14,10 @@ use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{
-    FederationInfo, Hash32, MeltQuote, MeltSpeed, MeltState, MerkleRootResponse, MintQuote,
-    MintQuoteState, TokenV1, TreeState, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT, MAX_MEMO_LEN,
-    MAX_SWAP_INPUTS,
+    FederationInfo, Hash32, HtlcLock, HtlcSha256Lock, MeltQuote, MeltSpeed, MeltState,
+    MerkleRootResponse, MintQuote, MintQuoteState, TokenV1, TreeState, BEARER_LOCK_HASH,
+    DEFAULT_RESTORE_GAP_LIMIT, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, MAX_MEMO_LEN, MAX_SWAP_INPUTS,
+    PK_LEN,
 };
 use scruple_cash_wallet::{
     verify_federation_info, verify_merkle_root_response, FederationBalance, FederationRecord,
@@ -1055,6 +1056,13 @@ fn federation_info_quorum_digest(info: &FederationInfo, include_trees: bool) -> 
     h.update(&info.l1_policy.melt_timeout_secs.to_le_bytes());
     h.update(&info.l1_policy.late_deposit_monitor_secs.to_le_bytes());
 
+    // Canonical effective supported lock tags: empty (legacy mint) normalizes to [0x01, 0x02]
+    // so mixed old + new-disabled guardians agree during rolling upgrades, while a single
+    // Byzantine guardian advertising 0x03 cannot defeat quorum capability verification.
+    let lock_tags = info.effective_supported_lock_tags();
+    h.update(&(lock_tags.len() as u32).to_le_bytes());
+    h.update(&lock_tags);
+
     if include_trees {
         h.update(&info.trees.active_tree_id.to_le_bytes());
         let mut retired: Vec<_> = info.trees.retired_trees.iter().collect();
@@ -1761,6 +1769,24 @@ impl EcashSession {
     /// Network this session is bound to (`Mainnet`, `Testnet`, or `Devnet`).
     pub fn network(&self) -> Network {
         self.network
+    }
+
+    /// This wallet's 83-byte SQIsign Round-3 Level 1 public key used for P2PK/HTLC locks.
+    pub fn sqisign_pubkey(&self) -> [u8; PK_LEN] {
+        self.wallet.sqisign_pubkey()
+    }
+
+    /// Return whether a joined federation advertises support for conditional lock descriptor `tag`
+    /// (e.g. `LOCK_TAG_P2PK = 0x01`, `LOCK_TAG_HTLC = 0x02`, `LOCK_TAG_HTLC_SHA256 = 0x03`).
+    pub fn federation_supports_lock_tag(&self, fed_id: &str, tag: u8) -> Result<bool, EcashError> {
+        let fed_hex = self.resolve_federation_id(fed_id)?;
+        let rec = self
+            .wallet
+            .data()
+            .federations
+            .get(&fed_hex)
+            .ok_or(EcashError::FederationNotFound(fed_hex))?;
+        Ok(rec.info.supports_lock_tag(tag))
     }
 
     /// Offline zero-network preview of a `scashA...` token (or URI-prefixed variant).
@@ -2842,7 +2868,151 @@ impl EcashSession {
 
         let rt = runtime()?;
         let send_res = rt.block_on(self.wallet.send(&fed_hash, amount_grains, memo_str))?;
+        self.finalize_send_result(fed_hex, memo_str, consolidated_swaps, send_res)
+    }
 
+    /// Create a post-quantum BLAKE3 HTLC-locked note (`0x02`) on `fed_id`.
+    ///
+    /// - Automatically consolidates fragmented notes if >4 inputs would prevent coin selection.
+    /// - Persists the outgoing locked token in the encrypted SDK outbox (`has_lock_descriptor = true`)
+    ///   and records a `Sent` entry in `activity.json`.
+    pub fn htlc_create_note(
+        &mut self,
+        fed_id: &str,
+        amount_grains: u64,
+        htlc_digest: Hash32,
+        receiver_pk: [u8; PK_LEN],
+        locktime_offset_secs: u64,
+        memo: Option<&str>,
+    ) -> Result<(SendTokenResult, HtlcLock), EcashError> {
+        let memo_str = memo.unwrap_or("").trim();
+        let (fed_hex, fed_hash, consolidated_swaps) = self.prepare_htlc_send(
+            fed_id,
+            amount_grains,
+            locktime_offset_secs,
+            memo_str,
+            LOCK_TAG_HTLC,
+        )?;
+        let rt = runtime()?;
+        let (send_res, lock) = rt.block_on(self.wallet.htlc_create_note(
+            &fed_hash,
+            amount_grains,
+            htlc_digest,
+            receiver_pk,
+            locktime_offset_secs,
+            memo_str,
+        ))?;
+        let res = self.finalize_send_result(fed_hex, memo_str, consolidated_swaps, send_res)?;
+        Ok((res, lock))
+    }
+
+    /// Create a Lightning-compatible SHA-256 HTLC-locked note (`0x03`) on `fed_id`.
+    ///
+    /// - Verifies the federation's quorum `/v1/info` advertises `LOCK_TAG_HTLC_SHA256` (`0x03`)
+    ///   before consolidating notes or locking funds.
+    /// - Automatically consolidates fragmented notes if >4 inputs would prevent coin selection.
+    /// - Persists the outgoing locked token in the encrypted SDK outbox (`has_lock_descriptor = true`)
+    ///   and records a `Sent` entry in `activity.json`.
+    pub fn htlc_create_sha256_note(
+        &mut self,
+        fed_id: &str,
+        amount_grains: u64,
+        payment_hash: Hash32,
+        receiver_pk: [u8; PK_LEN],
+        locktime_offset_secs: u64,
+        memo: Option<&str>,
+    ) -> Result<(SendTokenResult, HtlcSha256Lock), EcashError> {
+        let memo_str = memo.unwrap_or("").trim();
+        let (fed_hex, fed_hash, consolidated_swaps) = self.prepare_htlc_send(
+            fed_id,
+            amount_grains,
+            locktime_offset_secs,
+            memo_str,
+            LOCK_TAG_HTLC_SHA256,
+        )?;
+        let rt = runtime()?;
+        let (send_res, lock) = rt.block_on(self.wallet.htlc_create_sha256_note(
+            &fed_hash,
+            amount_grains,
+            payment_hash,
+            receiver_pk,
+            locktime_offset_secs,
+            memo_str,
+        ))?;
+        let res = self.finalize_send_result(fed_hex, memo_str, consolidated_swaps, send_res)?;
+        Ok((res, lock))
+    }
+
+    fn prepare_htlc_send(
+        &mut self,
+        fed_id: &str,
+        amount_grains: u64,
+        locktime_offset_secs: u64,
+        memo_str: &str,
+        required_lock_tag: u8,
+    ) -> Result<(String, Hash32, usize), EcashError> {
+        if amount_grains == 0 {
+            return Err(EcashError::InvalidArgument(
+                "send amount must be at least 1 grain".into(),
+            ));
+        }
+        if locktime_offset_secs == 0 {
+            return Err(EcashError::InvalidArgument(
+                "HTLC locktime_offset_secs must be > 0 to prevent permanent lockup".into(),
+            ));
+        }
+        if memo_str.len() > MAX_MEMO_LEN {
+            return Err(EcashError::InvalidArgument(format!(
+                "memo length {} bytes exceeds maximum {MAX_MEMO_LEN} bytes",
+                memo_str.len()
+            )));
+        }
+
+        let fed_hex = self.resolve_federation_id(fed_id)?;
+        let fed_hash = parse_hash32(&fed_hex)?;
+
+        let swap_fee = self
+            .wallet
+            .data()
+            .federations
+            .get(&fed_hex)
+            .map(|r| r.info.fees.swap_fee_grains)
+            .ok_or_else(|| EcashError::FederationNotFound(fed_hex.clone()))?;
+        let needed = amount_grains
+            .checked_add(swap_fee)
+            .ok_or_else(|| EcashError::InvalidArgument("send amount overflow".into()))?;
+
+        let mut consolidated_swaps = 0usize;
+        if !self.can_select_in_single_tree(&fed_hash, needed) {
+            // Check fresh federation capability BEFORE spending swap fees on consolidation.
+            let rt = runtime()?;
+            let info = rt.block_on(self.wallet.sync_federation(&fed_hash))?;
+            if !info.supports_lock_tag(required_lock_tag) {
+                return Err(EcashError::Wallet(format!(
+                    "HTLC error: federation {fed_hex} does not advertise support for lock tag 0x{required_lock_tag:02x} (supported: {:?}); refusing to lock funds",
+                    info.effective_supported_lock_tags()
+                )));
+            }
+            let quote = self.max_sendable_quote(&fed_hex)?;
+            if quote.max_after_consolidation_grains < amount_grains {
+                return Err(EcashError::InsufficientBalance {
+                    needed,
+                    available: self.wallet.balance_for_federation(&fed_hash),
+                });
+            }
+            consolidated_swaps = self.consolidate_until(&fed_hex, &fed_hash, Some(needed))?;
+        }
+
+        Ok((fed_hex, fed_hash, consolidated_swaps))
+    }
+
+    fn finalize_send_result(
+        &mut self,
+        fed_hex: String,
+        memo_str: &str,
+        consolidated_swaps: usize,
+        send_res: scruple_cash_wallet::SendResult,
+    ) -> Result<SendTokenResult, EcashError> {
         let outgoing_id = send_res.sent_id;
         let created_unix = self
             .wallet
@@ -3266,6 +3436,12 @@ impl EcashSession {
         auto_join: bool,
     ) -> Result<ReceiveTokenResult, EcashError> {
         let preview = decode_token_preview(raw_input)?;
+        if preview.has_htlc_lock() {
+            return Err(EcashError::Wallet(
+                "HTLC error: HTLC-locked notes cannot be claimed via plain receive(); use htlc_claim() or htlc_refund()"
+                    .into(),
+            ));
+        }
         let expected_fed_hash = parse_hash32(&preview.fed_id)?;
         let mut auto_joined = false;
 
@@ -3281,36 +3457,86 @@ impl EcashSession {
         // Check before receiving whether this token matches one of our own Unclaimed sent tokens
         // so we can record `Reclaimed` activity accurately (SDK `wallet.receive()` automatically
         // transitions matching `sent_tokens` entries to `SentTokenState::ReclaimedBySelf`).
-        let matched_sent_id: Option<String> = {
-            let parsed_nfs = TokenV1::decode_string(&preview.normalized_token)
-                .ok()
-                .and_then(|t| compute_token_nullifiers(&t).ok());
-            self.wallet
-                .data()
-                .sent_tokens
-                .values()
-                .find(|st| {
-                    st.fed_id == expected_fed_hash
-                        && st.state == SentTokenState::Unclaimed
-                        && (st.token == preview.normalized_token
-                            || parsed_nfs.as_ref().is_some_and(|(tid, _, nfs)| {
-                                st.tree_id == *tid && nfs.contains(&st.nullifier)
-                            }))
-                })
-                .map(|st| st.id.clone())
-        };
+        let matched_sent_id = self.find_matching_unclaimed_sent_id(&preview, expected_fed_hash);
 
         let rt = runtime()?;
         let (note, _swap) = rt.block_on(self.wallet.receive(&preview.normalized_token))?;
-        let fee_grains = preview.total_amount_grains.saturating_sub(note.amount);
+        self.finalize_receive_result(&preview, note, matched_sent_id, auto_joined, false)
+    }
 
+    /// Claim an incoming HTLC-locked token (BLAKE3 `0x02` or Lightning SHA-256 `0x03`) by
+    /// supplying the 32-byte preimage.
+    pub fn htlc_claim(
+        &mut self,
+        raw_input: &str,
+        preimage: Hash32,
+    ) -> Result<ReceiveTokenResult, EcashError> {
+        let preview = decode_token_preview(raw_input)?;
+        let expected_fed_hash = parse_hash32(&preview.fed_id)?;
+        if !self.wallet.data().federations.contains_key(&preview.fed_id) {
+            return Err(EcashError::FederationNotFound(preview.fed_id.clone()));
+        }
+        let matched_sent_id = self.find_matching_unclaimed_sent_id(&preview, expected_fed_hash);
+        let rt = runtime()?;
+        let (note, _swap) =
+            rt.block_on(self.wallet.htlc_claim(&preview.normalized_token, preimage))?;
+        self.finalize_receive_result(&preview, note, matched_sent_id, false, false)
+    }
+
+    /// Reclaim an expired HTLC (`0x02` or `0x03`) or P2PK (`0x01`) token after federation
+    /// consensus `epoch_timestamp >= locktime`.
+    pub fn htlc_refund(&mut self, raw_input: &str) -> Result<ReceiveTokenResult, EcashError> {
+        let preview = decode_token_preview(raw_input)?;
+        let expected_fed_hash = parse_hash32(&preview.fed_id)?;
+        if !self.wallet.data().federations.contains_key(&preview.fed_id) {
+            return Err(EcashError::FederationNotFound(preview.fed_id.clone()));
+        }
+        let matched_sent_id = self.find_matching_unclaimed_sent_id(&preview, expected_fed_hash);
+        let rt = runtime()?;
+        let (note, _swap) = rt.block_on(self.wallet.htlc_refund(&preview.normalized_token))?;
+        self.finalize_receive_result(&preview, note, matched_sent_id, false, true)
+    }
+
+    fn find_matching_unclaimed_sent_id(
+        &self,
+        preview: &TokenPreview,
+        expected_fed_hash: Hash32,
+    ) -> Option<String> {
+        let parsed_nfs = TokenV1::decode_string(&preview.normalized_token)
+            .ok()
+            .and_then(|t| compute_token_nullifiers(&t).ok());
+        self.wallet
+            .data()
+            .sent_tokens
+            .values()
+            .find(|st| {
+                st.fed_id == expected_fed_hash
+                    && st.state == SentTokenState::Unclaimed
+                    && (st.token == preview.normalized_token
+                        || parsed_nfs.as_ref().is_some_and(|(tid, _, nfs)| {
+                            st.tree_id == *tid && nfs.contains(&st.nullifier)
+                        }))
+            })
+            .map(|st| st.id.clone())
+    }
+
+    fn finalize_receive_result(
+        &mut self,
+        preview: &TokenPreview,
+        note: WalletNote,
+        matched_sent_id: Option<String>,
+        auto_joined: bool,
+        force_reclaimed_activity: bool,
+    ) -> Result<ReceiveTokenResult, EcashError> {
+        let fee_grains = preview.total_amount_grains.saturating_sub(note.amount);
+        let kind = if force_reclaimed_activity || matched_sent_id.is_some() {
+            EcashActivityKind::Reclaimed
+        } else {
+            EcashActivityKind::Received
+        };
         let act = EcashActivityRecord {
             id: random_id("act"),
-            kind: if matched_sent_id.is_some() {
-                EcashActivityKind::Reclaimed
-            } else {
-                EcashActivityKind::Received
-            },
+            kind,
             fed_id: preview.fed_id.clone(),
             amount_grains: note.amount,
             fee_grains,
@@ -3774,6 +4000,8 @@ impl EcashSession {
             info.fees.swap_fee_grains,
         );
 
+        let supported_lock_tags = info.effective_supported_lock_tags();
+
         FederationSummary {
             federation_id: fed_hex.to_string(),
             display_name: display_name_for_federation(self.network, &rec.guardian_urls, fed_hex),
@@ -3813,6 +4041,7 @@ impl EcashSession {
             soft_balance_cap_grains: rec.soft_balance_cap_grains,
             is_default: is_default_mint_urls(self.network, &rec.guardian_urls),
             needs_consolidation: total_bearer_in > max_single_in,
+            supported_lock_tags,
         }
     }
 
@@ -4759,6 +4988,7 @@ mod tests {
                 epoch_id: 1,
                 epoch_timestamp: 1_750_000_000,
                 bft_epoch_seq: None,
+                supported_lock_tags: vec![],
             }
         };
 
@@ -4990,6 +5220,7 @@ mod tests {
             epoch_id: 1,
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
+            supported_lock_tags: vec![],
         };
         let info_body = serde_json::to_string(&info).unwrap();
 
@@ -5139,6 +5370,7 @@ mod tests {
             epoch_id: 1,
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
+            supported_lock_tags: vec![],
         };
         let info_body = serde_json::to_string(&info).unwrap();
 
@@ -5348,6 +5580,7 @@ mod tests {
             epoch_id: 5,
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
+            supported_lock_tags: vec![],
         };
 
         // 1. Byzantine guardian tampers fee + inflates unattested epoch_id: honest 3-of-4 quorum MUST win.
@@ -5632,6 +5865,7 @@ mod tests {
                 epoch_id: 1,
                 epoch_timestamp: 1_750_000_000,
                 bft_epoch_seq: None,
+                supported_lock_tags: vec![],
             }
         };
 
@@ -5978,5 +6212,148 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn federation_info_supports_lock_tag_and_quorum_digest_rolling_upgrade_compat() {
+        use scruple_cash_core::{
+            compute_federation_id, CustodyConfig, CustodyMode, FederationInfo, FederationStatus,
+            FeePolicy, GuardianDescriptor, L1Policy, MintLimits, Network as CoreNetwork, TreesInfo,
+            LOCK_TAG_P2PK, SUITE_PQ_STARK_BLAKE3,
+        };
+
+        let make_guardian = |id: u8, seed: u8| {
+            let (cold_pk, _) = crate::crypto::generate_keypair_from_seed([seed; 32]);
+            let (hot_pk, _) = crate::crypto::generate_keypair_from_seed([seed.wrapping_add(1); 32]);
+            GuardianDescriptor {
+                guardian_id: id,
+                name: format!("g{id}"),
+                url: format!("https://g{id}.fed.example"),
+                mldsa65_pk: vec![seed; 1952],
+                cold_master_pk: cold_pk,
+                hot_master_pk: hot_pk,
+            }
+        };
+        let guardians = vec![
+            make_guardian(0, 0x10),
+            make_guardian(1, 0x20),
+            make_guardian(2, 0x30),
+            make_guardian(3, 0x40),
+        ];
+        let fed_id = compute_federation_id(3, 4, SUITE_PQ_STARK_BLAKE3, &guardians).unwrap();
+        let legacy = FederationInfo {
+            federation_id: fed_id,
+            network: CoreNetwork::Testnet,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            status: FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: CustodyConfig {
+                mode: CustodyMode::FederatedXsl2Tiered,
+                threshold: 3,
+                guardians_total: 4,
+                guardians,
+                cold_vault_addrs: vec!["txsl1zcold".into()],
+                hot_pool_addrs: vec!["txsl1zhot".into()],
+                hot_pool_cap_grains: 1_000_000,
+                hot_hourly_rate_limit_grains: 100_000,
+                hot_daily_rate_limit_grains: 500_000,
+                hot_refill_threshold_grains: 50_000,
+            },
+            trees: TreesInfo {
+                active_tree_id: 1,
+                retired_trees: vec![],
+            },
+            fees: FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 5_000,
+            },
+            limits: MintLimits {
+                min_mint_grains: 5_000,
+                max_mint_grains: 100_000_000_000,
+                min_melt_grains: 5_000,
+                max_melt_grains: 50_000_000_000,
+                max_stark_proof_bytes: 65_536,
+                max_total_deposits_grains: None,
+            },
+            l1_policy: L1Policy {
+                standard_confirmations: 1,
+                fast_confirmations: None,
+                fast_mint_max_grains: 0,
+                melt_batch_interval_secs: 120,
+                melt_timeout_secs: 86_400,
+                late_deposit_monitor_secs: 2_592_000,
+            },
+            epoch_id: 1,
+            epoch_timestamp: 1_750_000_000,
+            bft_epoch_seq: None,
+            supported_lock_tags: vec![],
+        };
+
+        // 1. Legacy empty supported_lock_tags implicitly supports [0x01, 0x02] only.
+        assert!(legacy.supports_lock_tag(LOCK_TAG_P2PK));
+        assert!(legacy.supports_lock_tag(LOCK_TAG_HTLC));
+        assert!(!legacy.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+        assert!(!legacy.supports_lock_tag(0x04));
+
+        let mut disabled = legacy.clone();
+        disabled.supported_lock_tags = vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC];
+        assert!(!disabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+
+        let mut enabled = legacy.clone();
+        enabled.supported_lock_tags = vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256];
+        assert!(enabled.supports_lock_tag(LOCK_TAG_P2PK));
+        assert!(enabled.supports_lock_tag(LOCK_TAG_HTLC));
+        assert!(enabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+        assert!(!enabled.supports_lock_tag(0x04));
+
+        // 2. Canonical digest normalizes empty -> [1, 2] and sorts/dedups tags.
+        assert_eq!(
+            federation_info_quorum_digest(&legacy, true),
+            federation_info_quorum_digest(&disabled, true)
+        );
+        let mut unsorted_enabled = enabled.clone();
+        unsorted_enabled.supported_lock_tags = vec![
+            LOCK_TAG_HTLC_SHA256,
+            LOCK_TAG_P2PK,
+            LOCK_TAG_HTLC,
+            LOCK_TAG_HTLC,
+        ];
+        assert_eq!(
+            federation_info_quorum_digest(&enabled, true),
+            federation_info_quorum_digest(&unsorted_enabled, true)
+        );
+        assert_ne!(
+            federation_info_quorum_digest(&disabled, true),
+            federation_info_quorum_digest(&enabled, true)
+        );
+
+        // 3. Rolling upgrade: 2 legacy ([]) + 1 upgraded-disabled ([1, 2]) agree on effective [1, 2].
+        let rolling = select_quorum_verified_info_from_sources(&[
+            ("https://g0.fed.example".into(), legacy.clone()),
+            ("https://g1.fed.example".into(), legacy.clone()),
+            ("https://g2.fed.example".into(), disabled.clone()),
+            ("https://g3.fed.example".into(), enabled.clone()),
+        ])
+        .expect("3-of-4 rolling-upgrade quorum should agree on [1, 2]");
+        assert!(!rolling.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+
+        // 4. Byzantine spoofing: 1 guardian advertising [1, 2, 3] cannot form quorum with 2 disabled.
+        assert!(select_quorum_verified_info_from_sources(&[
+            ("https://g0.fed.example".into(), enabled.clone()),
+            ("https://g1.fed.example".into(), disabled.clone()),
+            ("https://g2.fed.example".into(), disabled.clone()),
+        ])
+        .is_err());
+
+        // 5. Once >= 3 guardians enable 0x03, quorum advertises 0x03.
+        let quorum_enabled = select_quorum_verified_info_from_sources(&[
+            ("https://g0.fed.example".into(), disabled),
+            ("https://g1.fed.example".into(), enabled.clone()),
+            ("https://g2.fed.example".into(), enabled.clone()),
+            ("https://g3.fed.example".into(), unsorted_enabled),
+        ])
+        .expect("3-of-4 enabled quorum should advertise 0x03");
+        assert!(quorum_enabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
     }
 }
