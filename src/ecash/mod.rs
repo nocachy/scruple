@@ -17,8 +17,8 @@ pub mod types;
 
 pub use error::EcashError;
 pub use session::{
-    parse_mint_urls, rekey_ecash_passphrase, rekey_ecash_passphrase as rekey_passphrase,
-    EcashSession,
+    normalize_mint_url, parse_mint_urls, rekey_ecash_passphrase,
+    rekey_ecash_passphrase as rekey_passphrase, EcashSession,
 };
 pub use storage::{
     ecash_network_dir, ecash_root_dir, ecash_sidecar_dir, EcashDirLock, ACTIVITY_FILE, LOCK_FILE,
@@ -26,7 +26,7 @@ pub use storage::{
 };
 pub use token::{
     decode_token_preview, format_lock_descriptor_summary, format_lock_tag_name,
-    lock_descriptor_type_name, normalize_token_input,
+    lock_descriptor_type_name, normalize_token_input, strip_prefix_ignore_ascii_case,
 };
 pub use types::{
     compute_htlc_digest, compute_htlc_sha256_digest, effective_supported_lock_tags, ClaimResult,

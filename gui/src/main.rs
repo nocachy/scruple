@@ -171,6 +171,20 @@ pub(crate) fn fmt_xsl(grains: u64) -> String {
     }
 }
 
+/// Plain trimmed decimal XSL string without trailing `.00` (e.g. `150_000_000` -> `"1.5"`,
+/// `100_000_000` -> `"1"`), used for form inputs and canonical `scruple:<addr>?amount=` URIs.
+pub(crate) fn format_xsl_plain(grains: u64) -> String {
+    let whole = grains / GRAINS_PER_SCRUPLE;
+    let frac = grains % GRAINS_PER_SCRUPLE;
+    if frac == 0 {
+        whole.to_string()
+    } else {
+        format!("{whole}.{frac:08}")
+            .trim_end_matches('0')
+            .to_string()
+    }
+}
+
 pub(crate) fn fmt_xsl_sym(grains: u64) -> String {
     format!("{SYMBOL} {} {TICKER}", fmt_xsl(grains))
 }
@@ -1868,7 +1882,8 @@ impl ScrupleApp {
         // Enforce strict per-view camera lifecycle: close any camera not belonging to the visible flow.
         if !(self.tab == Tab::Send
             && self.ecash.send_pocket == MoneyPocket::Saving
-            && self.dialog.is_none())
+            && self.dialog.is_none()
+            && self.ecash.modal.is_none())
             && self.view.send_qr_scanner.is_visible()
         {
             self.view.send_qr_scanner.stop();
@@ -1878,7 +1893,8 @@ impl ScrupleApp {
             && self.ecash.send_pocket == MoneyPocket::Spending
             && !self.ecash.send_in_flight
             && self.ecash.last_sent_token.is_none()
-            && self.dialog.is_none())
+            && self.dialog.is_none()
+            && self.ecash.modal.is_none())
             && self.ecash.send_req_scanner.is_visible()
         {
             self.ecash.send_req_scanner.stop();
@@ -1887,7 +1903,8 @@ impl ScrupleApp {
             && self.ecash.receive_pocket == MoneyPocket::Spending
             && !self.ecash.receive_in_flight
             && self.ecash.last_received.is_none()
-            && self.dialog.is_none())
+            && self.dialog.is_none()
+            && self.ecash.modal.is_none())
             && self.ecash.receive_scanner.is_visible()
         {
             self.ecash.receive_scanner.stop();
@@ -1899,17 +1916,23 @@ impl ScrupleApp {
             && self.ecash.withdraw_dest_mode == ecash::WithdrawDestMode::CustomAddress
             && !self.ecash.transfer_in_flight
             && self.ecash.active_withdrawal_quote_id.is_none()
-            && self.ecash.last_completed_transfer.is_none())
+            && self.ecash.last_completed_transfer.is_none()
+            && self.dialog.is_none()
+            && self.ecash.modal.is_none())
             && self.ecash.withdraw_addr_scanner.is_visible()
         {
             self.ecash.withdraw_addr_scanner.stop();
         }
-        if !matches!(self.ecash.modal, Some(ecash::EcashModal::JoinMint { .. }))
+        if !(matches!(self.ecash.modal, Some(ecash::EcashModal::JoinMint { .. }))
+            && self.dialog.is_none())
             && self.ecash.mint_url_scanner.is_visible()
         {
             self.ecash.mint_url_scanner.stop();
         }
-        if !(self.tab == Tab::Multisig && self.multisig.show_send_form)
+        if !(self.tab == Tab::Multisig
+            && self.multisig.show_send_form
+            && self.dialog.is_none()
+            && self.ecash.modal.is_none())
             && self.multisig.spend_to_scanner.is_visible()
         {
             self.multisig.spend_to_scanner.stop();
@@ -6246,12 +6269,18 @@ mod tests {
             Some(ChainQrError::WrongNetwork(_))
         ));
 
-        // Scanning an eCash bearer token in Send Saving flags IsEcashToken without clobbering address
+        // Scanning an eCash bearer token in Send Saving flags IsEcashToken(token) without clobbering address
         assert!(!app.apply_chain_send_qr_or_paste(&valid_token, true));
         assert_eq!(app.view.send_to, dev_addr);
+        match &app.view.send_scanned_wrong_type {
+            Some(ChainQrError::IsEcashToken(tok)) => assert_eq!(tok.as_str(), valid_token),
+            other => panic!("expected IsEcashToken carrying payload, got {other:?}"),
+        }
+        // Scanning a raw animated QR chunk frame does NOT misclassify as Shared Vault pairing
+        assert!(!app.apply_chain_send_qr_or_paste("xslms1:c:1234:1/3:scashAabc", true));
         assert_eq!(
             app.view.send_scanned_wrong_type,
-            Some(ChainQrError::IsEcashToken)
+            Some(ChainQrError::IsAnimatedQrChunk)
         );
         app.view.send_qr_scanner.stop();
         app.view.send_scanned_wrong_type = None;
@@ -6380,6 +6409,249 @@ mod tests {
             assert!(mint_texts.iter().any(|t| t == "Scan QR"));
         }
         app.ecash.modal = None;
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn qr_review_regressions_unjoined_mint_camera_guards_switch_and_toggle_sync() {
+        use crate::ecash::{EcashModal, TransferDirection, WithdrawDestMode};
+        use eframe::egui::{Event, Modifiers, PointerButton, Pos2, Rect, Vec2};
+
+        fn find_text_center(out: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+            fn visit(shape: &egui::Shape, needle: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text.contains(needle) => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| visit(s, needle)),
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+        }
+
+        let (mut app, tmp_dir) = make_headless_test_app("qr_review_regressions", Tab::Send);
+        let mut ecash_snap = make_rich_ecash_snapshot();
+        let fed_a = ecash_snap.federations[0].federation_id.clone();
+        ecash_snap.federations[0].available_grains = 250_000_000;
+        let fed_b = "fe".repeat(32);
+        assert_ne!(fed_a, fed_b);
+
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(ecash_snap.clone());
+        app.ecash.send_fed_id = Some(fed_a.clone());
+
+        let snap = make_rich_ui_snapshot();
+        let ctx = egui::Context::default();
+        let run_frame = |app: &mut ScrupleApp, events: Vec<Event>| -> egui::FullOutput {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 860.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+            out.textures_delta.clear();
+            out
+        };
+        let click_at = |app: &mut ScrupleApp, pos: Pos2| {
+            run_frame(app, vec![Event::PointerMoved(pos)]);
+            run_frame(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        };
+
+        // 1. Blocking regression: scanning an unjoined-mint eCash request MUST clear send_fed_id,
+        //    never silently fall back to Mint A (even across renders or snapshot updates), disable
+        //    Create Payment, offer pre-filled Add Requested Mint, and auto-unlock once joined.
+        app.tab = Tab::Send;
+        app.ecash.send_pocket = MoneyPocket::Spending;
+        let unjoined_uri = format!(
+            "scruple-ecash:{fed_b}?amount=50000000&mint=https%3A%2F%2Fmint-b.example%2F&memo=Dinner"
+        );
+        let req = crate::qr_uri::parse_ecash_request_qr(&unjoined_uri).expect("parse unjoined req");
+        app.apply_ecash_payment_request(&req);
+        assert_eq!(app.ecash.send_fed_id, None);
+        assert_eq!(app.ecash.send_unjoined_request.as_ref(), Some(&req));
+        assert_eq!(app.ecash.send_amount, "0.5");
+        assert_eq!(app.ecash.send_memo, "Dinner");
+
+        // Render twice — Compose must NOT fall back to Mint A!
+        let _ = run_frame(&mut app, vec![]);
+        let out = run_frame(&mut app, vec![]);
+        let texts = collect_painted_texts(&out);
+        assert_eq!(app.ecash.send_fed_id, None);
+        assert!(texts
+            .iter()
+            .any(|t| t.contains("Requested mint not joined")));
+        assert!(texts.iter().any(|t| t.contains("Not joined")));
+        assert!(texts.iter().any(|t| t == "Add Requested Mint"));
+
+        // Clicking Create Payment while blocked must do nothing (send_in_flight stays false)
+        if let Some(btn_pos) = find_text_center(&out, "Create Payment") {
+            click_at(&mut app, btn_pos);
+        }
+        assert!(!app.ecash.send_in_flight);
+        assert_eq!(app.ecash.send_fed_id, None);
+
+        // Background snapshot update containing only Mint A must STILL keep send_fed_id == None
+        app.ecash
+            .apply_snapshot(ecash_snap.clone(), std::collections::HashMap::new());
+        assert_eq!(app.ecash.send_fed_id, None);
+        assert!(app.ecash.send_unjoined_request.is_some());
+
+        // Clicking "Add Requested Mint" opens JoinMint pre-filled with the requested mint URL
+        let out = run_frame(&mut app, vec![]);
+        let add_pos = find_text_center(&out, "Add Requested Mint").expect("Add Requested Mint btn");
+        click_at(&mut app, add_pos);
+        match &app.ecash.modal {
+            Some(EcashModal::JoinMint { urls_input, .. }) => {
+                assert_eq!(urls_input, "https://mint-b.example");
+            }
+            other => panic!(
+                "expected pre-filled JoinMint modal, got {:?}",
+                other.is_some()
+            ),
+        }
+        app.ecash.modal = None;
+
+        // Once Mint B joins and appears in the snapshot, send_unjoined_request auto-resolves to Mint B!
+        let mut snap_with_b = ecash_snap.clone();
+        let mut fed_b_summary = snap_with_b.federations[0].clone();
+        fed_b_summary.federation_id = fed_b.clone();
+        fed_b_summary.display_name = "Mint B".into();
+        snap_with_b.federations.push(fed_b_summary);
+        app.ecash
+            .apply_snapshot(snap_with_b, std::collections::HashMap::new());
+        assert_eq!(app.ecash.send_unjoined_request, None);
+        assert_eq!(app.ecash.send_fed_id.as_deref(), Some(fed_b.as_str()));
+        assert_eq!(app.ecash.send_amount, "0.5");
+        assert_eq!(app.ecash.send_memo, "Dinner");
+
+        // 2. Send → Saving scanning a static eCash token carries payload on "Switch to Receive → Spending"
+        let fed_a_bytes: [u8; 32] = hex::decode(&fed_a).unwrap().try_into().unwrap();
+        let valid_token = build_valid_test_ecash_token(
+            fed_a_bytes,
+            "https://testnet-mint.scruple.money",
+            "Tea",
+            12_500_000,
+        );
+        app.tab = Tab::Send;
+        app.ecash.send_pocket = MoneyPocket::Saving;
+        app.ecash.receive_input.clear();
+        assert!(!app.apply_chain_send_qr_or_paste(&valid_token, true));
+        let _ = run_frame(&mut app, vec![]);
+        let out = run_frame(&mut app, vec![]);
+        let switch_pos = find_text_center(&out, "Switch to Receive → Spending")
+            .expect("Switch to Receive → Spending button");
+        click_at(&mut app, switch_pos);
+        assert_eq!(app.tab, Tab::Receive);
+        assert_eq!(app.ecash.receive_pocket, MoneyPocket::Spending);
+        assert_eq!(app.ecash.receive_input, valid_token);
+        let recv_out = run_frame(&mut app, vec![]);
+        let recv_texts = collect_painted_texts(&recv_out);
+        assert!(
+            recv_texts.iter().any(|t| t.contains("Accept 0.125")),
+            "Switching from Send Saving with scanned token must land directly on Preview: {recv_texts:?}"
+        );
+
+        // 3. Camera lifecycle guards stop mint_url_scanner, spend_to_scanner, and withdraw_addr_scanner
+        //    whenever a global Dialog opens.
+        let dev_addr =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x31u8; 32]);
+        app.tab = Tab::Mints;
+        app.open_join_mint_modal();
+        app.ecash.mint_url_scanner.error = Some("simulated camera panel".into());
+        assert!(app.ecash.mint_url_scanner.is_visible());
+        app.dialog = Some(Dialog::Qr {
+            address: dev_addr.clone(),
+            payment_uri: None,
+            amount_grains: None,
+        });
+        let _ = run_frame(&mut app, vec![]);
+        assert!(
+            !app.ecash.mint_url_scanner.is_visible(),
+            "mint_url_scanner must stop when a global Dialog opens"
+        );
+        app.ecash.modal = None;
+        app.dialog = None;
+
+        app.tab = Tab::Multisig;
+        app.multisig.show_send_form = true;
+        app.multisig.spend_to_scanner.error = Some("simulated camera panel".into());
+        assert!(app.multisig.spend_to_scanner.is_visible());
+        app.dialog = Some(Dialog::Qr {
+            address: dev_addr.clone(),
+            payment_uri: None,
+            amount_grains: None,
+        });
+        let _ = run_frame(&mut app, vec![]);
+        assert!(
+            !app.multisig.spend_to_scanner.is_visible(),
+            "spend_to_scanner must stop when a global Dialog opens"
+        );
+        app.dialog = None;
+
+        app.tab = Tab::Transfer;
+        app.ecash.transfer_dir = TransferDirection::Withdraw;
+        app.ecash.withdraw_options_open = true;
+        app.ecash.withdraw_dest_mode = WithdrawDestMode::CustomAddress;
+        app.ecash.withdraw_addr_scanner.error = Some("simulated camera panel".into());
+        assert!(app.ecash.withdraw_addr_scanner.is_visible());
+        app.dialog = Some(Dialog::Qr {
+            address: dev_addr,
+            payment_uri: None,
+            amount_grains: None,
+        });
+        let _ = run_frame(&mut app, vec![]);
+        assert!(
+            !app.ecash.withdraw_addr_scanner.is_visible(),
+            "withdraw_addr_scanner must stop when a global Dialog opens"
+        );
+        app.dialog = None;
+
+        // 4. Dialog::EcashTokenQr animated QR toggle syncs back to app.ecash.send_qr_animated
+        let medium_token = format!("scashA{}", "AbCdEf0123456789".repeat(55));
+        assert!(medium_token.len() > crate::ui_kit::ADAPTIVE_QR_ANIMATED_OPT_IN_CHARS);
+        assert!(medium_token.len() <= scruple::multisig_qr::MAX_SINGLE_QR_CHARS);
+        app.ecash.send_qr_animated = false;
+        app.dialog = Some(Dialog::EcashTokenQr {
+            amount_grains: 50_000_000,
+            memo: "Sync test".into(),
+            token: Zeroizing::new(medium_token),
+            animated_mode: app.ecash.send_qr_animated,
+        });
+        let _ = run_frame(&mut app, vec![]);
+        let dlg_out = run_frame(&mut app, vec![]);
+        let chk_pos = find_text_center(&dlg_out, "Animated QR mode")
+            .expect("Animated QR mode checkbox in Dialog::EcashTokenQr");
+        click_at(&mut app, chk_pos);
+        assert!(
+            app.ecash.send_qr_animated,
+            "Toggling Animated QR mode in Dialog::EcashTokenQr must sync to ecash.send_qr_animated"
+        );
+        app.dialog = None;
 
         shutdown_headless_test_app(app, tmp_dir);
     }

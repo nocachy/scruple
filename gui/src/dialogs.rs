@@ -1810,10 +1810,15 @@ impl ScrupleApp {
                         && token.len() <= scruple::multisig_qr::MAX_SINGLE_QR_CHARS
                     {
                         ui.add_space(6.0);
-                        ui.checkbox(
-                            animated_mode,
-                            "Animated QR mode (larger modules for desktop webcams)",
-                        );
+                        if ui
+                            .checkbox(
+                                animated_mode,
+                                "Animated QR mode (larger modules for desktop webcams)",
+                            )
+                            .changed()
+                        {
+                            self.ecash.send_qr_animated = *animated_mode;
+                        }
                     }
                     ui.add_space(12.0);
                     let copied = self.was_just_copied("modal_ecash_qr_copy");

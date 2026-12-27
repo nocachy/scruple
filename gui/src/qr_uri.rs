@@ -5,25 +5,15 @@
 //! (`scashA...` bearer tokens & `scruple-ecash:` checkout payment requests).
 
 use scruple::crypto::{parse_address_for_network, Hash32};
-use scruple::ecash::{decode_token_preview, parse_mint_urls, MAX_MEMO_LEN};
-use scruple::multisig_qr::XSLMS_PREFIX;
-use scruple::params::{Network, GRAINS_PER_SCRUPLE};
+use scruple::ecash::{
+    decode_token_preview, normalize_mint_url, parse_mint_urls, strip_prefix_ignore_ascii_case,
+    MAX_MEMO_LEN,
+};
+use scruple::multisig_qr::{ChunkedQrAssembler, XSLMS_PREFIX};
+use scruple::params::Network;
+use zeroize::Zeroizing;
 
-use crate::parse_scruples;
-
-/// Format a `grains` amount as a clean trimmed decimal XSL string (e.g. `150_000_000` -> `"1.5"`,
-/// `100_000_000` -> `"1"`), matching `scruple-pay::format_grains_as_xsl`.
-pub fn format_xsl_trimmed(grains: u64) -> String {
-    let whole = grains / GRAINS_PER_SCRUPLE;
-    let frac = grains % GRAINS_PER_SCRUPLE;
-    if frac == 0 {
-        whole.to_string()
-    } else {
-        format!("{whole}.{frac:08}")
-            .trim_end_matches('0')
-            .to_string()
-    }
-}
+use crate::{format_xsl_plain, parse_scruples};
 
 /// Format a canonical on-chain Scruple payment QR payload:
 /// - Plain address when `amount_grains` is `None` or `Some(0)` (smallest QR, universal support).
@@ -31,7 +21,7 @@ pub fn format_xsl_trimmed(grains: u64) -> String {
 pub fn format_chain_payment_uri(address: &str, amount_grains: Option<u64>) -> String {
     let clean = address.trim();
     match amount_grains {
-        Some(g) if g > 0 => format!("scruple:{clean}?amount={}", format_xsl_trimmed(g)),
+        Some(g) if g > 0 => format!("scruple:{clean}?amount={}", format_xsl_plain(g)),
         _ => clean.to_string(),
     }
 }
@@ -52,7 +42,8 @@ pub struct ParsedChainQr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainQrError {
     Empty,
-    IsEcashToken,
+    IsEcashToken(Zeroizing<String>),
+    IsAnimatedQrChunk,
     IsEcashRequest(ParsedEcashRequest),
     IsMultisigPayload,
     WrongNetwork(String),
@@ -64,8 +55,12 @@ impl ChainQrError {
     pub fn user_message(&self) -> String {
         match self {
             Self::Empty => "Scanned QR code is empty.".into(),
-            Self::IsEcashToken => {
+            Self::IsEcashToken(_) => {
                 "That's an eCash payment code — switch to Receive → Spending to claim it.".into()
+            }
+            Self::IsAnimatedQrChunk => {
+                "That's an animated QR code (eCash payment or Shared Vault) — scan it in Receive → Spending or Shared Vaults."
+                    .into()
             }
             Self::IsEcashRequest(_) => {
                 "That's an eCash payment request — switch to Send → Spending to pay it.".into()
@@ -117,15 +112,6 @@ impl NonEcashQrHint {
             Self::WrongNetworkChain(msg) => msg.clone(),
             Self::Unknown => "Scanned QR is not a valid eCash payment code.".into(),
         }
-    }
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = input.get(..prefix.len())?;
-    if head.eq_ignore_ascii_case(prefix) {
-        input.get(prefix.len()..)
-    } else {
-        None
     }
 }
 
@@ -185,8 +171,12 @@ fn percent_decode_safe(input: &str, plus_as_space: bool) -> String {
 }
 
 fn is_multisig_qr_string(s: &str) -> bool {
+    let trimmed = s.trim();
+    if ChunkedQrAssembler::is_chunk_frame(trimmed) {
+        return false;
+    }
     let prefix = format!("{XSLMS_PREFIX}:");
-    strip_prefix_ignore_ascii_case(s.trim(), &prefix).is_some()
+    strip_prefix_ignore_ascii_case(trimmed, &prefix).is_some()
 }
 
 /// Parse an on-chain Scruple QR payload (raw Bech32m, legacy hex `xsl1:`/`xsl2:`, or
@@ -199,6 +189,9 @@ pub fn parse_chain_payment_qr(
     if trimmed.is_empty() {
         return Err(ChainQrError::Empty);
     }
+    if ChunkedQrAssembler::is_chunk_frame(trimmed) {
+        return Err(ChainQrError::IsAnimatedQrChunk);
+    }
     if is_multisig_qr_string(trimmed) {
         return Err(ChainQrError::IsMultisigPayload);
     }
@@ -206,7 +199,9 @@ pub fn parse_chain_payment_qr(
         return Err(ChainQrError::IsEcashRequest(req));
     }
     if decode_token_preview(trimmed).is_ok() {
-        return Err(ChainQrError::IsEcashToken);
+        return Err(ChainQrError::IsEcashToken(Zeroizing::new(
+            trimmed.to_string(),
+        )));
     }
 
     let (raw_body, raw_query) = match trimmed.split_once('?') {
@@ -254,7 +249,7 @@ pub fn parse_chain_payment_qr(
                         ));
                     }
                     amount_grains = Some(grains);
-                    amount_input = Some(format_xsl_trimmed(grains));
+                    amount_input = Some(format_xsl_plain(grains));
                 }
             }
         }
@@ -318,9 +313,8 @@ pub fn parse_ecash_request_qr(raw: &str) -> Option<ParsedEcashRequest> {
             }
             amount_grains = Some(parsed);
         } else if key.trim().eq_ignore_ascii_case("mint") {
-            let urls = parse_mint_urls(val);
-            if let Some(first) = urls.into_iter().next() {
-                mint_url = Some(first);
+            if let Some(clean_url) = normalize_mint_url(val) {
+                mint_url = Some(clean_url);
             }
         } else if key.trim().eq_ignore_ascii_case("memo") {
             let clean: String = val
@@ -363,20 +357,33 @@ pub fn classify_non_ecash_qr(raw: &str, expected_network: Network) -> NonEcashQr
     }
 }
 
-/// Extract one or more mint guardian URLs from a scanned QR payload (raw `https://...` URLs or
-/// the `mint=` parameter of a `scruple-ecash:` checkout request).
+/// Extract one or more validated `http(s)://` mint guardian URLs from a scanned QR payload
+/// (raw `https://…` URL list or the `mint=` parameter of a `scruple-ecash:` checkout request).
+/// Returns `None` for non-URL payloads (on-chain addresses, bearer tokens, multisig payloads,
+/// arbitrary text, or `scruple-ecash:` requests lacking a valid `mint=` URL).
 pub fn parse_mint_urls_qr(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if let Some(req) = parse_ecash_request_qr(trimmed) {
-        if let Some(url) = req.mint_url {
-            return Some(url);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if strip_prefix_ignore_ascii_case(trimmed, "scruple-ecash:").is_some() {
+        return parse_ecash_request_qr(trimmed).and_then(|req| req.mint_url);
+    }
+    let candidates = parse_mint_urls(trimmed);
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut validated = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let normalized = normalize_mint_url(&cand)?;
+        if !validated.contains(&normalized) {
+            validated.push(normalized);
         }
     }
-    let urls = parse_mint_urls(trimmed);
-    if urls.is_empty() {
+    if validated.is_empty() {
         None
     } else {
-        Some(urls.join("\n"))
+        Some(validated.join("\n"))
     }
 }
 
@@ -449,9 +456,13 @@ mod tests {
         let err = parse_chain_payment_qr(&testnet_addr, Network::Mainnet).unwrap_err();
         assert!(matches!(err, ChainQrError::WrongNetwork(_)));
 
-        // Multisig payload rejected with clear type error
+        // Multisig payload rejected with clear type error, while `xslms1:c:` animated chunk
+        // frames are flagged as IsAnimatedQrChunk (not misclassified as Shared Vault pairing).
         let ms_err = parse_chain_payment_qr("xslms1:i:AAAA", Network::Mainnet).unwrap_err();
         assert_eq!(ms_err, ChainQrError::IsMultisigPayload);
+        let chunk_err =
+            parse_chain_payment_qr("xslms1:c:ab12:1/3:scashAaaaa", Network::Mainnet).unwrap_err();
+        assert_eq!(chunk_err, ChainQrError::IsAnimatedQrChunk);
 
         // eCash request URI detected as IsEcashRequest
         let fed = "ab".repeat(32);
@@ -500,12 +511,41 @@ mod tests {
             parse_mint_urls_qr("https://mint.scruple.money/"),
             Some("https://mint.scruple.money".into())
         );
+        assert_eq!(
+            parse_mint_urls_qr(
+                "https://g1.mint.example/, http://127.0.0.1:8080/mint\nHTTPS://G1.MINT.EXAMPLE"
+            ),
+            Some("https://g1.mint.example\nhttp://127.0.0.1:8080/mint".into())
+        );
+
+        // Non-URL payloads and `scruple-ecash:` URIs without valid `mint=` must return None
+        let req_no_mint = format!("scruple-ecash:{fed}?amount=100000000&memo=NoMint");
+        assert_eq!(parse_mint_urls_qr(&req_no_mint), None);
+        let req_bad_mint = format!("scruple-ecash:{fed}?amount=100000000&mint=not-a-url");
+        assert_eq!(parse_mint_urls_qr(&req_bad_mint), None);
+        assert_eq!(parse_mint_urls_qr(&main_addr), None);
+        assert_eq!(
+            parse_mint_urls_qr(&format!("scruple:{main_addr}?amount=1")),
+            None
+        );
+        assert_eq!(parse_mint_urls_qr("scashAabcd1234"), None);
+        assert_eq!(parse_mint_urls_qr("xslms1:i:AAAA"), None);
+        assert_eq!(parse_mint_urls_qr("hello world"), None);
+        assert_eq!(parse_mint_urls_qr("visit https://mint.scruple.money"), None);
+        assert_eq!(parse_mint_urls_qr("https://"), None);
+        assert_eq!(parse_mint_urls_qr("ftp://mint.scruple.money"), None);
+        assert_eq!(parse_mint_urls_qr("https://user@mint.scruple.money"), None);
+        assert_eq!(parse_mint_urls_qr("https://mint.scruple.money?foo=1"), None);
 
         let hint2 = classify_non_ecash_qr(&req_uri, Network::Mainnet);
         assert!(matches!(hint2, NonEcashQrHint::EcashRequest(_)));
         assert_eq!(
             classify_non_ecash_qr("xslms1:p:abc", Network::Mainnet),
             NonEcashQrHint::MultisigPayload
+        );
+        assert_eq!(
+            classify_non_ecash_qr("xslms1:c:ab12:1/3:scashAaaaa", Network::Mainnet),
+            NonEcashQrHint::Unknown
         );
     }
 }

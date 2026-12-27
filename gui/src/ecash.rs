@@ -296,6 +296,9 @@ pub struct EcashUiState {
 
     // Send Spending state machine (Compose -> Working -> Payment Ready)
     pub send_fed_id: Option<String>,
+    /// Set when the user scans a `scruple-ecash:` payment request targeting an unjoined
+    /// federation. Blocks sending from an unrelated mint until joined or cleared.
+    pub send_unjoined_request: Option<crate::qr_uri::ParsedEcashRequest>,
     pub send_amount: String,
     pub send_memo: String,
     pub send_in_flight: bool,
@@ -382,6 +385,7 @@ impl Default for EcashUiState {
             snapshot: None,
             max_quotes: HashMap::new(),
             send_fed_id: None,
+            send_unjoined_request: None,
             send_amount: String::new(),
             send_memo: String::new(),
             send_in_flight: false,
@@ -539,6 +543,7 @@ impl EcashUiState {
         self.snapshot = None;
         self.max_quotes.clear();
         self.send_fed_id = None;
+        self.send_unjoined_request = None;
         self.send_in_flight = false;
         self.send_reclaiming = false;
         self.send_show_code = false;
@@ -702,6 +707,7 @@ impl EcashUiState {
                         EcashOutcome::SentToken(res) => {
                             self.send_amount.clear();
                             self.send_memo.clear();
+                            self.send_unjoined_request = None;
                             self.send_in_flight = false;
                             self.send_reclaiming = false;
                             self.send_show_code = false;
@@ -767,7 +773,16 @@ impl EcashUiState {
                         }
                         EcashOutcome::JoinedFederation(fed_id) => {
                             self.offline_banner = None;
-                            self.send_fed_id = Some(fed_id.clone());
+                            if self
+                                .send_unjoined_request
+                                .as_ref()
+                                .is_some_and(|r| r.fed_id.eq_ignore_ascii_case(&fed_id))
+                            {
+                                self.send_unjoined_request = None;
+                                self.send_fed_id = Some(fed_id.clone());
+                            } else if self.send_unjoined_request.is_none() {
+                                self.send_fed_id = Some(fed_id.clone());
+                            }
                             self.deposit_fed_id = Some(fed_id.clone());
                             self.withdraw_fed_id = Some(fed_id);
                             if matches!(self.modal, Some(EcashModal::JoinMint { .. })) {
@@ -856,12 +871,25 @@ impl EcashUiState {
                 .map(|f| f.federation_id.clone())
         });
 
+        if let Some(req) = &self.send_unjoined_request {
+            if let Some(matched) = snapshot
+                .federations
+                .iter()
+                .find(|f| f.federation_id.eq_ignore_ascii_case(&req.fed_id))
+            {
+                self.send_fed_id = Some(matched.federation_id.clone());
+                self.send_unjoined_request = None;
+            }
+        }
+
         let valid_fed = |opt: &Option<String>| {
             opt.as_ref()
                 .is_some_and(|id| snapshot.federations.iter().any(|f| &f.federation_id == id))
         };
 
-        if !valid_fed(&self.send_fed_id) {
+        if self.send_unjoined_request.is_some() {
+            self.send_fed_id = None;
+        } else if !valid_fed(&self.send_fed_id) {
             self.send_fed_id = default_fed.clone();
         }
         if !valid_fed(&self.deposit_fed_id) {

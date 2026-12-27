@@ -3465,7 +3465,8 @@ impl ScrupleApp {
                 } else {
                     match err {
                         ChainQrError::Empty => {}
-                        ChainQrError::IsEcashToken
+                        ChainQrError::IsEcashToken(_)
+                        | ChainQrError::IsAnimatedQrChunk
                         | ChainQrError::IsEcashRequest(_)
                         | ChainQrError::IsMultisigPayload => {
                             self.set_err(err.user_message());
@@ -3519,7 +3520,8 @@ impl ScrupleApp {
         }
 
         // Poll active webcam QR scanner for recipient address / `scruple:<addr>?amount=...` payment QR
-        if let Some(raw_qr) = self.view.send_qr_scanner.poll_payload(false) {
+        // (`accept_chunked = true` so animated eCash tokens or multisig QRs reassemble cleanly for routing)
+        if let Some(raw_qr) = self.view.send_qr_scanner.poll_payload(true) {
             self.apply_chain_send_qr_or_paste(&raw_qr, true);
         }
 
@@ -3622,7 +3624,7 @@ impl ScrupleApp {
             // Recipient field + Paste + Live Camera QR Scanner
             let mut open_url: Option<String> = None;
             let mut toggle_cam = false;
-            let mut switch_to_receive_ecash = false;
+            let mut switch_to_receive_ecash: Option<Option<zeroize::Zeroizing<String>>> = None;
             let mut switch_to_send_ecash: Option<crate::qr_uri::ParsedEcashRequest> = None;
 
             ui.vertical(|ui| {
@@ -3737,7 +3739,7 @@ impl ScrupleApp {
                     );
                     if let Some(wrong) = self.view.send_scanned_wrong_type.clone() {
                         match wrong {
-                            ChainQrError::IsEcashToken
+                            ChainQrError::IsEcashToken(tok)
                                 if small_pill_button(
                                     ui,
                                     p,
@@ -3747,7 +3749,19 @@ impl ScrupleApp {
                                 )
                                 .clicked() =>
                             {
-                                switch_to_receive_ecash = true;
+                                switch_to_receive_ecash = Some(Some(tok));
+                            }
+                            ChainQrError::IsAnimatedQrChunk
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    "Switch to Receive → Spending",
+                                    Some(Icon::Bolt),
+                                    Some(p.accent),
+                                )
+                                .clicked() =>
+                            {
+                                switch_to_receive_ecash = Some(None);
                             }
                             ChainQrError::IsEcashRequest(req)
                                 if small_pill_button(
@@ -3779,10 +3793,13 @@ impl ScrupleApp {
                     self.view.send_qr_scanner.start(Some(ui.ctx().clone()));
                 }
             }
-            if switch_to_receive_ecash {
+            if let Some(opt_tok) = switch_to_receive_ecash {
                 self.stop_all_webcams();
                 self.ecash.receive_pocket = MoneyPocket::Spending;
                 self.tab = Tab::Receive;
+                if let Some(tok) = opt_tok {
+                    self.apply_receive_ecash_qr(tok.as_str());
+                }
             } else if let Some(req) = switch_to_send_ecash {
                 self.stop_all_webcams();
                 self.apply_ecash_payment_request(&req);

@@ -109,19 +109,12 @@ struct ParsedGatewayUrl {
     is_ipv6_literal: bool,
 }
 
-fn strip_scheme_ignore_ascii_case<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
-    let head = input.get(..scheme.len())?;
-    if head.eq_ignore_ascii_case(scheme) {
-        input.get(scheme.len()..)
-    } else {
-        None
-    }
-}
+use super::token::strip_prefix_ignore_ascii_case;
 
 fn extract_host(url: &str) -> String {
     let trimmed = url.trim();
-    let without_scheme = strip_scheme_ignore_ascii_case(trimmed, "https://")
-        .or_else(|| strip_scheme_ignore_ascii_case(trimmed, "http://"))
+    let without_scheme = strip_prefix_ignore_ascii_case(trimmed, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "http://"))
         .unwrap_or(trimmed);
     let authority = without_scheme
         .split(['/', '?', '#', '\\'])
@@ -276,9 +269,9 @@ fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
         ));
     }
     let (is_https, without_scheme) =
-        if let Some(rest) = strip_scheme_ignore_ascii_case(trimmed, "https://") {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
             (true, rest)
-        } else if let Some(rest) = strip_scheme_ignore_ascii_case(trimmed, "http://") {
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
             (false, rest)
         } else {
             return Err(EcashError::InvalidToken(format!(
@@ -363,6 +356,11 @@ fn parse_single_gateway_url(raw: &str) -> Result<ParsedGatewayUrl, EcashError> {
     };
 
     let host_no_dot = host.trim_end_matches('.');
+    if host_no_dot.is_empty() {
+        return Err(EcashError::InvalidToken(format!(
+            "token gateway_url '{trimmed}' contains an empty host"
+        )));
+    }
     let host_header = if is_ipv6_literal {
         if port == default_port {
             format!("[{host}]")
@@ -4659,6 +4657,13 @@ pub fn rekey_ecash_passphrase(
     }
     let _ = remove_file_and_sync_parent(&journal_path);
     Ok(staged.len())
+}
+
+/// Validate and normalize a single `http://` or `https://` mint gateway URL using the canonical
+/// gateway URL parser (rejects non-HTTP(S) schemes, Scruple addresses/URIs, userinfo, queries,
+/// fragments, and malformed hosts/ports).
+pub fn normalize_mint_url(raw: &str) -> Option<String> {
+    parse_single_gateway_url(raw).ok().map(|p| p.normalized)
 }
 
 /// Remove duplicate or empty URLs from a comma/whitespace-separated user input string.

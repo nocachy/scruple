@@ -24,8 +24,7 @@ use scruple::ecash::{
     DEFAULT_RESTORE_GAP_LIMIT, DEFAULT_SOFT_BALANCE_CAP_GRAINS, MAX_MEMO_LEN,
 };
 use scruple::params::{
-    Network, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE,
-    TICKER,
+    Network, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MIN_RELAY_FEE_PER_BYTE, TICKER,
 };
 use scruple::types::{OutPoint, Transaction, Utxo};
 use scruple::wallet::{TxBuildPreview, TxDirection};
@@ -51,7 +50,8 @@ use crate::ui_kit::{
 };
 use crate::webcam_qr::{is_webcam_supported, render_inline_webcam_scanner};
 use crate::{
-    fmt_fee_plain, fmt_time, fmt_xsl_clean, parse_scruples, short, Dialog, ScrupleApp, Tab,
+    fmt_fee_plain, fmt_time, fmt_xsl_clean, format_xsl_plain, parse_scruples, short, Dialog,
+    ScrupleApp, Tab,
 };
 
 const CENTERED_CARD_MAX_W: f32 = 520.0;
@@ -76,18 +76,6 @@ fn custody_quorum_label(fed: &FederationSummary) -> String {
         CustodyMode::FederatedXsl2Tiered => {
             format!("{} of {} guardians", fed.threshold, fed.guardians_total)
         }
-    }
-}
-
-fn format_xsl_plain(grains: u64) -> String {
-    let whole = grains / GRAINS_PER_SCRUPLE;
-    let frac = grains % GRAINS_PER_SCRUPLE;
-    if frac == 0 {
-        whole.to_string()
-    } else {
-        format!("{whole}.{frac:08}")
-            .trim_end_matches('0')
-            .to_string()
     }
 }
 
@@ -569,36 +557,33 @@ impl ScrupleApp {
     pub(crate) fn apply_ecash_payment_request(&mut self, req: &ParsedEcashRequest) {
         self.ecash.send_amount = format_xsl_plain(req.amount_grains);
         self.ecash.send_memo = req.memo.clone().unwrap_or_default();
-        let has_mint = self.ecash.snapshot.as_ref().is_some_and(|s| {
+        let exact_id = self.ecash.snapshot.as_ref().and_then(|s| {
             s.federations
                 .iter()
-                .any(|f| f.federation_id.eq_ignore_ascii_case(&req.fed_id))
+                .find(|f| f.federation_id.eq_ignore_ascii_case(&req.fed_id))
+                .map(|f| f.federation_id.clone())
         });
-        if has_mint {
-            if let Some(exact_id) = self.ecash.snapshot.as_ref().and_then(|s| {
-                s.federations
-                    .iter()
-                    .find(|f| f.federation_id.eq_ignore_ascii_case(&req.fed_id))
-                    .map(|f| f.federation_id.clone())
-            }) {
-                self.ecash.send_fed_id = Some(exact_id);
-            }
+        if let Some(exact_id) = exact_id {
+            self.ecash.send_fed_id = Some(exact_id);
+            self.ecash.send_unjoined_request = None;
             self.set_ok(format!(
                 "Scanned payment request ({}) ✓",
                 fmt_xsl_clean(req.amount_grains)
             ));
-        } else if let Some(url) = &req.mint_url {
-            self.set_err(format!(
-                "Request is for a mint you haven't joined yet ({}). Add it in Mints first; amount {} pre-filled.",
-                clean_host_label(url),
-                fmt_xsl_clean(req.amount_grains)
-            ));
         } else {
-            self.set_err(format!(
-                "Request is for an unjoined mint ({}). Add it in Mints first; amount {} pre-filled.",
-                short(&req.fed_id, 8),
-                fmt_xsl_clean(req.amount_grains)
-            ));
+            self.ecash.send_fed_id = None;
+            self.ecash.send_unjoined_request = Some(req.clone());
+            if let Some(url) = &req.mint_url {
+                self.set_err(format!(
+                    "Requested mint ({}) isn't joined yet — sending paused until you add it or clear the request.",
+                    clean_host_label(url),
+                ));
+            } else {
+                self.set_err(format!(
+                    "Requested mint ({}) isn't joined yet — sending paused until you add it in Mints or clear the request.",
+                    short(&req.fed_id, 8),
+                ));
+            }
         }
     }
 
@@ -607,7 +592,7 @@ impl ScrupleApp {
     pub(crate) fn render_send_spending(&mut self, ui: &mut Ui, p: &Palette) {
         // Poll optional payment-request QR scanner while on Compose
         if !self.ecash.send_in_flight && self.ecash.last_sent_token.is_none() {
-            if let Some(raw_qr) = self.ecash.send_req_scanner.poll_payload(false) {
+            if let Some(raw_qr) = self.ecash.send_req_scanner.poll_payload(true) {
                 if let Some(req) = parse_ecash_request_qr(&raw_qr) {
                     self.ecash.send_req_scanner.stop();
                     self.apply_ecash_payment_request(&req);
@@ -869,36 +854,126 @@ impl ScrupleApp {
                     }
 
                     // STATE A — Compose
+                    // Auto-resolve any pending unjoined payment request once that federation is joined.
+                    if let Some(req) = self.ecash.send_unjoined_request.clone() {
+                        if let Some(matched) = feds
+                            .iter()
+                            .find(|f| f.federation_id.eq_ignore_ascii_case(&req.fed_id))
+                        {
+                            self.ecash.send_fed_id = Some(matched.federation_id.clone());
+                            self.ecash.send_unjoined_request = None;
+                        }
+                    }
+                    let unjoined_req = self.ecash.send_unjoined_request.clone();
+
                     if feds.is_empty() {
+                        if let Some(req) = unjoined_req {
+                            let mut open_join_url: Option<String> = None;
+                            let mut clear_req = false;
+                            card(ui, p, |ui| {
+                                ui.spacing_mut().item_spacing.y = 10.0;
+                                ui.label(
+                                    RichText::new("Requested mint not joined — sending blocked")
+                                        .font(FontId::new(13.5, font_semibold()))
+                                        .color(p.warning),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Scanned request for {} on federation {}. Join that mint first to pay this request.",
+                                            fmt_xsl_clean(req.amount_grains),
+                                            short(&req.fed_id, 12)
+                                        ))
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                                if let Some(url) = &req.mint_url {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(url)
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(p.text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    if let Some(url) = &req.mint_url {
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Add Requested Mint",
+                                            Some(Icon::Bank),
+                                            Some(p.accent),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_join_url = Some(url.clone());
+                                        }
+                                    }
+                                    if small_pill_button(
+                                        ui,
+                                        p,
+                                        "Clear Request",
+                                        Some(Icon::Close),
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        clear_req = true;
+                                    }
+                                });
+                            });
+                            if let Some(url) = open_join_url {
+                                self.open_join_mint_modal_with_urls(url);
+                            } else if clear_req {
+                                self.ecash.send_unjoined_request = None;
+                                self.ecash.send_amount.clear();
+                                self.ecash.send_memo.clear();
+                            }
+                        }
                         self.render_no_mint_card(ui, p);
                         return;
                     }
 
-                    let selected_id = self
-                        .ecash
-                        .send_fed_id
-                        .clone()
-                        .filter(|id| feds.iter().any(|f| &f.federation_id == id))
-                        .unwrap_or_else(|| feds[0].federation_id.clone());
-                    self.ecash.send_fed_id = Some(selected_id.clone());
-                    let fed = feds
-                        .iter()
-                        .find(|f| f.federation_id == selected_id)
-                        .unwrap_or(&feds[0]);
+                    let (selected_id, fed): (Option<String>, Option<&FederationSummary>) =
+                        if unjoined_req.is_some() {
+                            // Never silently fall back to an unrelated mint while an unjoined request is active.
+                            self.ecash.send_fed_id = None;
+                            (None, None)
+                        } else {
+                            let id = self
+                                .ecash
+                                .send_fed_id
+                                .clone()
+                                .filter(|id| feds.iter().any(|f| &f.federation_id == id))
+                                .unwrap_or_else(|| feds[0].federation_id.clone());
+                            self.ecash.send_fed_id = Some(id.clone());
+                            let found = feds.iter().find(|f| f.federation_id == id);
+                            (Some(id), found)
+                        };
 
-                    let max_quote = self
-                        .ecash
-                        .max_quotes
-                        .get(&fed.federation_id)
+                    let max_quote = fed
+                        .and_then(|f| self.ecash.max_quotes.get(&f.federation_id))
                         .map(|q| q.send);
-                    let max_send_now = max_quote.map(|q| q.max_grains).unwrap_or_else(|| {
-                        fed.available_grains.saturating_sub(fed.swap_fee_grains)
-                    });
+                    let max_send_now = fed
+                        .map(|f| {
+                            max_quote.map(|q| q.max_grains).unwrap_or_else(|| {
+                                f.available_grains.saturating_sub(f.swap_fee_grains)
+                            })
+                        })
+                        .unwrap_or(0);
                     let best_max = max_quote
                         .map(|q| q.max_after_consolidation_grains.max(q.max_grains))
                         .unwrap_or(max_send_now);
 
                     let mut toggle_send_req_cam = false;
+                    let mut open_join_mint_url: Option<String> = None;
+                    let mut open_mints_tab = false;
+                    let mut clear_unjoined_req = false;
                     card(ui, p, |ui| {
                         ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -943,46 +1018,144 @@ impl ScrupleApp {
                             }
                         }
 
-                        // Mint picker ONLY when more than one mint is joined
-                        if feds.len() > 1 {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                card_eyebrow(ui, p, "From Mint");
-                                egui::ComboBox::from_id_salt("send_spending_mint_picker")
-                                    .selected_text(format!(
-                                        "{} ({})",
-                                        fed.display_name,
-                                        fmt_xsl_clean(fed.available_grains)
-                                    ))
-                                    .width(ui.available_width())
-                                    .show_ui(ui, |ui| {
-                                        for f in &feds {
-                                            let lbl = format!(
-                                                "{} · {}",
-                                                f.display_name,
-                                                fmt_xsl_clean(f.available_grains)
-                                            );
-                                            if ui
-                                                .selectable_label(
-                                                    f.federation_id == selected_id,
-                                                    lbl,
-                                                )
-                                                .clicked()
+                        if let Some(req) = &unjoined_req {
+                            egui::Frame::new()
+                                .fill(p.tint(p.warning))
+                                .stroke(Stroke::new(1.0, p.tint_border(p.warning)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.label(
+                                        RichText::new(
+                                            "Requested mint not joined — sending blocked",
+                                        )
+                                        .font(FontId::new(12.5, font_semibold()))
+                                        .color(p.warning),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "This payment request requires federation {}, which isn't joined yet. Sending from another mint is blocked until you join it or clear the request.",
+                                                short(&req.fed_id, 12)
+                                            ))
+                                            .font(FontId::new(12.0, FontFamily::Proportional))
+                                            .color(p.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(url) = &req.mint_url {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(url)
+                                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                                    .color(p.text_primary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                        if let Some(url) = &req.mint_url {
+                                            if small_pill_button(
+                                                ui,
+                                                p,
+                                                "Add Requested Mint",
+                                                Some(Icon::Bank),
+                                                Some(p.accent),
+                                            )
+                                            .clicked()
                                             {
-                                                self.ecash.send_fed_id =
-                                                    Some(f.federation_id.clone());
+                                                open_join_mint_url = Some(url.clone());
                                             }
+                                        } else if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Open Mints",
+                                            Some(Icon::Bank),
+                                            Some(p.accent),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_mints_tab = true;
+                                        }
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Clear Request",
+                                            Some(Icon::Close),
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            clear_unjoined_req = true;
                                         }
                                     });
+                                });
+                        }
+
+                        // Mint picker / active mint indicator
+                        if let Some(req) = &unjoined_req {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                card_eyebrow(ui, p, "From Mint");
+                                let label = match &req.mint_url {
+                                    Some(url) => {
+                                        format!("Not joined · {}", clean_host_label(url))
+                                    }
+                                    None => format!("Not joined · {}", short(&req.fed_id, 10)),
+                                };
+                                ui.label(
+                                    RichText::new(label)
+                                        .font(FontId::new(13.0, font_semibold()))
+                                        .color(p.warning),
+                                );
                             });
+                        } else if feds.len() > 1 {
+                            if let (Some(sel_id), Some(active_fed)) = (&selected_id, fed) {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    card_eyebrow(ui, p, "From Mint");
+                                    egui::ComboBox::from_id_salt("send_spending_mint_picker")
+                                        .selected_text(format!(
+                                            "{} ({})",
+                                            active_fed.display_name,
+                                            fmt_xsl_clean(active_fed.available_grains)
+                                        ))
+                                        .width(ui.available_width())
+                                        .show_ui(ui, |ui| {
+                                            for f in &feds {
+                                                let lbl = format!(
+                                                    "{} · {}",
+                                                    f.display_name,
+                                                    fmt_xsl_clean(f.available_grains)
+                                                );
+                                                if ui
+                                                    .selectable_label(
+                                                        &f.federation_id == sel_id,
+                                                        lbl,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.ecash.send_fed_id =
+                                                        Some(f.federation_id.clone());
+                                                }
+                                            }
+                                        });
+                                });
+                            }
                         }
 
                         // Amount field + inline Max button
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
                             card_eyebrow(ui, p, "Amount");
-                            let max_btn_w = 56.0_f32;
-                            let input_w = (ui.available_width() - max_btn_w - 8.0).max(120.0);
+                            let max_btn_w = if fed.is_some() { 56.0_f32 } else { 0.0_f32 };
+                            let input_w = (ui.available_width()
+                                - max_btn_w
+                                - if fed.is_some() { 8.0 } else { 0.0 })
+                            .max(120.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(ui.available_width(), 44.0),
                                 Layout::left_to_right(Align::Center),
@@ -995,26 +1168,35 @@ impl ScrupleApp {
                                             .margin(Margin::symmetric(12, 10))
                                             .hint_text("0.00 XSL"),
                                     );
-                                    if small_pill_button(ui, p, "Max", None, Some(p.accent))
-                                        .on_hover_text(format!(
-                                            "Send all available ({})",
-                                            fmt_xsl_clean(best_max)
-                                        ))
-                                        .clicked()
+                                    if fed.is_some()
+                                        && small_pill_button(ui, p, "Max", None, Some(p.accent))
+                                            .on_hover_text(format!(
+                                                "Send all available ({})",
+                                                fmt_xsl_clean(best_max)
+                                            ))
+                                            .clicked()
                                         && best_max > 0
                                     {
                                         self.ecash.send_amount = format_xsl_plain(best_max);
                                     }
                                 },
                             );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Available: {}",
-                                    fmt_xsl_clean(fed.available_grains)
-                                ))
-                                .font(FontId::new(12.0, FontFamily::Proportional))
-                                .color(p.text_muted),
-                            );
+                            if let Some(active_fed) = fed {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Available: {}",
+                                        fmt_xsl_clean(active_fed.available_grains)
+                                    ))
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Join the requested mint first to pay this request.")
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_muted),
+                                );
+                            }
                         });
 
                         // Optional Note field
@@ -1042,11 +1224,15 @@ impl ScrupleApp {
                                 0
                             }
                             Some(Ok(g)) => {
-                                if g.saturating_add(fed.swap_fee_grains) > fed.available_grains {
-                                    validation_err = Some(format!(
-                                        "Not enough in Spending (available: {}).",
-                                        fmt_xsl_clean(fed.available_grains)
-                                    ));
+                                if let Some(active_fed) = fed {
+                                    if g.saturating_add(active_fed.swap_fee_grains)
+                                        > active_fed.available_grains
+                                    {
+                                        validation_err = Some(format!(
+                                            "Not enough in Spending (available: {}).",
+                                            fmt_xsl_clean(active_fed.available_grains)
+                                        ));
+                                    }
                                 }
                                 *g
                             }
@@ -1062,11 +1248,13 @@ impl ScrupleApp {
                         }
 
                         // Quiet 1-line muted fee text (no inset box, no grains)
-                        ui.label(
-                            RichText::new(fmt_fee_plain(fed.swap_fee_grains))
-                                .font(FontId::new(12.0, FontFamily::Proportional))
-                                .color(p.text_muted),
-                        );
+                        if let Some(active_fed) = fed {
+                            ui.label(
+                                RichText::new(fmt_fee_plain(active_fed.swap_fee_grains))
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                            );
+                        }
 
                         if let Some(err) = &validation_err {
                             ui.label(
@@ -1077,7 +1265,11 @@ impl ScrupleApp {
                         }
 
                         let busy = self.ecash.busy_label.is_some();
-                        let can_send = !busy && amt_grains > 0 && validation_err.is_none();
+                        let can_send = !busy
+                            && fed.is_some()
+                            && unjoined_req.is_none()
+                            && amt_grains > 0
+                            && validation_err.is_none();
                         if action_button(
                             ui,
                             p,
@@ -1089,17 +1281,19 @@ impl ScrupleApp {
                         )
                         .clicked()
                         {
-                            let memo = self.ecash.send_memo.trim().to_string();
-                            self.ecash.send_in_flight = true;
-                            self.ecash.send_reclaiming = false;
-                            self.ecash.send_command(
-                                EcashCommand::SendToken {
-                                    fed_id: fed.federation_id.clone(),
-                                    amount_grains: amt_grains,
-                                    memo: if memo.is_empty() { None } else { Some(memo) },
-                                },
-                                Some("Preparing payment…"),
-                            );
+                            if let Some(active_fed) = fed {
+                                let memo = self.ecash.send_memo.trim().to_string();
+                                self.ecash.send_in_flight = true;
+                                self.ecash.send_reclaiming = false;
+                                self.ecash.send_command(
+                                    EcashCommand::SendToken {
+                                        fed_id: active_fed.federation_id.clone(),
+                                        amount_grains: amt_grains,
+                                        memo: if memo.is_empty() { None } else { Some(memo) },
+                                    },
+                                    Some("Preparing payment…"),
+                                );
+                            }
                         }
 
                         ui.add(
@@ -1113,6 +1307,16 @@ impl ScrupleApp {
                             .wrap(),
                         );
                     });
+
+                    if let Some(url) = open_join_mint_url {
+                        self.open_join_mint_modal_with_urls(url);
+                    } else if open_mints_tab {
+                        self.tab = Tab::Mints;
+                    } else if clear_unjoined_req {
+                        self.ecash.send_unjoined_request = None;
+                        self.ecash.send_amount.clear();
+                        self.ecash.send_memo.clear();
+                    }
 
                     if toggle_send_req_cam {
                         if self.ecash.send_req_scanner.is_active() {
@@ -5360,8 +5564,12 @@ impl ScrupleApp {
     }
 
     pub(crate) fn open_join_mint_modal(&mut self) {
+        self.open_join_mint_modal_with_urls(String::new());
+    }
+
+    pub(crate) fn open_join_mint_modal_with_urls(&mut self, urls_input: String) {
         self.ecash.modal = Some(EcashModal::JoinMint {
-            urls_input: String::new(),
+            urls_input,
             soft_cap_xsl: format_xsl_plain(DEFAULT_SOFT_BALANCE_CAP_GRAINS),
             restore_from_seed: false,
             error: None,
