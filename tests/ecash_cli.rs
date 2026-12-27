@@ -1758,8 +1758,11 @@ fn cli_sha256_htlc_0x03_decode_receive_guard_and_mints_info_supported_locks() {
     assert!(!out_recv.status.success());
     let recv_err = stderr_str(&out_recv);
     assert!(
-        recv_err.contains("HTLC-locked") && recv_err.contains("htlc_sha256"),
-        "expected HTLC receive guard error, got: {recv_err}"
+        recv_err.contains("HTLC-locked")
+            && recv_err.contains("htlc_sha256")
+            && recv_err.contains("htlc-claim")
+            && recv_err.contains("htlc-refund"),
+        "expected HTLC receive guard error naming htlc-claim/htlc-refund, got: {recv_err}"
     );
 
     // 3. `mints info` exposes `supported_lock_tags` in both human-readable and JSON output!
@@ -1835,6 +1838,508 @@ fn cli_sha256_htlc_0x03_decode_receive_guard_and_mints_info_supported_locks() {
     assert_eq!(
         iv["supported_lock_tags"],
         serde_json::json!([LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256])
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_htlc_create_claim_and_refund_blake3_and_sha256_end_to_end() {
+    use scruple::ecash::{
+        compute_htlc_digest, compute_htlc_sha256_digest, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256,
+        LOCK_TAG_P2PK, PK_LEN,
+    };
+
+    let dir = temp_dir("htlc-cli-e2e");
+    let alice_wallet_path = dir.join("alice_wallet.json");
+    let bob_wallet_path = dir.join("bob_wallet.json");
+    let charlie_wallet_path = dir.join("charlie_wallet.json");
+    let alice_arg = alice_wallet_path.to_str().unwrap();
+    let bob_arg = bob_wallet_path.to_str().unwrap();
+    let charlie_arg = charlie_wallet_path.to_str().unwrap();
+
+    let (alice_l1, alice_phrase) = L1Wallet::create_new();
+    let (bob_l1, _bob_phrase) = L1Wallet::create_new();
+    let (charlie_l1, _charlie_phrase) = L1Wallet::create_new();
+    alice_l1
+        .save_with_passphrase(&alice_wallet_path, None)
+        .unwrap();
+    bob_l1.save_with_passphrase(&bob_wallet_path, None).unwrap();
+    charlie_l1
+        .save_with_passphrase(&charlie_wallet_path, None)
+        .unwrap();
+
+    // Start local mock federation (explicitly testing both [1, 2] disabled and [1, 2, 3] enabled).
+    let mock = common::MockFedServer::start(CoreNetwork::Devnet, 0x84);
+    mock.set_supported_lock_tags(vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]);
+
+    // 1. Bob retrieves his 83-byte SQIsign pubkey via `scruple ecash pubkey` & `htlc-pubkey`.
+    let pk_json = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            bob_arg,
+            "pubkey",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(pk_json.status.success(), "stderr={}", stderr_str(&pk_json));
+    let pk_val: serde_json::Value = serde_json::from_str(&stdout_str(&pk_json)).unwrap();
+    let bob_pk_hex = pk_val["sqisign_pubkey_hex"].as_str().unwrap().to_string();
+    assert_eq!(bob_pk_hex.len(), PK_LEN * 2);
+
+    let pk_human = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            bob_arg,
+            "htlc-pubkey",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        pk_human.status.success(),
+        "stderr={}",
+        stderr_str(&pk_human)
+    );
+    assert!(stdout_str(&pk_human).contains(&bob_pk_hex));
+
+    // Join Alice and Bob to mock federation.
+    for w in [alice_arg, bob_arg] {
+        let j = run_cli(
+            &[
+                "ecash",
+                "--network",
+                "devnet",
+                "--wallet",
+                w,
+                "mints",
+                "join",
+                &mock.base_url,
+            ],
+            &[],
+            None,
+        );
+        assert!(j.status.success(), "stderr={}", stderr_str(&j));
+    }
+
+    // Fund Alice with 500,000 grains (0.005 XSL).
+    let alice_ecash_dir = {
+        let sess =
+            EcashSession::open(&alice_wallet_path, &alice_l1, Network::Devnet, None).unwrap();
+        sess.dir().to_path_buf()
+    };
+    mock.fund_wallet_dir(&alice_ecash_dir, None, &alice_phrase, 500_000);
+
+    let preimage: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_add(1));
+    let preimage_hex = hex::encode(preimage);
+    let wrong_preimage_hex = hex::encode([0x00u8; 32]);
+    let blake3_digest_hex = hex::encode(compute_htlc_digest(&preimage));
+    let sha256_digest_hex = hex::encode(compute_htlc_sha256_digest(&preimage));
+
+    // 2. Flag validation: conflicting `--hash-type blake3 --sha256` and `--locktime-offset 0` fail.
+    let conflict = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "htlc-create",
+            "--amount",
+            "0.0005",
+            "--hash",
+            &sha256_digest_hex,
+            "--receiver-pk",
+            &bob_pk_hex,
+            "--hash-type",
+            "blake3",
+            "--sha256",
+        ],
+        &[],
+        None,
+    );
+    assert!(!conflict.status.success());
+    assert!(stderr_str(&conflict).contains("conflicting flags"));
+
+    let zero_locktime = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "htlc-create",
+            "--amount",
+            "0.0005",
+            "--hash",
+            &blake3_digest_hex,
+            "--receiver-pk",
+            &bob_pk_hex,
+            "--locktime-offset",
+            "0",
+        ],
+        &[],
+        None,
+    );
+    assert!(!zero_locktime.status.success());
+    assert!(stderr_str(&zero_locktime).contains("locktime-offset"));
+
+    // 3. Capability gate: federation advertises only [1, 2] -> `--sha256` & `--hash-type sha256` fail!
+    let gated_sha = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "htlc-create",
+            "--amount",
+            "0.0005",
+            "--hash",
+            &sha256_digest_hex,
+            "--receiver-pk",
+            &bob_pk_hex,
+            "--locktime-offset",
+            "600",
+            "--sha256",
+        ],
+        &[],
+        None,
+    );
+    assert!(!gated_sha.status.success());
+    assert!(
+        stderr_str(&gated_sha).contains("0x03"),
+        "expected 0x03 capability error, got: {}",
+        stderr_str(&gated_sha)
+    );
+
+    // 4. BLAKE3 (`0x02`) create + claim via `--preimage -` (stdin) works even on [1, 2]-only mint!
+    let b3_create = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "htlc-create",
+            "--amount",
+            "0.0005",
+            "--hash",
+            &blake3_digest_hex,
+            "--receiver-pk",
+            &bob_pk_hex,
+            "--locktime-offset",
+            "600",
+            "--hash-type",
+            "blake3",
+            "--memo",
+            "blake3-cli",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        b3_create.status.success(),
+        "stderr={}",
+        stderr_str(&b3_create)
+    );
+    let b3_json: serde_json::Value = serde_json::from_str(&stdout_str(&b3_create)).unwrap();
+    assert_eq!(b3_json["lock_type"], "htlc");
+    assert_eq!(b3_json["lock_tag"], LOCK_TAG_HTLC);
+    assert_eq!(b3_json["amount_grains"], 50_000);
+    assert_eq!(b3_json["htlc_digest"], blake3_digest_hex);
+    let b3_token = b3_json["token"].as_str().unwrap().to_string();
+
+    let b3_claim = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            bob_arg,
+            "htlc-claim",
+            "--token",
+            &b3_token,
+            "--preimage",
+            "-",
+            "--json",
+        ],
+        &[],
+        Some(preimage_hex.as_bytes()),
+    );
+    assert!(
+        b3_claim.status.success(),
+        "stderr={}",
+        stderr_str(&b3_claim)
+    );
+    let b3_claim_json: serde_json::Value = serde_json::from_str(&stdout_str(&b3_claim)).unwrap();
+    assert_eq!(b3_claim_json["amount_grains"], 49_999);
+
+    // 5. Explicitly enable 0x03 on mock federation (`[1, 2, 3]`): full SHA-256 HTLC create -> claim!
+    mock.set_supported_lock_tags(vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]);
+
+    let sha_create = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "htlc-create",
+            "--amount",
+            "0.0006",
+            "--hash",
+            &sha256_digest_hex,
+            "--receiver-pk",
+            &bob_pk_hex,
+            "--locktime-offset",
+            "600",
+            "--hash-type",
+            "sha256",
+            "--memo",
+            "ln-cli-claim",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        sha_create.status.success(),
+        "stderr={}",
+        stderr_str(&sha_create)
+    );
+    let sha_json: serde_json::Value = serde_json::from_str(&stdout_str(&sha_create)).unwrap();
+    assert_eq!(sha_json["lock_type"], "htlc_sha256");
+    assert_eq!(sha_json["lock_tag"], LOCK_TAG_HTLC_SHA256);
+    assert_eq!(sha_json["amount_grains"], 60_000);
+    assert_eq!(sha_json["htlc_digest"], sha256_digest_hex);
+    assert_eq!(sha_json["receiver_pk"], bob_pk_hex);
+    let sha_token = sha_json["token"].as_str().unwrap().to_string();
+
+    // Unjoined Charlie MUST NOT reveal preimage to an unverified mint.
+    let unjoined_claim = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            charlie_arg,
+            "htlc-claim",
+            "--token",
+            &sha_token,
+            "--preimage",
+            &preimage_hex,
+        ],
+        &[],
+        None,
+    );
+    assert!(!unjoined_claim.status.success());
+    assert!(
+        stderr_str(&unjoined_claim).contains("not joined"),
+        "stderr={}",
+        stderr_str(&unjoined_claim)
+    );
+
+    // Wrong preimage fails cleanly on Bob.
+    let wrong_claim = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            bob_arg,
+            "htlc-claim",
+            "--token",
+            &sha_token,
+            "--preimage",
+            &wrong_preimage_hex,
+        ],
+        &[],
+        None,
+    );
+    assert!(!wrong_claim.status.success());
+
+    // Valid preimage claims cleanly (human output mode).
+    let sha_claim = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            bob_arg,
+            "htlc-claim",
+            "--token",
+            &sha_token,
+            "--preimage",
+            &preimage_hex,
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        sha_claim.status.success(),
+        "stderr={}",
+        stderr_str(&sha_claim)
+    );
+    let sha_claim_out = stdout_str(&sha_claim);
+    assert!(
+        sha_claim_out.contains("Claimed HTLC payment"),
+        "{sha_claim_out}"
+    );
+
+    // Verify Bob's total Spending balance = 49,999 (BLAKE3) + 59,999 (SHA-256) = 109,998 grains.
+    let bob_bal = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            bob_arg,
+            "balance",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(bob_bal.status.success(), "stderr={}", stderr_str(&bob_bal));
+    let bob_bal_json: serde_json::Value = serde_json::from_str(&stdout_str(&bob_bal)).unwrap();
+    assert_eq!(
+        bob_bal_json["spending"]["available_grains"],
+        49_999 + 59_999
+    );
+
+    // 6. SHA-256 (`0x03`) create via `--sha256` shorthand + positional amount, then `htlc-refund`!
+    let sha_refund_create = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "htlc-create",
+            "0.0004",
+            "--hash",
+            &sha256_digest_hex,
+            "--receiver-pk",
+            &bob_pk_hex,
+            "--locktime-offset",
+            "60",
+            "--sha256",
+            "--memo",
+            "ln-cli-refund",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        sha_refund_create.status.success(),
+        "stderr={}",
+        stderr_str(&sha_refund_create)
+    );
+    let refund_create_json: serde_json::Value =
+        serde_json::from_str(&stdout_str(&sha_refund_create)).unwrap();
+    assert_eq!(refund_create_json["lock_type"], "htlc_sha256");
+    assert_eq!(refund_create_json["lock_tag"], LOCK_TAG_HTLC_SHA256);
+    assert_eq!(refund_create_json["amount_grains"], 40_000);
+    let refund_locktime = refund_create_json["locktime"].as_u64().unwrap();
+    let refund_token = refund_create_json["token"].as_str().unwrap().to_string();
+    let alice_bal_before_refund = refund_create_json["remaining_available_grains"]
+        .as_u64()
+        .unwrap();
+
+    // Early refund before locktime MUST fail.
+    let early_refund = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "htlc-refund",
+            "--token",
+            &refund_token,
+        ],
+        &[],
+        None,
+    );
+    assert!(!early_refund.status.success());
+
+    // Advance consensus timestamp past locktime -> Bob cannot claim, Alice refunds via stdin `-`!
+    mock.advance_epoch_timestamp(refund_locktime + 5);
+
+    let late_claim = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            bob_arg,
+            "htlc-claim",
+            "--token",
+            &refund_token,
+            "--preimage",
+            &preimage_hex,
+        ],
+        &[],
+        None,
+    );
+    assert!(!late_claim.status.success());
+
+    let refund_ok = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "htlc-refund",
+            "--token",
+            "-",
+            "--json",
+        ],
+        &[],
+        Some(refund_token.as_bytes()),
+    );
+    assert!(
+        refund_ok.status.success(),
+        "stderr={}",
+        stderr_str(&refund_ok)
+    );
+    let refund_json: serde_json::Value = serde_json::from_str(&stdout_str(&refund_ok)).unwrap();
+    assert_eq!(refund_json["amount_grains"], 39_999);
+
+    let alice_bal = run_cli(
+        &[
+            "ecash",
+            "--network",
+            "devnet",
+            "--wallet",
+            alice_arg,
+            "balance",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        alice_bal.status.success(),
+        "stderr={}",
+        stderr_str(&alice_bal)
+    );
+    let alice_bal_json: serde_json::Value = serde_json::from_str(&stdout_str(&alice_bal)).unwrap();
+    assert_eq!(
+        alice_bal_json["spending"]["available_grains"],
+        alice_bal_before_refund + 39_999
     );
 
     let _ = fs::remove_dir_all(&dir);

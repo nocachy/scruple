@@ -29,12 +29,13 @@ pub use token::{
     lock_descriptor_type_name, normalize_token_input,
 };
 pub use types::{
-    compute_htlc_digest, compute_htlc_sha256_digest, ClaimResult, CustodyMode, EcashActivityKind,
-    EcashActivityRecord, EcashMeta, EcashSnapshot, FederationStatus, FederationSummary, HtlcLock,
-    HtlcSha256Lock, JoinResult, LeaveSummary, LockDescriptor, MaxAmountQuote, MeltSpeed, MeltState,
-    MigrateResult, MintQuoteState, NoteSummary, OutgoingTokenRecord, OutgoingTokenStatus, P2pkLock,
-    PendingDepositView, PendingSendView, PendingWithdrawalView, ReceiveTokenResult, RecoveryReport,
-    RestoreResult, SendTokenResult, SyncSummary, TokenPreview, DEFAULT_RESTORE_GAP_LIMIT,
+    compute_htlc_digest, compute_htlc_sha256_digest, effective_supported_lock_tags, ClaimResult,
+    CustodyMode, EcashActivityKind, EcashActivityRecord, EcashMeta, EcashSnapshot,
+    FederationStatus, FederationSummary, HtlcLock, HtlcSha256Lock, JoinResult, LeaveSummary,
+    LockDescriptor, MaxAmountQuote, MeltSpeed, MeltState, MigrateResult, MintQuoteState,
+    NoteSummary, OutgoingTokenRecord, OutgoingTokenStatus, P2pkLock, PendingDepositView,
+    PendingSendView, PendingWithdrawalView, ReceiveTokenResult, RecoveryReport, RestoreResult,
+    SendTokenResult, SyncSummary, TokenPreview, DEFAULT_RESTORE_GAP_LIMIT,
     DEFAULT_SOFT_BALANCE_CAP_GRAINS, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK,
     MAX_MEMO_LEN, MAX_SWAP_INPUTS, PK_LEN,
 };

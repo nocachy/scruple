@@ -16,8 +16,8 @@ use zeroize::Zeroizing;
 use scruple_cash_core::{
     FederationInfo, Hash32, HtlcLock, HtlcSha256Lock, MeltQuote, MeltSpeed, MeltState,
     MerkleRootResponse, MintQuote, MintQuoteState, TokenV1, TreeState, BEARER_LOCK_HASH,
-    DEFAULT_RESTORE_GAP_LIMIT, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, MAX_MEMO_LEN,
-    MAX_SWAP_INPUTS, PK_LEN,
+    DEFAULT_RESTORE_GAP_LIMIT, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, MAX_MEMO_LEN, MAX_SWAP_INPUTS,
+    PK_LEN,
 };
 use scruple_cash_wallet::{
     verify_federation_info, verify_merkle_root_response, FederationBalance, FederationRecord,
@@ -1059,13 +1059,7 @@ fn federation_info_quorum_digest(info: &FederationInfo, include_trees: bool) -> 
     // Canonical effective supported lock tags: empty (legacy mint) normalizes to [0x01, 0x02]
     // so mixed old + new-disabled guardians agree during rolling upgrades, while a single
     // Byzantine guardian advertising 0x03 cannot defeat quorum capability verification.
-    let mut lock_tags = if info.supported_lock_tags.is_empty() {
-        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
-    } else {
-        info.supported_lock_tags.clone()
-    };
-    lock_tags.sort_unstable();
-    lock_tags.dedup();
+    let lock_tags = info.effective_supported_lock_tags();
     h.update(&(lock_tags.len() as u32).to_le_bytes());
     h.update(&lock_tags);
 
@@ -2996,7 +2990,7 @@ impl EcashSession {
             if !info.supports_lock_tag(required_lock_tag) {
                 return Err(EcashError::Wallet(format!(
                     "HTLC error: federation {fed_hex} does not advertise support for lock tag 0x{required_lock_tag:02x} (supported: {:?}); refusing to lock funds",
-                    info.supported_lock_tags
+                    info.effective_supported_lock_tags()
                 )));
             }
             let quote = self.max_sendable_quote(&fed_hex)?;
@@ -4006,13 +4000,7 @@ impl EcashSession {
             info.fees.swap_fee_grains,
         );
 
-        let mut supported_lock_tags = if info.supported_lock_tags.is_empty() {
-            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
-        } else {
-            info.supported_lock_tags.clone()
-        };
-        supported_lock_tags.sort_unstable();
-        supported_lock_tags.dedup();
+        let supported_lock_tags = info.effective_supported_lock_tags();
 
         FederationSummary {
             federation_id: fed_hex.to_string(),
@@ -6231,7 +6219,7 @@ mod tests {
         use scruple_cash_core::{
             compute_federation_id, CustodyConfig, CustodyMode, FederationInfo, FederationStatus,
             FeePolicy, GuardianDescriptor, L1Policy, MintLimits, Network as CoreNetwork, TreesInfo,
-            SUITE_PQ_STARK_BLAKE3,
+            LOCK_TAG_P2PK, SUITE_PQ_STARK_BLAKE3,
         };
 
         let make_guardian = |id: u8, seed: u8| {

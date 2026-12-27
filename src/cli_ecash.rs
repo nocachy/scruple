@@ -12,17 +12,17 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use scruple::crypto::{format_address_bech32m, parse_address_for_network};
 use scruple::ecash::{
     decode_token_preview, format_lock_descriptor_summary, format_lock_tag_name,
     lock_descriptor_type_name, parse_mint_urls, CustodyMode, EcashActivityKind, EcashError,
-    EcashSession, EcashSnapshot, FederationStatus, FederationSummary, LeaveSummary, MeltSpeed,
-    MeltState, MintQuoteState, OutgoingTokenStatus, PendingDepositView, PendingWithdrawalView,
-    TokenPreview, DEFAULT_RESTORE_GAP_LIMIT, DEFAULT_SOFT_BALANCE_CAP_GRAINS, LOCK_TAG_HTLC,
-    LOCK_TAG_P2PK,
+    EcashSession, EcashSnapshot, FederationStatus, FederationSummary, LeaveSummary, LockDescriptor,
+    MeltSpeed, MeltState, MintQuoteState, OutgoingTokenStatus, PendingDepositView,
+    PendingWithdrawalView, TokenPreview, DEFAULT_RESTORE_GAP_LIMIT,
+    DEFAULT_SOFT_BALANCE_CAP_GRAINS, PK_LEN,
 };
 use scruple::params::{Network, ADDR_VERSION_SQISIGN_L1, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER};
 use scruple::rpc::{call_rpc, call_rpc_classified, ChainInfo, RpcCallError};
@@ -36,6 +36,7 @@ use super::{
 };
 
 const MAX_TOKEN_STDIN_BYTES: usize = 1024 * 1024;
+const MAX_PREIMAGE_STDIN_BYTES: usize = 256;
 
 /// Common flags accepted anywhere under `scruple ecash ...` / `scruple spending ...`.
 #[derive(Args, Debug, Clone)]
@@ -75,6 +76,14 @@ impl From<CliMeltSpeed> for MeltSpeed {
             CliMeltSpeed::Immediate => MeltSpeed::Immediate,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliHtlcHashType {
+    /// Post-quantum BLAKE3 HTLC lock (SIP-0002 tag 0x02)
+    Blake3,
+    /// Lightning-compatible plain SHA-256 HTLC lock (SIP-0002 tag 0x03)
+    Sha256,
 }
 
 #[derive(Subcommand, Debug)]
@@ -120,6 +129,81 @@ pub enum EcashAction {
     Decode {
         /// `scashA...` bearer token (or URI-prefixed variant, or `-` to read from stdin)
         token: String,
+    },
+    /// Show this wallet's 83-byte SQIsign Level 1 public key (used as `--receiver-pk` for P2PK/HTLC locks)
+    #[command(visible_alias = "htlc-pubkey")]
+    Pubkey,
+    /// Create an HTLC-locked `scashA...` token (BLAKE3 `0x02` or Lightning SHA-256 `0x03`)
+    #[command(group(
+        ArgGroup::new("htlc_amount")
+            .required(true)
+            .args(["amount", "amount_pos"])
+    ))]
+    HtlcCreate {
+        /// Amount in Scruples (e.g. `0.25`)
+        #[arg(long, value_name = "AMOUNT")]
+        amount: Option<String>,
+        /// Positional alias for `--amount`
+        #[arg(value_name = "AMOUNT", hide = true)]
+        amount_pos: Option<String>,
+        /// 32-byte hash digest as 64 hex chars (BLAKE3 digest for `0x02` or SHA-256 payment_hash for `0x03`)
+        #[arg(long, alias = "digest", alias = "payment-hash", value_name = "HEX")]
+        hash: String,
+        /// Recipient's 83-byte SQIsign Level 1 public key as 166 hex chars
+        #[arg(long, alias = "receiver", value_name = "HEX")]
+        receiver_pk: String,
+        /// Seconds from federation consensus epoch_timestamp until sender refund unlocks (must be > 0)
+        #[arg(
+            long,
+            alias = "locktime-secs",
+            alias = "timeout",
+            default_value_t = 3600,
+            value_name = "SECS"
+        )]
+        locktime_offset: u64,
+        /// HTLC hash function (`blake3` for tag `0x02`, `sha256` for Lightning tag `0x03`)
+        #[arg(long, value_enum)]
+        hash_type: Option<CliHtlcHashType>,
+        /// Shorthand for `--hash-type sha256` (Lightning-compatible SHA-256 HTLC lock, tag `0x03`)
+        #[arg(long, default_value_t = false)]
+        sha256: bool,
+        /// Mint selector (fed_id, prefix, host, URL, or name; defaults to selected/sole mint)
+        #[arg(long)]
+        mint: Option<String>,
+        /// Optional memo embedded inside the HTLC token
+        #[arg(long)]
+        memo: Option<String>,
+    },
+    /// Claim an incoming HTLC-locked `scashA...` token (`0x02` or `0x03`) with its 32-byte secret preimage
+    #[command(group(
+        ArgGroup::new("htlc_claim_token")
+            .required(true)
+            .args(["token", "token_pos"])
+    ))]
+    HtlcClaim {
+        /// `scashA...` HTLC token (or `scruple://ecash/...` URI, or `-` to read from stdin)
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// Positional alias for `--token`
+        #[arg(value_name = "TOKEN", hide = true)]
+        token_pos: Option<String>,
+        /// 32-byte secret preimage as 64 hex characters (or `-` to read from stdin)
+        #[arg(long, value_name = "HEX")]
+        preimage: String,
+    },
+    /// Refund an expired HTLC (`0x02` or `0x03`) or P2PK (`0x01`) token after locktime expiry
+    #[command(group(
+        ArgGroup::new("htlc_refund_token")
+            .required(true)
+            .args(["token", "token_pos"])
+    ))]
+    HtlcRefund {
+        /// `scashA...` locked token (or `scruple://ecash/...` URI, or `-` to read from stdin)
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// Positional alias for `--token`
+        #[arg(value_name = "TOKEN", hide = true)]
+        token_pos: Option<String>,
     },
     /// List unclaimed outgoing bearer tokens, pending L1 deposits, and pending L1 withdrawals
     Pending {
@@ -357,6 +441,49 @@ pub(super) fn run_ecash(common: EcashCommonArgs, action: EcashAction) -> Result<
         EcashAction::Mints { action } => cmd_mints(&common, action),
         EcashAction::Send { amount, mint, memo } => cmd_send(&common, &amount, mint, memo),
         EcashAction::Receive { token, auto_join } => cmd_receive(&common, &token, auto_join),
+        EcashAction::Pubkey => cmd_pubkey(&common),
+        EcashAction::HtlcCreate {
+            amount,
+            amount_pos,
+            hash,
+            receiver_pk,
+            locktime_offset,
+            hash_type,
+            sha256,
+            mint,
+            memo,
+        } => {
+            let raw_amount = amount
+                .or(amount_pos)
+                .ok_or_else(|| "missing HTLC amount: pass --amount <AMOUNT>".to_string())?;
+            cmd_htlc_create(
+                &common,
+                &raw_amount,
+                &hash,
+                &receiver_pk,
+                locktime_offset,
+                hash_type,
+                sha256,
+                mint,
+                memo,
+            )
+        }
+        EcashAction::HtlcClaim {
+            token,
+            token_pos,
+            preimage,
+        } => {
+            let raw_token = token
+                .or(token_pos)
+                .ok_or_else(|| "missing HTLC token: pass --token <TOKEN>".to_string())?;
+            cmd_htlc_claim(&common, &raw_token, &preimage)
+        }
+        EcashAction::HtlcRefund { token, token_pos } => {
+            let raw_token = token
+                .or(token_pos)
+                .ok_or_else(|| "missing locked token: pass --token <TOKEN>".to_string())?;
+            cmd_htlc_refund(&common, &raw_token)
+        }
         EcashAction::Pending { mint, all } => cmd_pending(&common, mint, all),
         EcashAction::Reclaim { outgoing_id } => cmd_reclaim(&common, &outgoing_id),
         EcashAction::Dismiss { outgoing_id } => cmd_dismiss(&common, &outgoing_id),
@@ -501,6 +628,64 @@ fn read_token_arg(raw: &str) -> Result<Zeroizing<String>, String> {
         return Err("no token received on stdin".into());
     }
     Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+fn parse_fixed_hex<const N: usize>(raw: &str, flag_name: &str) -> Result<[u8; N], String> {
+    let trimmed = raw.trim();
+    let hex_str = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = hex::decode(hex_str)
+        .map_err(|e| format!("invalid {flag_name}: invalid hex encoding ({e})"))?;
+    if bytes.len() != N {
+        return Err(format!(
+            "invalid {flag_name}: expected {N} bytes ({} hex chars), got {} bytes",
+            N * 2,
+            bytes.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn read_preimage_arg(raw: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    let text = if raw.trim() == "-" {
+        let mut buf = Zeroizing::new(Vec::new());
+        let limit = (MAX_PREIMAGE_STDIN_BYTES as u64).saturating_add(1);
+        std::io::stdin()
+            .lock()
+            .take(limit)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read --preimage from stdin: {e}"))?;
+        if buf.len() > MAX_PREIMAGE_STDIN_BYTES {
+            return Err("preimage on stdin exceeds maximum size (expected 64 hex chars)".into());
+        }
+        Zeroizing::new(
+            String::from_utf8(std::mem::take(&mut *buf))
+                .map_err(|_| "preimage on stdin is not valid UTF-8")?,
+        )
+    } else {
+        Zeroizing::new(raw.to_string())
+    };
+    let trimmed = text.trim();
+    let hex_str = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = Zeroizing::new(hex::decode(hex_str).map_err(|_| {
+        "invalid --preimage: expected 32 bytes (64 hex chars; invalid hex encoding)".to_string()
+    })?);
+    if bytes.len() != 32 {
+        return Err(format!(
+            "invalid --preimage: expected 32 bytes (64 hex chars), got {} bytes",
+            bytes.len()
+        ));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&bytes);
+    Ok(out)
 }
 
 fn token_preview_json(preview: &TokenPreview) -> serde_json::Value {
@@ -1350,12 +1535,8 @@ fn cmd_mints(common: &EcashCommonArgs, action: MintAction) -> Result<(), String>
                 fed.epoch_id,
                 format_utc_timestamp(fed.epoch_timestamp)
             );
-            let effective_tags: Vec<u8> = if fed.supported_lock_tags.is_empty() {
-                vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
-            } else {
-                fed.supported_lock_tags.clone()
-            };
-            let lock_labels: Vec<String> = effective_tags
+            let lock_labels: Vec<String> = fed
+                .effective_supported_lock_tags()
                 .into_iter()
                 .map(format_lock_tag_name)
                 .collect();
@@ -1792,7 +1973,9 @@ fn cmd_receive(common: &EcashCommonArgs, raw_token: &str, auto_join: bool) -> Re
             .collect::<Vec<_>>()
             .join("; ");
         return Err(format!(
-            "HTLC-locked token ({lock_summary}) cannot be claimed via plain `receive`; use HTLC claim (with preimage) or refund (after locktime)"
+            "HTLC-locked token ({lock_summary}) cannot be claimed via plain `receive`; use `scruple ecash --network {} htlc-claim --token <TOKEN> --preimage <HEX>` (with preimage) or `scruple ecash --network {} htlc-refund --token <TOKEN>` (after locktime)",
+            common.network.as_str(),
+            common.network.as_str()
         ));
     }
 
@@ -1875,6 +2058,276 @@ fn cmd_receive(common: &EcashCommonArgs, raw_token: &str, auto_join: bool) -> Re
     }
     if res.auto_joined {
         println!("  Note:  auto-joined mint after verifying federation ID & network");
+    }
+    Ok(())
+}
+
+fn cmd_pubkey(common: &EcashCommonArgs) -> Result<(), String> {
+    let (_w, _p, session) = open_session(common, false)?;
+    let pk_hex = hex::encode(session.sqisign_pubkey());
+    if common.json {
+        return print_json(&serde_json::json!({
+            "network": common.network.as_str(),
+            "sqisign_pubkey_hex": pk_hex,
+        }));
+    }
+    println!("eCash SQIsign Public Key (83 bytes, for P2PK / HTLC locks):");
+    println!("  {pk_hex}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_htlc_create(
+    common: &EcashCommonArgs,
+    amount_arg: &str,
+    hash_hex: &str,
+    receiver_pk_hex: &str,
+    locktime_offset_secs: u64,
+    hash_type: Option<CliHtlcHashType>,
+    sha256: bool,
+    mint: Option<String>,
+    memo: Option<String>,
+) -> Result<(), String> {
+    if sha256 && hash_type == Some(CliHtlcHashType::Blake3) {
+        return Err(
+            "conflicting flags: `--sha256` cannot be combined with `--hash-type blake3`".into(),
+        );
+    }
+    let effective_hash_type = if sha256 {
+        CliHtlcHashType::Sha256
+    } else {
+        hash_type.unwrap_or(CliHtlcHashType::Blake3)
+    };
+
+    let amount_grains = parse_scruples(amount_arg)?;
+    if amount_grains == 0 {
+        return Err("HTLC amount must be greater than 0".into());
+    }
+    if locktime_offset_secs == 0 {
+        return Err(
+            "HTLC `--locktime-offset` must be greater than 0 to prevent permanent lockup".into(),
+        );
+    }
+    let htlc_digest = parse_fixed_hex::<32>(hash_hex, "--hash")?;
+    let receiver_pk = parse_fixed_hex::<PK_LEN>(receiver_pk_hex, "--receiver-pk")?;
+
+    let (_w, _p, mut session) = open_session(common, true)?;
+    let fed_id = session
+        .resolve_optional_federation_id(mint.as_deref())
+        .map_err(format_ecash_error)?;
+
+    let (res, lock_desc, locktime, refund_pk) = match effective_hash_type {
+        CliHtlcHashType::Blake3 => {
+            let (res, lock) = session
+                .htlc_create_note(
+                    &fed_id,
+                    amount_grains,
+                    htlc_digest,
+                    receiver_pk,
+                    locktime_offset_secs,
+                    memo.as_deref(),
+                )
+                .map_err(format_ecash_error)?;
+            let locktime = lock.locktime;
+            let refund_pk = lock.refund_pk;
+            (res, LockDescriptor::Htlc(lock), locktime, refund_pk)
+        }
+        CliHtlcHashType::Sha256 => {
+            let (res, lock) = session
+                .htlc_create_sha256_note(
+                    &fed_id,
+                    amount_grains,
+                    htlc_digest,
+                    receiver_pk,
+                    locktime_offset_secs,
+                    memo.as_deref(),
+                )
+                .map_err(format_ecash_error)?;
+            let locktime = lock.locktime;
+            let refund_pk = lock.refund_pk;
+            (res, LockDescriptor::HtlcSha256(lock), locktime, refund_pk)
+        }
+    };
+
+    let snap = session.snapshot();
+    let remaining = snap
+        .federations
+        .iter()
+        .find(|f| f.federation_id == res.fed_id)
+        .map(|f| f.available_grains)
+        .unwrap_or(0);
+
+    if common.json {
+        return print_json(&serde_json::json!({
+            "outgoing_id": res.outgoing_id,
+            "fed_id": res.fed_id,
+            "token": res.token,
+            "amount_grains": res.amount_grains,
+            "fee_grains": res.fee_grains,
+            "change_grains": res.change_grains,
+            "remaining_available_grains": remaining,
+            "memo": res.memo,
+            "consolidated_swaps": res.consolidated_swaps,
+            "lock_type": lock_descriptor_type_name(&lock_desc),
+            "lock_tag": lock_desc.tag(),
+            "htlc_digest": hex::encode(htlc_digest),
+            "receiver_pk": hex::encode(receiver_pk),
+            "refund_pk": hex::encode(refund_pk),
+            "locktime": locktime,
+            "lock_descriptor": lock_desc,
+        }));
+    }
+
+    println!(
+        "Created {} token for {} (fee: {}, remaining: {})",
+        format_lock_tag_name(lock_desc.tag()),
+        fmt_xsl(res.amount_grains),
+        fmt_xsl(res.fee_grains),
+        fmt_xsl(remaining)
+    );
+    println!(
+        "Lock:        {}",
+        format_lock_descriptor_summary(&lock_desc)
+    );
+    println!(
+        "Locktime:    {} ({})",
+        locktime,
+        format_utc_timestamp(locktime)
+    );
+    if !res.memo.is_empty() {
+        println!("Memo:        {}", res.memo);
+    }
+    if res.consolidated_swaps > 0 {
+        println!(
+            "Consolidated: {} automatic swap round(s)",
+            res.consolidated_swaps
+        );
+    }
+    println!(
+        "Outgoing ID: {}  (refund after locktime: scruple ecash --network {} htlc-refund --token <TOKEN>)",
+        res.outgoing_id,
+        common.network.as_str()
+    );
+    println!();
+    println!("{}", res.token);
+    Ok(())
+}
+
+fn cmd_htlc_claim(
+    common: &EcashCommonArgs,
+    raw_token: &str,
+    raw_preimage: &str,
+) -> Result<(), String> {
+    if raw_token.trim() == "-" && raw_preimage.trim() == "-" {
+        return Err("cannot read both --token and --preimage from stdin".into());
+    }
+    let input = read_token_arg(raw_token)?;
+    let preimage = read_preimage_arg(raw_preimage)?;
+    let preview = decode_token_preview(&input).map_err(format_ecash_error)?;
+    if !preview.has_htlc_lock() {
+        return Err(
+            "token is not HTLC-locked; use `scruple ecash receive` for bearer or P2PK tokens"
+                .into(),
+        );
+    }
+
+    let (_w, _p, mut session) = open_session(common, false)?;
+    let snap = session.snapshot();
+    if !snap
+        .federations
+        .iter()
+        .any(|f| f.federation_id == preview.fed_id)
+    {
+        let join_hint = if !preview.gateway_url.is_empty() {
+            format!(
+                " (join it first with `scruple ecash --network {} mints join {}`)",
+                common.network.as_str(),
+                preview.gateway_url
+            )
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "HTLC token mint {} is not joined yet{join_hint}; refusing to reveal preimage to an unverified mint",
+            short_id(&preview.fed_id)
+        ));
+    }
+
+    let res = session
+        .htlc_claim(&input, *preimage)
+        .map_err(format_ecash_error)?;
+    let snap_after = session.snapshot();
+    let labels = fed_label_map(&snap_after);
+
+    if common.json {
+        return print_json(&res);
+    }
+
+    println!(
+        "Claimed HTLC payment of {} into Spending balance on {} ({})",
+        fmt_xsl(res.amount_grains),
+        mint_display(&labels, &res.fed_id),
+        short_id(&res.fed_id)
+    );
+    println!(
+        "  Gross: {}, swap fee: {}, note: tree={} leaf={}",
+        fmt_xsl(res.gross_amount_grains),
+        fmt_xsl(res.fee_grains),
+        res.tree_id,
+        res.leaf_index
+    );
+    if !res.memo.is_empty() {
+        println!("  Memo:  {}", res.memo);
+    }
+    Ok(())
+}
+
+fn cmd_htlc_refund(common: &EcashCommonArgs, raw_token: &str) -> Result<(), String> {
+    let input = read_token_arg(raw_token)?;
+    let preview = decode_token_preview(&input).map_err(format_ecash_error)?;
+    if !preview.has_lock_descriptor {
+        return Err(
+            "token has no conditional lock descriptor; use `scruple ecash receive` or `scruple ecash reclaim` for bearer tokens"
+                .into(),
+        );
+    }
+
+    let (_w, _p, mut session) = open_session(common, false)?;
+    let snap = session.snapshot();
+    if !snap
+        .federations
+        .iter()
+        .any(|f| f.federation_id == preview.fed_id)
+    {
+        return Err(format!(
+            "locked token mint {} is not joined yet; join the mint first before refunding",
+            short_id(&preview.fed_id)
+        ));
+    }
+
+    let res = session.htlc_refund(&input).map_err(format_ecash_error)?;
+    let snap_after = session.snapshot();
+    let labels = fed_label_map(&snap_after);
+
+    if common.json {
+        return print_json(&res);
+    }
+
+    println!(
+        "Refunded locked token of {} back into Spending balance on {} ({})",
+        fmt_xsl(res.amount_grains),
+        mint_display(&labels, &res.fed_id),
+        short_id(&res.fed_id)
+    );
+    println!(
+        "  Gross: {}, swap fee: {}, note: tree={} leaf={}",
+        fmt_xsl(res.gross_amount_grains),
+        fmt_xsl(res.fee_grains),
+        res.tree_id,
+        res.leaf_index
+    );
+    if !res.memo.is_empty() {
+        println!("  Memo:  {}", res.memo);
     }
     Ok(())
 }

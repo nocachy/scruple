@@ -1259,7 +1259,7 @@ impl ScrupleApp {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(
-                                                    "This payment is hash-time-locked and cannot be accepted as a plain bearer payment. Claim it with the secret preimage or refund it after locktime expiry.",
+                                                    "This payment is hash-time-locked and cannot be accepted as a plain bearer payment in the GUI. Use the CLI to claim it with the secret preimage (`scruple ecash htlc-claim --token <TOKEN> --preimage <HEX>`) or refund it after locktime expiry (`scruple ecash htlc-refund --token <TOKEN>`).",
                                                 )
                                                 .font(FontId::new(12.0, FontFamily::Proportional))
                                                 .color(p.text_secondary),
@@ -5428,7 +5428,7 @@ impl ScrupleApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "This payment is lock-protected (P2PK/HTLC) and cannot be reclaimed as a bearer token.",
+                                        "This payment is lock-protected (P2PK/HTLC) and cannot be reclaimed as a bearer token. After locktime expiry, refund it via CLI (`scruple ecash htlc-refund --token <TOKEN>`).",
                                     )
                                     .font(FontId::new(12.0, FontFamily::Proportional))
                                     .color(p.text_secondary),
