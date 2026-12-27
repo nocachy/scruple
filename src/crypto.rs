@@ -8,7 +8,7 @@ use sqisign_verify::ec::EcCurve;
 use sqisign_verify::precomp::EXTRA_TORSION;
 use sqisign_verify::sqisign::{level1 as sqisign_level1_params, public_key_from_bytes};
 use thiserror::Error;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::params::{is_supported_addr_version, Network, MAX_MULTISIG_KEYS};
 
@@ -18,6 +18,25 @@ pub const PK_LEN: usize = 83;
 pub const SIG_LEN: usize = 176;
 /// 256-bit hash / address digest size.
 pub const HASH_LEN: usize = 32;
+
+/// SIP-0003 domain separation tag for one-way 64-byte child sub-seed derivation (`BLAKE3_XOF`).
+pub const SUBSEED_DOMAIN: &[u8] = b"scruple-subseed-v1";
+/// SIP-0003 domain separation tag for the 4-byte `xslsubA...` envelope integrity checksum.
+pub const SUBSEED_TOKEN_CHECKSUM_DOMAIN: &[u8] = b"scruple-subseed-token-v1";
+/// Canonical SIP-0003 v1 portable sub-seed envelope prefix.
+pub const SUBSEED_TOKEN_PREFIX: &str = "xslsubA";
+/// Canonical SIP-0003 v1 binary payload version byte.
+pub const SUBSEED_TOKEN_VERSION_V1: u8 = 0x01;
+/// Binary payload length in bytes: `version (1) + subseed_index (4) + sub_seed (64)`.
+pub const SUBSEED_TOKEN_PAYLOAD_LEN: usize = 1 + 4 + 64;
+/// Trailing BLAKE3 checksum length in bytes.
+pub const SUBSEED_TOKEN_CHECKSUM_LEN: usize = 4;
+/// Total decoded binary envelope length (`payload || checksum_4` = 73 bytes).
+pub const SUBSEED_TOKEN_RAW_LEN: usize = SUBSEED_TOKEN_PAYLOAD_LEN + SUBSEED_TOKEN_CHECKSUM_LEN;
+/// Unpadded RFC 4648 §5 Base64url length of [`SUBSEED_TOKEN_RAW_LEN`] (`73` bytes -> `98` chars).
+const SUBSEED_TOKEN_B64_LEN: usize = 98;
+/// Exact ASCII length of a canonical `xslsubA...` envelope (`7 + 98 = 105` chars).
+pub const SUBSEED_TOKEN_ENCODED_LEN: usize = SUBSEED_TOKEN_PREFIX.len() + SUBSEED_TOKEN_B64_LEN;
 
 pub type Hash32 = [u8; HASH_LEN];
 
@@ -37,6 +56,10 @@ pub enum CryptoError {
     SigningFailed,
     #[error("invalid multisig parameters: {0}")]
     InvalidMultisigParams(String),
+    #[error("invalid sub-seed index {0}: subseed_index must be >= 1")]
+    InvalidSubSeedIndex(u32),
+    #[error("invalid sub-seed token: {0}")]
+    InvalidSubSeedToken(&'static str),
 }
 
 /// Domain-separated BLAKE3 hash.
@@ -392,6 +415,261 @@ pub fn derive_child_seed(master_seed: &[u8; 64], index: u32) -> [u8; 32] {
     hasher.update(master_seed);
     hasher.update(&index.to_le_bytes());
     *hasher.finalize().as_bytes()
+}
+
+const SUBSEED_B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn subseed_b64url_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn is_all_zero_64(bytes: &[u8; 64]) -> bool {
+    bytes.iter().fold(0u8, |acc, &b| acc | b) == 0
+}
+
+fn subseed_token_checksum(payload: &[u8]) -> [u8; SUBSEED_TOKEN_CHECKSUM_LEN] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(SUBSEED_TOKEN_CHECKSUM_DOMAIN);
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    let mut out = [0u8; SUBSEED_TOKEN_CHECKSUM_LEN];
+    out.copy_from_slice(&digest.as_bytes()[..SUBSEED_TOKEN_CHECKSUM_LEN]);
+    out
+}
+
+/// Decoded SIP-0003 v1 portable sub-seed payload (`xslsubA...`).
+///
+/// Automatically zeroizes `sub_seed` on drop and redacts `sub_seed` in `Debug` output.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct SubSeedV1 {
+    /// Wire schema version (always [`SUBSEED_TOKEN_VERSION_V1`] = `0x01`).
+    #[zeroize(skip)]
+    pub version: u8,
+    /// Strictly positive child slot index (`>= 1`; `0` is forbidden by SIP-0003 §3.2/§3.4).
+    #[zeroize(skip)]
+    pub subseed_index: u32,
+    /// 64-byte one-way derived sub-seed (`scruple-subseed-v1`, guaranteed non-all-zero).
+    pub sub_seed: [u8; 64],
+}
+
+impl std::fmt::Debug for SubSeedV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubSeedV1")
+            .field("version", &self.version)
+            .field("subseed_index", &self.subseed_index)
+            .field("sub_seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SubSeedV1 {
+    /// Construct a validated [`SubSeedV1`] payload (`subseed_index >= 1`, non-all-zero `sub_seed`).
+    pub fn new(subseed_index: u32, sub_seed: [u8; 64]) -> Result<Self, CryptoError> {
+        if subseed_index == 0 {
+            return Err(CryptoError::InvalidSubSeedIndex(0));
+        }
+        if is_all_zero_64(&sub_seed) {
+            return Err(CryptoError::InvalidSubSeedToken(
+                "sub-seed must not be all-zero",
+            ));
+        }
+        Ok(Self {
+            version: SUBSEED_TOKEN_VERSION_V1,
+            subseed_index,
+            sub_seed,
+        })
+    }
+
+    /// Encode this payload into a canonical 105-character `xslsubA...` envelope.
+    pub fn encode(&self) -> Result<Zeroizing<String>, CryptoError> {
+        if self.version != SUBSEED_TOKEN_VERSION_V1 {
+            return Err(CryptoError::InvalidSubSeedToken(
+                "unsupported sub-seed token version",
+            ));
+        }
+        encode_sub_seed_token(self.subseed_index, &self.sub_seed)
+    }
+
+    /// Strictly decode and verify a canonical 105-character `xslsubA...` envelope.
+    pub fn decode(token: &str) -> Result<Self, CryptoError> {
+        decode_sub_seed_token(token)
+    }
+}
+
+/// Derive a 64-byte one-way isolated child sub-seed (`scruple-subseed-v1`, SIP-0003 §3.2)
+/// from a 64-byte BIP-39 `master_seed` and a strictly positive `subseed_index` (`>= 1`).
+///
+/// Uses standard BLAKE3 hash mode (`blake3::Hasher::new()`) over
+/// `"scruple-subseed-v1" || master_seed_64 || u32_le(subseed_index)` and squeezes 64 bytes
+/// via `finalize_xof()`. Hard-rejects `subseed_index == 0` with [`CryptoError::InvalidSubSeedIndex`].
+pub fn derive_sub_seed(
+    master_seed: &[u8; 64],
+    subseed_index: u32,
+) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
+    if subseed_index == 0 {
+        return Err(CryptoError::InvalidSubSeedIndex(0));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(SUBSEED_DOMAIN);
+    hasher.update(master_seed);
+    hasher.update(&subseed_index.to_le_bytes());
+    let mut out = Zeroizing::new([0u8; 64]);
+    hasher.finalize_xof().fill(&mut *out);
+    Ok(out)
+}
+
+/// Encode `(subseed_index, sub_seed)` into a canonical 105-character SIP-0003 §3.4
+/// `xslsubA...` portable sub-seed envelope (`base64url_nopad(payload || checksum_4)`).
+///
+/// Rejects `subseed_index == 0` and all-zero `sub_seed`. Zeroizes temporary encoding buffers.
+pub fn encode_sub_seed_token(
+    subseed_index: u32,
+    sub_seed: &[u8; 64],
+) -> Result<Zeroizing<String>, CryptoError> {
+    if subseed_index == 0 {
+        return Err(CryptoError::InvalidSubSeedIndex(0));
+    }
+    if is_all_zero_64(sub_seed) {
+        return Err(CryptoError::InvalidSubSeedToken(
+            "sub-seed must not be all-zero",
+        ));
+    }
+
+    let mut raw = Zeroizing::new([0u8; SUBSEED_TOKEN_RAW_LEN]);
+    raw[0] = SUBSEED_TOKEN_VERSION_V1;
+    raw[1..5].copy_from_slice(&subseed_index.to_le_bytes());
+    raw[5..SUBSEED_TOKEN_PAYLOAD_LEN].copy_from_slice(sub_seed);
+    let checksum = subseed_token_checksum(&raw[..SUBSEED_TOKEN_PAYLOAD_LEN]);
+    raw[SUBSEED_TOKEN_PAYLOAD_LEN..].copy_from_slice(&checksum);
+
+    let mut out = Zeroizing::new(String::with_capacity(SUBSEED_TOKEN_ENCODED_LEN));
+    out.push_str(SUBSEED_TOKEN_PREFIX);
+    // 73 bytes = 24 full 3-byte chunks (72 bytes -> 96 chars) + 1 trailing byte (2 chars).
+    for chunk in raw[..72].as_chunks::<3>().0 {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(SUBSEED_B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(SUBSEED_B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(SUBSEED_B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(SUBSEED_B64URL_ALPHABET[(n & 0x3f) as usize] as char);
+    }
+    let last = u32::from(raw[72]) << 16;
+    out.push(SUBSEED_B64URL_ALPHABET[((last >> 18) & 0x3f) as usize] as char);
+    out.push(SUBSEED_B64URL_ALPHABET[((last >> 12) & 0x3f) as usize] as char);
+
+    debug_assert_eq!(out.len(), SUBSEED_TOKEN_ENCODED_LEN);
+    Ok(out)
+}
+
+/// Strictly decode and verify a SIP-0003 §3.4 `xslsubA...` portable sub-seed envelope.
+///
+/// Enforces exact `"xslsubA"` prefix, exact 105-character length, no whitespace or padding,
+/// canonical unpadded RFC 4648 §5 Base64url (including zero trailing bits), decoded length 73,
+/// 4-byte BLAKE3 checksum verification (`scruple-subseed-token-v1`) BEFORE inspecting payload
+/// fields, `version == 0x01`, `subseed_index >= 1`, and non-all-zero `sub_seed`.
+/// Error messages never echo secret input.
+pub fn decode_sub_seed_token(token: &str) -> Result<SubSeedV1, CryptoError> {
+    let Some(body) = token.strip_prefix(SUBSEED_TOKEN_PREFIX) else {
+        return Err(CryptoError::InvalidSubSeedToken(
+            "missing exact 'xslsubA' prefix",
+        ));
+    };
+    if body.len() != SUBSEED_TOKEN_B64_LEN {
+        if body.len() <= 256 {
+            if body.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err(CryptoError::InvalidSubSeedToken(
+                    "whitespace is not allowed in sub-seed token",
+                ));
+            }
+            if body.bytes().any(|b| b == b'=') {
+                return Err(CryptoError::InvalidSubSeedToken(
+                    "base64url padding '=' is not allowed in sub-seed token",
+                ));
+            }
+        }
+        return Err(CryptoError::InvalidSubSeedToken(
+            "invalid sub-seed token length (expected 105 characters)",
+        ));
+    }
+
+    let mut vals = Zeroizing::new([0u8; SUBSEED_TOKEN_B64_LEN]);
+    for (i, &b) in body.as_bytes().iter().enumerate() {
+        vals[i] = subseed_b64url_val(b).ok_or_else(|| {
+            if b == b'=' {
+                CryptoError::InvalidSubSeedToken(
+                    "base64url padding '=' is not allowed in sub-seed token",
+                )
+            } else if b.is_ascii_whitespace() {
+                CryptoError::InvalidSubSeedToken("whitespace is not allowed in sub-seed token")
+            } else {
+                CryptoError::InvalidSubSeedToken(
+                    "non-canonical base64url character in sub-seed token",
+                )
+            }
+        })?;
+    }
+    if (vals[SUBSEED_TOKEN_B64_LEN - 1] & 0x0f) != 0 {
+        return Err(CryptoError::InvalidSubSeedToken(
+            "non-canonical trailing base64url bits in sub-seed token",
+        ));
+    }
+
+    let mut raw = Zeroizing::new([0u8; SUBSEED_TOKEN_RAW_LEN]);
+    for chunk in 0..24 {
+        let base = chunk * 4;
+        let n = (u32::from(vals[base]) << 18)
+            | (u32::from(vals[base + 1]) << 12)
+            | (u32::from(vals[base + 2]) << 6)
+            | u32::from(vals[base + 3]);
+        let dst = chunk * 3;
+        raw[dst] = ((n >> 16) & 0xff) as u8;
+        raw[dst + 1] = ((n >> 8) & 0xff) as u8;
+        raw[dst + 2] = (n & 0xff) as u8;
+    }
+    raw[72] = (vals[96] << 2) | (vals[97] >> 4);
+
+    // SIP-0003 §3.4: verify checksum BEFORE accepting or inspecting payload fields.
+    let expected_checksum = subseed_token_checksum(&raw[..SUBSEED_TOKEN_PAYLOAD_LEN]);
+    let mut diff = 0u8;
+    for i in 0..SUBSEED_TOKEN_CHECKSUM_LEN {
+        diff |= expected_checksum[i] ^ raw[SUBSEED_TOKEN_PAYLOAD_LEN + i];
+    }
+    if diff != 0 {
+        return Err(CryptoError::InvalidSubSeedToken(
+            "checksum mismatch (corrupted or mistyped sub-seed token)",
+        ));
+    }
+
+    let version = raw[0];
+    if version != SUBSEED_TOKEN_VERSION_V1 {
+        return Err(CryptoError::InvalidSubSeedToken(
+            "unsupported sub-seed token version",
+        ));
+    }
+    let subseed_index = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]);
+    if subseed_index == 0 {
+        return Err(CryptoError::InvalidSubSeedIndex(0));
+    }
+    let mut sub_seed = [0u8; 64];
+    sub_seed.copy_from_slice(&raw[5..SUBSEED_TOKEN_PAYLOAD_LEN]);
+    if is_all_zero_64(&sub_seed) {
+        return Err(CryptoError::InvalidSubSeedToken(
+            "sub-seed must not be all-zero",
+        ));
+    }
+
+    Ok(SubSeedV1 {
+        version,
+        subseed_index,
+        sub_seed,
+    })
 }
 
 /// Derive a 32-byte child keygen seed for a deterministic multisig HD keypool slot
@@ -1053,5 +1331,309 @@ mod tests {
             "portable backend must reject tampered sig"
         );
         verify_signature(&pk, msg, &sig).expect("auto backend must accept valid sig");
+    }
+
+    fn craft_raw_subseed_token(version: u8, subseed_index: u32, sub_seed: &[u8; 64]) -> String {
+        let mut raw = [0u8; SUBSEED_TOKEN_RAW_LEN];
+        raw[0] = version;
+        raw[1..5].copy_from_slice(&subseed_index.to_le_bytes());
+        raw[5..SUBSEED_TOKEN_PAYLOAD_LEN].copy_from_slice(sub_seed);
+        let checksum = subseed_token_checksum(&raw[..SUBSEED_TOKEN_PAYLOAD_LEN]);
+        raw[SUBSEED_TOKEN_PAYLOAD_LEN..].copy_from_slice(&checksum);
+
+        let mut out = String::with_capacity(SUBSEED_TOKEN_ENCODED_LEN);
+        out.push_str(SUBSEED_TOKEN_PREFIX);
+        for chunk in raw[..72].as_chunks::<3>().0 {
+            let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+            out.push(SUBSEED_B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(SUBSEED_B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push(SUBSEED_B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+            out.push(SUBSEED_B64URL_ALPHABET[(n & 0x3f) as usize] as char);
+        }
+        let last = u32::from(raw[72]) << 16;
+        out.push(SUBSEED_B64URL_ALPHABET[((last >> 18) & 0x3f) as usize] as char);
+        out.push(SUBSEED_B64URL_ALPHABET[((last >> 12) & 0x3f) as usize] as char);
+        out
+    }
+
+    #[test]
+    fn sip0003_golden_vectors_match_spec_bit_for_bit() {
+        use bip39::{Language, Mnemonic};
+
+        // -------------------------------------------------------------------
+        // Vector A: master_seed_64 = [0x11; 64]
+        // -------------------------------------------------------------------
+        let master_a = [0x11u8; 64];
+
+        // index = 0 MUST error with InvalidSubSeedIndex(0) and NEVER return master_seed.
+        assert!(matches!(
+            derive_sub_seed(&master_a, 0),
+            Err(CryptoError::InvalidSubSeedIndex(0))
+        ));
+
+        // index = 1
+        let sub1 = derive_sub_seed(&master_a, 1).expect("derive index 1");
+        assert_eq!(
+            hex::encode(*sub1),
+            "569fdd821a79028dde4d9f3820a8178af950aee201e7984528c5dcb8d6558b9c\
+             5ab391ddfdbc440388a5b62a2c1788547d750193682f763877b4ca99ad5eea58"
+        );
+        let tok1 = encode_sub_seed_token(1, &sub1).expect("encode index 1");
+        assert_eq!(tok1.len(), SUBSEED_TOKEN_ENCODED_LEN);
+        assert_eq!(
+            tok1.as_str(),
+            "xslsubAAQEAAABWn92CGnkCjd5NnzggqBeK-VCu4gHnmEUoxdy41lWLnFqzkd39vEQDiKW2KiwXiFR9dQGTaC92OHe0ypmtXupYToe9lA"
+        );
+        let dec1 = decode_sub_seed_token(&tok1).expect("decode index 1");
+        assert_eq!(dec1.version, SUBSEED_TOKEN_VERSION_V1);
+        assert_eq!(dec1.subseed_index, 1);
+        assert_eq!(dec1.sub_seed, *sub1);
+        assert_eq!(dec1.encode().unwrap().as_str(), tok1.as_str());
+
+        // Downstream L1 `scruple-hd-v1` child seed at index 0.
+        let l1_child0 = derive_child_seed(&sub1, 0);
+        assert_eq!(
+            hex::encode(l1_child0),
+            "49e7a30ec8b397aec61f3fe1cab286ef4e95871d1c8edf98c5d49e0d04bbb44c"
+        );
+        // Must be completely disjoint from primary wallet's index 0 seed.
+        assert_ne!(l1_child0, derive_child_seed(&master_a, 0));
+
+        // Downstream SIP-0002 `scruple-ecash-secret-v1` and `scruple-ecash-send-secret-v1`
+        // (fed_id = [0xAA; 32], tree_id = 0, counter / send_counter = 0).
+        let fed_id = [0xAAu8; 32];
+        let mut h_ecash = blake3::Hasher::new();
+        h_ecash.update(b"scruple-ecash-secret-v1");
+        h_ecash.update(&*sub1);
+        h_ecash.update(&fed_id);
+        h_ecash.update(&0u32.to_le_bytes());
+        h_ecash.update(&0u32.to_le_bytes());
+        assert_eq!(
+            hex::encode(h_ecash.finalize().as_bytes()),
+            "4558e160691a3d7d4d816896e3d456ad603efb015535efd235a95c56efecddf5"
+        );
+
+        let mut h_send = blake3::Hasher::new();
+        h_send.update(b"scruple-ecash-send-secret-v1");
+        h_send.update(&*sub1);
+        h_send.update(&fed_id);
+        h_send.update(&0u32.to_le_bytes());
+        h_send.update(&0u32.to_le_bytes());
+        assert_eq!(
+            hex::encode(h_send.finalize().as_bytes()),
+            "c201372935b57b9214df78bfdc7ea64d2b53bd9562fbf0751fe25490948c21f4"
+        );
+
+        // index = 2
+        let sub2 = derive_sub_seed(&master_a, 2).expect("derive index 2");
+        assert_eq!(
+            hex::encode(*sub2),
+            "c5fd1e8b9d1ded3453b387d697c7a40734b5298425248869a8534a8e651ea283\
+             01150ee7f9060abe5d0f0b2722c1269b2a18696f8be3e104ba6a680ee4bf3429"
+        );
+        let tok2 = encode_sub_seed_token(2, &sub2).expect("encode index 2");
+        assert_eq!(tok2.len(), SUBSEED_TOKEN_ENCODED_LEN);
+        assert_eq!(
+            tok2.as_str(),
+            "xslsubAAQIAAADF_R6LnR3tNFOzh9aXx6QHNLUphCUkiGmoU0qOZR6igwEVDuf5Bgq-XQ8LJyLBJpsqGGlvi-PhBLpqaA7kvzQpDPVsOg"
+        );
+        let dec2 = decode_sub_seed_token(&tok2).expect("decode index 2");
+        assert_eq!(dec2.subseed_index, 2);
+        assert_eq!(dec2.sub_seed, *sub2);
+
+        // -------------------------------------------------------------------
+        // Vector B: Standard BIP-39 24-word zero-entropy mnemonic (passphrase "")
+        // -------------------------------------------------------------------
+        let phrase_b = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                        abandon abandon abandon abandon abandon abandon abandon abandon \
+                        abandon abandon abandon abandon abandon abandon abandon art";
+        let mnemonic_b = Mnemonic::parse_in(Language::English, phrase_b).unwrap();
+        let master_b = Zeroizing::new(mnemonic_b.to_seed(""));
+        assert_eq!(
+            hex::encode(*master_b),
+            "408b285c123836004f4b8842c89324c1f01382450c0d439af345ba7fc49acf70\
+             5489c6fc77dbd4e3dc1dd8cc6bc9f043db8ada1e243c4a0eafb290d399480840"
+        );
+        let sub_b1 = derive_sub_seed(&master_b, 1).expect("derive Vector B index 1");
+        assert_eq!(
+            hex::encode(*sub_b1),
+            "dda57fcdb087a72bf088590fc72d11b20a0b6874d13e545bdf098f386061cd5c\
+             b59c45f057f666cc4306608094d939c459c88ea4a5f7a285b83b296b9485ad10"
+        );
+        let tok_b1 = encode_sub_seed_token(1, &sub_b1).expect("encode Vector B index 1");
+        assert_eq!(tok_b1.len(), SUBSEED_TOKEN_ENCODED_LEN);
+        assert_eq!(
+            tok_b1.as_str(),
+            "xslsubAAQEAAADdpX_NsIenK_CIWQ_HLRGyCgtodNE-VFvfCY84YGHNXLWcRfBX9mbMQwZggJTZOcRZyI6kpfeihbg7KWuUha0QA87XVQ"
+        );
+        let dec_b1 = decode_sub_seed_token(&tok_b1).expect("decode Vector B index 1");
+        assert_eq!(dec_b1.subseed_index, 1);
+        assert_eq!(dec_b1.sub_seed, *sub_b1);
+    }
+
+    #[test]
+    fn sip0003_strict_codec_rejects_edge_cases_and_never_echoes_secrets() {
+        let master = [0x11u8; 64];
+        let sub1 = derive_sub_seed(&master, 1).unwrap();
+        let valid = encode_sub_seed_token(1, &sub1).unwrap();
+        let secret_body_slice = &valid.as_str()[20..36];
+
+        let assert_no_secret_leak = |err: &CryptoError| {
+            let disp = err.to_string();
+            let dbg = format!("{err:?}");
+            assert!(
+                !disp.contains(valid.as_str()) && !disp.contains(secret_body_slice),
+                "Display leaked secret input: {disp}"
+            );
+            assert!(
+                !dbg.contains(valid.as_str()) && !dbg.contains(secret_body_slice),
+                "Debug leaked secret input: {dbg}"
+            );
+        };
+
+        // 1. SubSeedV1 Debug MUST redact `sub_seed` and keep non-secret fields visible.
+        let decoded = decode_sub_seed_token(&valid).unwrap();
+        let dbg_str = format!("{decoded:?}");
+        let seed_hex = hex::encode(*sub1);
+        assert!(dbg_str.contains("[REDACTED]"));
+        assert!(dbg_str.contains("subseed_index: 1"));
+        assert!(!dbg_str.contains(&seed_hex[..16]));
+
+        // 2. Encoder refuses index 0 and all-zero seed.
+        assert!(matches!(
+            encode_sub_seed_token(0, &sub1),
+            Err(CryptoError::InvalidSubSeedIndex(0))
+        ));
+        assert!(matches!(
+            encode_sub_seed_token(1, &[0u8; 64]),
+            Err(CryptoError::InvalidSubSeedToken(_))
+        ));
+        assert!(matches!(
+            SubSeedV1::new(0, *sub1),
+            Err(CryptoError::InvalidSubSeedIndex(0))
+        ));
+        assert!(matches!(
+            SubSeedV1::new(1, [0u8; 64]),
+            Err(CryptoError::InvalidSubSeedToken(_))
+        ));
+
+        // 3. Missing / wrong-case / wrong prefix rejected.
+        for bad_prefix in [
+            format!("xslsubB{}", &valid[7..]),
+            format!("XSLSUBA{}", &valid[7..]),
+            format!("scashA{}", &valid[7..]),
+            valid[7..].to_string(),
+            String::new(),
+        ] {
+            let err = decode_sub_seed_token(&bad_prefix).unwrap_err();
+            assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+            assert_no_secret_leak(&err);
+        }
+
+        // 4. Leading, trailing, and interior whitespace rejected.
+        for ws in [
+            format!(" {}", valid.as_str()),
+            format!("{} ", valid.as_str()),
+            format!("{}\n", valid.as_str()),
+            format!("{}\t{}", &valid[..50], &valid[50..]),
+        ] {
+            let err = decode_sub_seed_token(&ws).unwrap_err();
+            assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+            assert_no_secret_leak(&err);
+        }
+
+        // 5. Padding `=` (both appended to 107 chars and substituted at len 105) rejected.
+        let padded_107 = format!("{}=", valid.as_str());
+        let err = decode_sub_seed_token(&padded_107).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+        assert_no_secret_leak(&err);
+
+        let mut padded_105 = valid.as_str().to_string();
+        padded_105.pop();
+        padded_105.push('=');
+        let err = decode_sub_seed_token(&padded_105).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+        assert_no_secret_leak(&err);
+
+        // 6. Standard base64 `+`/`/` characters rejected (must be URL-safe `-`/`_`).
+        assert!(valid.contains('-'));
+        let plus_token = valid.replace('-', "+");
+        let err = decode_sub_seed_token(&plus_token).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+        assert_no_secret_leak(&err);
+
+        let mut slash_token = valid.as_str().to_string();
+        slash_token.replace_range(10..11, "/");
+        let err = decode_sub_seed_token(&slash_token).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+        assert_no_secret_leak(&err);
+
+        // 7. Truncated and overlong lengths rejected.
+        let err = decode_sub_seed_token(&valid[..104]).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+        let err = decode_sub_seed_token(&format!("{}A", valid.as_str())).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+
+        // 8. Non-canonical trailing 4 bits in last base64url character rejected.
+        //    Valid last char 'A' (0b000000) -> 'B' (0b000001) has same top 2 bits but non-zero low 4 bits.
+        let mut non_canon = valid.as_bytes().to_vec();
+        let last_val = subseed_b64url_val(*non_canon.last().unwrap()).unwrap();
+        assert_eq!(last_val & 0x0f, 0);
+        *non_canon.last_mut().unwrap() = SUBSEED_B64URL_ALPHABET[(last_val | 0x01) as usize];
+        let non_canon_str = String::from_utf8(non_canon).unwrap();
+        let err = decode_sub_seed_token(&non_canon_str).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+        assert_no_secret_leak(&err);
+
+        // 9. Single-character checksum corruption rejected.
+        let mut bad_chk = valid.as_bytes().to_vec();
+        bad_chk[100] = if bad_chk[100] == b'A' { b'B' } else { b'A' };
+        let bad_chk_str = String::from_utf8(bad_chk).unwrap();
+        let err = decode_sub_seed_token(&bad_chk_str).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedToken(_)));
+        assert_no_secret_leak(&err);
+
+        // 10. Valid-checksum payload violations: version != 0x01, index == 0, all-zero seed.
+        let bad_ver = craft_raw_subseed_token(0x02, 1, &sub1);
+        let err = decode_sub_seed_token(&bad_ver).unwrap_err();
+        assert!(matches!(
+            err,
+            CryptoError::InvalidSubSeedToken("unsupported sub-seed token version")
+        ));
+
+        let bad_idx0 = craft_raw_subseed_token(0x01, 0, &sub1);
+        let err = decode_sub_seed_token(&bad_idx0).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidSubSeedIndex(0)));
+
+        let bad_zero_seed = craft_raw_subseed_token(0x01, 1, &[0u8; 64]);
+        let err = decode_sub_seed_token(&bad_zero_seed).unwrap_err();
+        assert!(matches!(
+            err,
+            CryptoError::InvalidSubSeedToken("sub-seed must not be all-zero")
+        ));
+
+        // 11. Checksum MUST be verified BEFORE inspecting payload fields (invalid checksum + bad
+        //     version/index0 MUST report checksum mismatch, not version/index error).
+        let mut bad_ver_bad_chk = bad_ver.into_bytes();
+        bad_ver_bad_chk[100] = if bad_ver_bad_chk[100] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        let err = decode_sub_seed_token(&String::from_utf8(bad_ver_bad_chk).unwrap()).unwrap_err();
+        assert!(matches!(
+            err,
+            CryptoError::InvalidSubSeedToken(
+                "checksum mismatch (corrupted or mistyped sub-seed token)"
+            )
+        ));
+
+        // 12. Max u32 index (0xFFFF_FFFF) roundtrips cleanly.
+        let sub_max = derive_sub_seed(&master, u32::MAX).unwrap();
+        let tok_max = encode_sub_seed_token(u32::MAX, &sub_max).unwrap();
+        assert_eq!(tok_max.len(), SUBSEED_TOKEN_ENCODED_LEN);
+        let dec_max = decode_sub_seed_token(&tok_max).unwrap();
+        assert_eq!(dec_max.subseed_index, u32::MAX);
+        assert_eq!(dec_max.sub_seed, *sub_max);
     }
 }

@@ -1208,3 +1208,219 @@ fn sec34_cli_warns_on_inline_passphrase_and_mnemonic() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ===========================================================================
+// SIP-0003: CLI derive-subseed / import-subseed end-to-end security & UX
+// ===========================================================================
+
+#[test]
+fn sip0003_cli_derive_and_import_subseed_end_to_end() {
+    let dir = temp_dir("sip0003_cli");
+    let primary_path = dir.join("primary.json");
+    let sub_stdin_path = dir.join("sub_stdin.json");
+    let sub_inline_path = dir.join("sub_inline.json");
+
+    // 1. Seed primary wallet from SIP-0003 Vector B mnemonic (encrypted via env var).
+    let phrase_b = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                    abandon abandon abandon abandon abandon abandon abandon abandon \
+                    abandon abandon abandon abandon abandon abandon abandon art";
+    let primary = Wallet::from_mnemonic(phrase_b, 1).unwrap();
+    primary
+        .save_encrypted(&primary_path, "primary-pass-123")
+        .unwrap();
+
+    // 2. `wallet derive-subseed --index 0` MUST fail cleanly.
+    let out_idx0 = run_cli(
+        &[
+            "wallet",
+            "derive-subseed",
+            "--wallet",
+            primary_path.to_str().unwrap(),
+            "--index",
+            "0",
+        ],
+        &[("SCRUPLE_PASSPHRASE", "primary-pass-123")],
+        None,
+    );
+    assert!(!out_idx0.status.success());
+    let stderr_idx0 = String::from_utf8_lossy(&out_idx0.stderr);
+    assert!(
+        stderr_idx0.contains("subseed_index must be >= 1"),
+        "unexpected index-0 stderr: {stderr_idx0}"
+    );
+
+    // 3. `wallet derive-subseed --index 1` emits exact SIP-0003 Vector B token on stdout.
+    let out_idx1 = run_cli(
+        &[
+            "wallet",
+            "derive-subseed",
+            "--wallet",
+            primary_path.to_str().unwrap(),
+            "--index",
+            "1",
+        ],
+        &[("SCRUPLE_PASSPHRASE", "primary-pass-123")],
+        None,
+    );
+    assert!(
+        out_idx1.status.success(),
+        "derive-subseed failed: {}",
+        String::from_utf8_lossy(&out_idx1.stderr)
+    );
+    let token = String::from_utf8(out_idx1.stdout).unwrap();
+    let token_trimmed = token.trim_end_matches(['\r', '\n']);
+    assert_eq!(
+        token_trimmed,
+        "xslsubAAQEAAADdpX_NsIenK_CIWQ_HLRGyCgtodNE-VFvfCY84YGHNXLWcRfBX9mbMQwZggJTZOcRZyI6kpfeihbg7KWuUha0QA87XVQ"
+    );
+
+    // 4. Pipe token via stdin to `wallet import-subseed` (encrypted via env var, no inline warning).
+    let out_imp_stdin = run_cli(
+        &[
+            "wallet",
+            "import-subseed",
+            "--wallet",
+            sub_stdin_path.to_str().unwrap(),
+        ],
+        &[("SCRUPLE_PASSPHRASE", "agent-pass-456")],
+        Some(format!("{token_trimmed}\n").as_bytes()),
+    );
+    assert!(
+        out_imp_stdin.status.success(),
+        "import-subseed stdin failed: {}",
+        String::from_utf8_lossy(&out_imp_stdin.stderr)
+    );
+    let stderr_imp_stdin = String::from_utf8_lossy(&out_imp_stdin.stderr);
+    assert!(
+        !stderr_imp_stdin.contains("--subseed"),
+        "stdin import must not emit inline --subseed warning, got: {stderr_imp_stdin}"
+    );
+    let stdout_imp_stdin = String::from_utf8_lossy(&out_imp_stdin.stdout);
+    assert!(stdout_imp_stdin.contains("subseed_index=1"));
+    assert!(
+        !stdout_imp_stdin.contains(token_trimmed),
+        "import-subseed stdout must never echo the secret token"
+    );
+
+    // Verify saved sub-seed wallet is encrypted, has subseed_index == Some(1), and no mnemonic.
+    assert!(Wallet::is_encrypted_file(&sub_stdin_path).unwrap());
+    let loaded_sub = Wallet::load(&sub_stdin_path, Some("agent-pass-456")).unwrap();
+    assert!(loaded_sub.is_sub_seed());
+    assert_eq!(loaded_sub.subseed_index(), Some(1));
+    assert!(loaded_sub.mnemonic_entropy_hex.is_none());
+    assert_ne!(loaded_sub.keys[0].address, primary.keys[0].address);
+
+    // 5. `wallet list` identifies the sub-seed wallet and slot index.
+    let out_list = run_cli(
+        &[
+            "wallet",
+            "list",
+            "--wallet",
+            sub_stdin_path.to_str().unwrap(),
+        ],
+        &[("SCRUPLE_PASSPHRASE", "agent-pass-456")],
+        None,
+    );
+    assert!(out_list.status.success());
+    let stdout_list = String::from_utf8_lossy(&out_list.stdout);
+    assert!(
+        stdout_list.contains("HD-subseed(index=1)"),
+        "expected HD-subseed(index=1) in wallet list output, got: {stdout_list}"
+    );
+
+    // 6. Attempting `wallet derive-subseed` on an existing sub-seed wallet MUST fail.
+    let out_nested = run_cli(
+        &[
+            "wallet",
+            "derive-subseed",
+            "--wallet",
+            sub_stdin_path.to_str().unwrap(),
+            "--index",
+            "1",
+        ],
+        &[("SCRUPLE_PASSPHRASE", "agent-pass-456")],
+        None,
+    );
+    assert!(!out_nested.status.success());
+    assert!(String::from_utf8_lossy(&out_nested.stderr).contains("existing sub-seed wallet"));
+
+    // 7. `--subseed -` reads stdin without inline warning; inline `--subseed` emits `[warn]`;
+    //    existing wallet files are never overwritten.
+    let sub_dash_path = dir.join("sub_dash.json");
+    let out_imp_dash = run_cli(
+        &[
+            "wallet",
+            "import-subseed",
+            "--wallet",
+            sub_dash_path.to_str().unwrap(),
+            "--subseed",
+            "-",
+        ],
+        &[],
+        Some(format!("{token_trimmed}\n").as_bytes()),
+    );
+    assert!(out_imp_dash.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out_imp_dash.stderr).contains("--subseed"),
+        "`--subseed -` stdin import must not emit inline --subseed warning"
+    );
+    let loaded_dash = Wallet::load(&sub_dash_path, None).unwrap();
+    assert_eq!(loaded_dash.keys[0].address, loaded_sub.keys[0].address);
+
+    let out_imp_inline = run_cli(
+        &[
+            "wallet",
+            "import-subseed",
+            "--wallet",
+            sub_inline_path.to_str().unwrap(),
+            "--subseed",
+            token_trimmed,
+        ],
+        &[],
+        None,
+    );
+    assert!(out_imp_inline.status.success());
+    let stderr_inline = String::from_utf8_lossy(&out_imp_inline.stderr);
+    assert!(
+        stderr_inline.contains("[warn]") && stderr_inline.contains("--subseed"),
+        "inline --subseed must emit [warn], got: {stderr_inline}"
+    );
+
+    let out_overwrite = run_cli(
+        &[
+            "wallet",
+            "import-subseed",
+            "--wallet",
+            sub_inline_path.to_str().unwrap(),
+        ],
+        &[],
+        Some(format!("{token_trimmed}\n").as_bytes()),
+    );
+    assert!(!out_overwrite.status.success());
+    assert!(String::from_utf8_lossy(&out_overwrite.stderr).contains("already exists"));
+
+    // 8. Corrupted token MUST fail WITHOUT echoing any secret substring on stderr.
+    let mut bad_tok = token_trimmed.as_bytes().to_vec();
+    bad_tok[100] = if bad_tok[100] == b'A' { b'B' } else { b'A' };
+    let bad_tok_str = String::from_utf8(bad_tok).unwrap();
+    let bad_path = dir.join("bad_sub.json");
+    let out_bad = run_cli(
+        &[
+            "wallet",
+            "import-subseed",
+            "--wallet",
+            bad_path.to_str().unwrap(),
+        ],
+        &[],
+        Some(format!("{bad_tok_str}\n").as_bytes()),
+    );
+    assert!(!out_bad.status.success());
+    assert!(!bad_path.exists());
+    let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        !stderr_bad.contains(&bad_tok_str[20..36]),
+        "CLI error leaked secret token bytes: {stderr_bad}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
