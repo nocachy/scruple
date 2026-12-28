@@ -1707,6 +1707,12 @@ fn ecash_worker_main(
                 Ok(summary) => {
                     let snap = session.snapshot();
                     let quotes = compute_all_max_quotes(&session);
+                    let recovery_source = match session.subseed_index() {
+                        Some(idx) => format!(
+                            "your SIP-0003 sub-seed (slot #{idx}) or primary 24-word phrase"
+                        ),
+                        None => "your 24-word phrase".to_string(),
+                    };
                     send_evt(EcashEvent::Updated {
                         gen,
                         snapshot: Box::new(snap),
@@ -1714,7 +1720,7 @@ fn ecash_worker_main(
                         toast: Some((
                             false,
                             format!(
-                                "Left mint (removed {} note(s), {} outgoing token(s)). Unspent funds and deterministic sent payments can still be recovered with your 24-word phrase.",
+                                "Left mint (removed {} note(s), {} outgoing token(s)). Unspent funds and deterministic sent payments can still be recovered with {recovery_source}.",
                                 summary.removed_notes, summary.removed_outgoing_tokens
                             ),
                         )),
@@ -2502,6 +2508,43 @@ mod tests {
         );
 
         drop(session);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sub_seed_wallet_opens_gui_ecash_session_cleanly() {
+        let uniq = format!(
+            "scruple-gui-subseed-ecash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let wallet_path = tmp_dir.join("sub_wallet.json");
+        let (primary, _phrase) = Wallet::create_new();
+        let sub_tok = primary.derive_sub_seed_token(1).unwrap();
+        let sub_wallet = Wallet::from_sub_seed(&sub_tok, 1).unwrap();
+        assert!(sub_wallet.is_sub_seed());
+        assert_eq!(sub_wallet.subseed_index(), Some(1));
+        assert!(sub_wallet.recovery_mnemonic().unwrap().is_none());
+
+        let mut session = EcashSession::open(&wallet_path, &sub_wallet, Network::Testnet, None)
+            .expect("GUI eCash session must open cleanly for SIP-0003 sub-seed wallets");
+        assert!(session.is_sub_seed());
+        assert_eq!(session.subseed_index(), Some(1));
+        assert!(!session.has_pending_recovery_work());
+        assert!(run_conditional_recovery(&mut session).is_none());
+
+        drop(session);
+        let reopened = EcashSession::open(&wallet_path, &sub_wallet, Network::Testnet, None)
+            .expect("GUI eCash session must reopen cleanly for SIP-0003 sub-seed wallets");
+        assert!(reopened.is_sub_seed());
+        assert_eq!(reopened.subseed_index(), Some(1));
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

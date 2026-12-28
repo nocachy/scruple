@@ -432,9 +432,11 @@ pub(crate) enum Dialog {
         confirmed: bool,
         revealed_mnemonic: Option<Zeroizing<String>>,
         revealed_master_seed_hex: Option<Zeroizing<String>>,
+        revealed_subseed_token: Option<Zeroizing<String>>,
         show_master_seed_hex: bool,
         is_hd: bool,
         has_mnemonic: bool,
+        subseed_index: Option<u32>,
         error: Option<String>,
     },
     Import {
@@ -533,6 +535,7 @@ impl Dialog {
                 passphrase_input,
                 revealed_mnemonic,
                 revealed_master_seed_hex,
+                revealed_subseed_token,
                 ..
             } => {
                 passphrase_input.zeroize();
@@ -541,6 +544,9 @@ impl Dialog {
                 }
                 if let Some(mut s) = revealed_master_seed_hex.take() {
                     s.zeroize();
+                }
+                if let Some(mut tok) = revealed_subseed_token.take() {
+                    tok.zeroize();
                 }
             }
             Dialog::EcashTokenQr { token, .. } => {
@@ -807,6 +813,11 @@ impl ScrupleApp {
         }
     }
 
+    pub(crate) fn active_wallet_subseed_index(&self) -> Option<u32> {
+        let guard = self.active_wallet.lock().unwrap();
+        guard.as_ref().and_then(|aw| aw.wallet.subseed_index())
+    }
+
     pub(crate) fn open_backup_seed_dialog(&mut self) {
         let info = {
             let guard = self.active_wallet.lock().unwrap();
@@ -817,11 +828,12 @@ impl ScrupleApp {
                     aw.encrypted,
                     aw.wallet.is_hd(),
                     aw.wallet.has_recovery_mnemonic(),
+                    aw.wallet.subseed_index(),
                 )
             })
         };
         match info {
-            Some((name, path, encrypted, is_hd, has_mnemonic)) => {
+            Some((name, path, encrypted, is_hd, has_mnemonic, subseed_index)) => {
                 self.dialog = Some(Dialog::BackupSeed {
                     name,
                     path,
@@ -830,9 +842,11 @@ impl ScrupleApp {
                     confirmed: false,
                     revealed_mnemonic: None,
                     revealed_master_seed_hex: None,
+                    revealed_subseed_token: None,
                     show_master_seed_hex: false,
                     is_hd,
                     has_mnemonic,
+                    subseed_index,
                     error: None,
                 });
             }

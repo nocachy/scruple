@@ -730,14 +730,18 @@ impl ScrupleApp {
                                 }
                             });
 
+                            let outbox_recovery_note = match self.active_wallet_subseed_index() {
+                                Some(idx) => format!(
+                                    "Saved in your Outbox (Activity) until claimed — closing this screen or switching tabs will not lose this payment. Unclaimed payments can also be recovered from your SIP-0003 sub-seed (slot #{idx}) or primary 24-word backup phrase."
+                                ),
+                                None => "Saved in your Outbox (Activity) until claimed — closing this screen or switching tabs will not lose this payment. Unclaimed payments can also be recovered from your 24-word backup phrase.".to_string(),
+                            };
                             inset_well(ui, p, |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(
-                                            "Saved in your Outbox (Activity) until claimed — closing this screen or switching tabs will not lose this payment. Unclaimed payments can also be recovered from your 24-word backup phrase.",
-                                        )
-                                        .font(FontId::new(12.0, FontFamily::Proportional))
-                                        .color(p.text_secondary),
+                                        RichText::new(outbox_recovery_note)
+                                            .font(FontId::new(12.0, FontFamily::Proportional))
+                                            .color(p.text_secondary),
                                     )
                                     .wrap(),
                                 );
@@ -4294,6 +4298,12 @@ impl ScrupleApp {
                     .is_some_and(|s| s.default_mint_dismissed);
 
                 // Clean top toolbar
+                let mints_backup_banner = match self.active_wallet_subseed_index() {
+                    Some(idx) => format!(
+                        "Your SIP-0003 sub-seed (slot #{idx}) backs up unspent funds and unclaimed sent payments across all mints (pending deposit quotes must be claimed first)."
+                    ),
+                    None => "Your 24-word recovery phrase backs up unspent funds and unclaimed sent payments across all mints (pending deposit quotes must be claimed first).".to_string(),
+                };
                 toolbar_row(
                     ui,
                     34.0,
@@ -4301,11 +4311,9 @@ impl ScrupleApp {
                     |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(
-                                    "Your 24-word recovery phrase backs up unspent funds and unclaimed sent payments across all mints (pending deposit quotes must be claimed first).",
-                                )
-                                .font(FontId::new(12.5, FontFamily::Proportional))
-                                .color(p.text_secondary),
+                                RichText::new(mints_backup_banner)
+                                    .font(FontId::new(12.5, FontFamily::Proportional))
+                                    .color(p.text_secondary),
                             )
                             .wrap(),
                         );
@@ -5721,10 +5729,13 @@ impl ScrupleApp {
                         );
                     });
 
-                    ui.checkbox(
-                        restore_from_seed,
-                        "Recover previous balance from 24-word backup phrase",
-                    );
+                    let restore_checkbox_label = match self.active_wallet_subseed_index() {
+                        Some(idx) => {
+                            format!("Recover previous balance from SIP-0003 sub-seed (slot #{idx})")
+                        }
+                        None => "Recover previous balance from 24-word backup phrase".to_string(),
+                    };
+                    ui.checkbox(restore_from_seed, restore_checkbox_label);
 
                     if let Some(err) = error {
                         ui.add(

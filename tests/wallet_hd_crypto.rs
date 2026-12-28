@@ -288,3 +288,58 @@ fn pending_spend_prevents_mempool_double_spend_and_reconciles_on_block() {
     // Remaining: 1 newly mature coinbase (height 4 = 1.0 XSL) + 3 change outputs (3 * 0.599 XSL)
     assert_eq!(bal_after.spendable, GRAINS_PER_SCRUPLE + 3 * 59_900_000);
 }
+
+#[test]
+fn sip0003_subseed_wallet_l1_isolation_spend_and_rescan_recovery() {
+    let params = NetworkParams::for_network(Network::Devnet);
+    let mut chain = ChainState::new_in_memory(params);
+    let mut pow = RandomXEngine::new();
+
+    // 1. Create primary mnemonic wallet and provision isolated SIP-0003 slot 1.
+    let (mut primary, phrase) = Wallet::create_new();
+    let token_slot1 = primary.derive_sub_seed_token(1).unwrap();
+    let mut sub = Wallet::from_sub_seed(&token_slot1, 1).unwrap();
+    assert!(sub.is_sub_seed());
+    assert_eq!(sub.subseed_index(), Some(1));
+    assert!(sub.mnemonic_entropy_hex.is_none());
+
+    let primary_addr0 = primary.keys[0].addr_hash().unwrap();
+    let sub_addr0 = sub.keys[0].addr_hash().unwrap();
+    assert_ne!(primary_addr0, sub_addr0);
+
+    // 2. Fund primary and sub-wallet separately; spend from sub-wallet (creates odd change index 1).
+    chain.mine_one_block(primary_addr0, &mut pow).unwrap();
+    chain.mine_one_block(sub_addr0, &mut pow).unwrap();
+    chain.mine_one_block([0xee; 32], &mut pow).unwrap();
+    chain.mine_one_block([0xee; 32], &mut pow).unwrap();
+
+    let sub_utxos = chain.utxos_for_addresses(&[sub_addr0]);
+    assert_eq!(sub_utxos.len(), 1);
+    let spend_tx = sub
+        .build_and_sign_tx(&sub_utxos, [0xdd; 32], 25_000_000, 100_000)
+        .expect("sub-wallet signs SQIsign spend");
+    assert_eq!(sub.next_change_index, 3);
+    chain
+        .add_to_mempool(spend_tx)
+        .expect("node accepts sub-wallet tx");
+    chain.mine_one_block([0xee; 32], &mut pow).unwrap();
+
+    // 3. Primary wallet rescan sees ONLY its own coinbase (never sub-wallet funds).
+    let utxo_map = chain.utxos();
+    let primary_summary = primary.rescan_utxos(&utxo_map, 3).unwrap();
+    assert_eq!(primary_summary.matched_utxos, 1);
+    assert_eq!(primary_summary.total_balance, GRAINS_PER_SCRUPLE);
+
+    // 4. Re-derive slot 1 from ONLY the 24-word master mnemonic and recover the sub-wallet's
+    //    change UTXO at odd index 1 cleanly via standard L1 rescan.
+    let recovered_primary = Wallet::from_mnemonic(&phrase, 1).unwrap();
+    let rederived_token = recovered_primary.derive_sub_seed_token(1).unwrap();
+    assert_eq!(rederived_token.as_str(), token_slot1.as_str());
+
+    let mut recovered_sub = Wallet::from_sub_seed(&rederived_token, 1).unwrap();
+    let sub_summary = recovered_sub.rescan_utxos(&utxo_map, 3).unwrap();
+    assert_eq!(sub_summary.matched_utxos, 1);
+    assert_eq!(sub_summary.total_balance, 74_900_000);
+    assert_eq!(sub_summary.highest_used_index, Some(1));
+    assert!(recovered_sub.keys.iter().any(|k| k.index == Some(1)));
+}

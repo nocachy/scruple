@@ -464,6 +464,41 @@ enum WalletAction {
         #[arg(long)]
         passphrase: Option<String>,
     },
+    /// Derive a SIP-0003 one-way `xslsubA...` sub-seed envelope from a primary mnemonic-backed wallet (prints token to stdout for piping)
+    #[command(name = "derive-subseed", visible_alias = "derive-sub-seed")]
+    DeriveSubseed {
+        /// Primary mnemonic-backed wallet file
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        /// Child sub-seed slot index (MUST be >= 1; 0 is forbidden by SIP-0003)
+        #[arg(long)]
+        index: u32,
+        /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Create or recover an isolated SIP-0003 sub-wallet from an `xslsubA...` sub-seed envelope (reads from stdin/prompt by default)
+    #[command(
+        name = "import-subseed",
+        visible_aliases = ["from-subseed", "from-sub-seed"]
+    )]
+    ImportSubseed {
+        /// SIP-0003 `xslsubA...` sub-seed token (omit or pass `-` to read from stdin/prompt, keeping the secret out of shell history and `ps`)
+        #[arg(long)]
+        subseed: Option<String>,
+        /// Destination wallet file (must not already exist)
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        /// Prompt (no echo) for a passphrase to encrypt the sub-seed wallet at rest
+        #[arg(long, default_value_t = false)]
+        encrypt: bool,
+        /// Encryption passphrase (discouraged: visible in `ps`/shell history; prefer --encrypt or $SCRUPLE_PASSPHRASE)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Initial HD receive addresses to pre-derive (use `wallet rescan` against a node to discover deeper history)
+        #[arg(long, default_value_t = 1)]
+        gap_limit: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1526,7 +1561,9 @@ fn path_slots(cmd: &mut Commands) -> (Option<Network>, Option<&mut PathBuf>, Wal
             WalletAction::New { wallet, .. }
             | WalletAction::Recover { wallet, .. }
             | WalletAction::ClearPending { wallet, .. }
-            | WalletAction::Pubkey { wallet, .. } => (None, None, W::Required(wallet)),
+            | WalletAction::Pubkey { wallet, .. }
+            | WalletAction::DeriveSubseed { wallet, .. }
+            | WalletAction::ImportSubseed { wallet, .. } => (None, None, W::Required(wallet)),
             WalletAction::Rescan {
                 network,
                 data_dir,
@@ -1955,10 +1992,15 @@ fn run() -> Result<(), String> {
                     return Ok(());
                 }
                 let (w, encrypted, _) = load_existing_wallet(&wallet, passphrase)?;
+                let wallet_type = match w.subseed_index() {
+                    Some(idx) => format!("HD-subseed(index={idx})"),
+                    None if w.is_hd() => "HD".to_string(),
+                    None => "legacy".to_string(),
+                };
                 println!(
                     "Wallet: {} (type={}, encrypted={}, keys={}, pending_outgoing_utxos={})",
                     wallet.display(),
-                    if w.is_hd() { "HD" } else { "legacy" },
+                    wallet_type,
                     encrypted,
                     w.keys.len(),
                     w.pending_spent.len()
@@ -2022,6 +2064,71 @@ fn run() -> Result<(), String> {
                         )
                     })?;
                 println!("{}", rec.pubkey_hex);
+            }
+            WalletAction::DeriveSubseed {
+                wallet,
+                index,
+                passphrase,
+            } => {
+                let (w, _, _) = load_existing_wallet(&wallet, passphrase)?;
+                let token = w.derive_sub_seed_token(index).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "Derived SIP-0003 sub-seed token (index {index}) from {} — treat as secret spending material for slot {index} (pipe over stdin/encrypted channel; never log or pass inline on shared hosts).",
+                    wallet.display()
+                );
+                println!("{}", *token);
+            }
+            WalletAction::ImportSubseed {
+                subseed,
+                wallet,
+                encrypt,
+                passphrase,
+                gap_limit,
+            } => {
+                if wallet.exists() {
+                    return Err(format!(
+                        "wallet file {} already exists; refusing to overwrite it (choose another --wallet path)",
+                        wallet.display()
+                    ));
+                }
+                let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
+                if wallet.exists() {
+                    return Err(format!(
+                        "wallet file {} already exists; refusing to overwrite it (choose another --wallet path)",
+                        wallet.display()
+                    ));
+                }
+                let token = match subseed {
+                    Some(s) if s != "-" => {
+                        eprintln!(
+                            "[warn] passing --subseed inline exposes the sub-seed secret in `ps`/shell history; omit --subseed (or pass `--subseed -`) to read from stdin/prompt"
+                        );
+                        Zeroizing::new(s)
+                    }
+                    _ => read_secret_line("Enter SIP-0003 sub-seed token (xslsubA...): ")?,
+                };
+                let w = Wallet::from_sub_seed(&token, gap_limit).map_err(|e| e.to_string())?;
+                let passphrase = new_wallet_passphrase(passphrase, encrypt)?;
+                w.save_with_passphrase(&wallet, pass_str(&passphrase))
+                    .map_err(|e| e.to_string())?;
+                let mode = if passphrase.is_some() {
+                    "encrypted (Argon2id + ChaCha20-Poly1305)"
+                } else {
+                    "unencrypted"
+                };
+                println!(
+                    "Imported SIP-0003 sub-seed wallet (subseed_index={}) to {} ({mode}, {} initial address(es) derived).",
+                    w.subseed_index().unwrap_or(0),
+                    wallet.display(),
+                    w.keys.len()
+                );
+                if let Some(first) = w.keys.first() {
+                    println!("  [0] {}", first.address);
+                }
+                println!(
+                    "Next: run `scruple wallet rescan --wallet {}` against a synced node if restoring an existing sub-seed slot.",
+                    wallet.display()
+                );
             }
         },
         Commands::Multisig { action } => match action {
@@ -4832,6 +4939,96 @@ mod tests {
                 assert_eq!(common.data_dir, PathBuf::from("/xdg/scruple/testnet"));
             }
             _ => panic!("expected Ecash"),
+        }
+    }
+
+    #[test]
+    fn cli_sip0003_subseed_flags_and_sandbox_defaults() {
+        match parse_in_sandbox(&["scruple", "wallet", "derive-subseed", "--index", "1"]) {
+            Commands::Wallet {
+                action: WalletAction::DeriveSubseed { wallet, index, .. },
+            } => {
+                assert_eq!(wallet, PathBuf::from("/xdg/scruple/wallets/wallet.json"));
+                assert_eq!(index, 1);
+            }
+            _ => panic!("expected DeriveSubseed"),
+        }
+
+        // Alias `derive-sub-seed` works too.
+        match Cli::try_parse_from([
+            "scruple",
+            "wallet",
+            "derive-sub-seed",
+            "--wallet",
+            "/tmp/p.json",
+            "--index",
+            "4",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Wallet {
+                action: WalletAction::DeriveSubseed { wallet, index, .. },
+            } => {
+                assert_eq!(wallet, PathBuf::from("/tmp/p.json"));
+                assert_eq!(index, 4);
+            }
+            _ => panic!("expected DeriveSubseed"),
+        }
+
+        // Omitting `--index` on `derive-subseed` MUST be rejected (never default to 0).
+        assert!(Cli::try_parse_from(["scruple", "wallet", "derive-subseed"]).is_err());
+
+        match parse_in_sandbox(&["scruple", "wallet", "import-subseed", "--encrypt"]) {
+            Commands::Wallet {
+                action:
+                    WalletAction::ImportSubseed {
+                        subseed,
+                        wallet,
+                        encrypt,
+                        gap_limit,
+                        ..
+                    },
+            } => {
+                assert!(subseed.is_none());
+                assert_eq!(wallet, PathBuf::from("/xdg/scruple/wallets/wallet.json"));
+                assert!(encrypt);
+                assert_eq!(gap_limit, 1);
+            }
+            _ => panic!("expected ImportSubseed"),
+        }
+
+        // Aliases `from-subseed` and `from-sub-seed` work cleanly.
+        for alias in ["from-subseed", "from-sub-seed"] {
+            match Cli::try_parse_from([
+                "scruple",
+                "wallet",
+                alias,
+                "--wallet",
+                "agent.json",
+                "--subseed",
+                "-",
+                "--gap-limit",
+                "5",
+            ])
+            .unwrap()
+            .command
+            {
+                Commands::Wallet {
+                    action:
+                        WalletAction::ImportSubseed {
+                            subseed,
+                            wallet,
+                            gap_limit,
+                            ..
+                        },
+                } => {
+                    assert_eq!(subseed.as_deref(), Some("-"));
+                    assert_eq!(wallet, PathBuf::from("agent.json"));
+                    assert_eq!(gap_limit, 5);
+                }
+                _ => panic!("expected ImportSubseed for alias {alias}"),
+            }
         }
     }
 }

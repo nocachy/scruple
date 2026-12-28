@@ -17,10 +17,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::Encoder;
 use crate::crypto::{
-    address_hash_from_pubkey, derive_child_seed, derive_multisig_keypair, derive_multisig_pubkey,
-    derive_multisig_pubkey_pool_with_progress, format_address, format_address_bech32m,
-    generate_keypair, generate_keypair_from_seed, multisig_address_hash, sign_message,
-    validate_public_key_curve, verify_signature, Hash32, PK_LEN, SIG_LEN,
+    address_hash_from_pubkey, decode_sub_seed_token, derive_child_seed, derive_multisig_keypair,
+    derive_multisig_pubkey, derive_multisig_pubkey_pool_with_progress, derive_sub_seed,
+    encode_sub_seed_token, format_address, format_address_bech32m, generate_keypair,
+    generate_keypair_from_seed, multisig_address_hash, sign_message, validate_public_key_curve,
+    verify_signature, Hash32, PK_LEN, SIG_LEN,
 };
 use crate::multisig_qr::{
     base64url_decode_strict, base64url_encode, network_to_wire, sanitize_label,
@@ -948,9 +949,14 @@ pub struct Wallet {
     /// Hex-encoded BIP-39 mnemonic entropy (16–32 bytes) so users can re-view their
     /// recovery phrase later via "Backup Seed". Encrypted inside the Argon2id +
     /// ChaCha20-Poly1305 envelope whenever the wallet is encrypted; `None` for wallets
-    /// created before recovery-phrase storage was enabled.
+    /// created before recovery-phrase storage was enabled or SIP-0003 sub-seed wallets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mnemonic_entropy_hex: Option<String>,
+    /// Optional SIP-0003 child sub-seed slot index (`>= 1`) when this wallet was imported
+    /// from an `xslsubA...` sub-seed envelope (`None` for primary mnemonic and legacy wallets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub subseed_index: Option<u32>,
     /// High-water HD derivation index (`next_receive_index.max(next_change_index)`), retained for
     /// backward compatibility with older `wallet.json` files.
     #[serde(default)]
@@ -1012,6 +1018,7 @@ impl std::fmt::Debug for Wallet {
                 "mnemonic_entropy_hex",
                 &self.mnemonic_entropy_hex.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("subseed_index", &self.subseed_index)
             .field("next_index", &self.next_index)
             .field("next_receive_index", &self.next_receive_index)
             .field("next_change_index", &self.next_change_index)
@@ -1057,6 +1064,7 @@ impl Wallet {
         let mut wallet = Self {
             master_seed_hex: Some(hex::encode(*seed)),
             mnemonic_entropy_hex: Some(hex::encode(&*entropy_bytes)),
+            subseed_index: None,
             next_index: 0,
             next_receive_index: 0,
             next_change_index: 1,
@@ -1088,6 +1096,7 @@ impl Wallet {
         let mut wallet = Self {
             master_seed_hex: Some(hex::encode(*seed)),
             mnemonic_entropy_hex: Some(hex::encode(&*entropy_bytes)),
+            subseed_index: None,
             next_index: 0,
             next_receive_index: 0,
             next_change_index: 1,
@@ -1104,6 +1113,94 @@ impl Wallet {
             wallet.try_next_receive_address()?;
         }
         Ok(wallet)
+    }
+
+    /// Create or recover an isolated SIP-0003 sub-wallet from a checksummed `xslsubA...`
+    /// portable sub-seed envelope, pre-deriving `gap_limit` initial receiving addresses
+    /// (`0, 2, 4, ...`) from the 64-byte `sub_seed`.
+    ///
+    /// Never persists master mnemonic material (`mnemonic_entropy_hex` is always `None`) and
+    /// records the non-secret `subseed_index` (`>= 1`) so this wallet refuses nested sub-seed
+    /// derivation per SIP-0003 §3.2/§3.4.
+    pub fn from_sub_seed(token: &str, gap_limit: u32) -> Result<Self, WalletError> {
+        let decoded = decode_sub_seed_token(token)?;
+        let mut wallet = Self {
+            master_seed_hex: Some(hex::encode(decoded.sub_seed)),
+            mnemonic_entropy_hex: None,
+            subseed_index: Some(decoded.subseed_index),
+            next_index: 0,
+            next_receive_index: 0,
+            next_change_index: 1,
+            keys: Vec::with_capacity((gap_limit as usize).min(1024)),
+            pending_spent: HashSet::new(),
+            tx_history: Vec::new(),
+            frozen_outpoints: HashSet::new(),
+            labels: HashMap::new(),
+            pending_tx_raw: HashMap::new(),
+            tx_statuses: HashMap::new(),
+            multisig_vaults: Vec::new(),
+        };
+        for _ in 0..gap_limit {
+            wallet.try_next_receive_address()?;
+        }
+        Ok(wallet)
+    }
+
+    /// Returns `true` if this wallet was imported from a SIP-0003 `xslsubA...` sub-seed envelope.
+    pub fn is_sub_seed(&self) -> bool {
+        self.subseed_index.is_some()
+    }
+
+    /// Returns the SIP-0003 child slot index (`>= 1`) if this is a sub-seed wallet, or `None`
+    /// for primary mnemonic / legacy wallets.
+    pub fn subseed_index(&self) -> Option<u32> {
+        self.subseed_index
+    }
+
+    /// Reconstruct this sub-seed wallet's canonical 105-character SIP-0003 `xslsubA...`
+    /// portable envelope (`Zeroizing<String>`).
+    ///
+    /// Returns `Ok(None)` for primary mnemonic or legacy non-sub-seed wallets.
+    /// Returns `Err` if a sub-seed wallet has corrupt/missing key material (e.g. `subseed_index == 0`,
+    /// missing or all-zero `master_seed_hex`, or forbidden `mnemonic_entropy_hex`).
+    pub fn sub_seed_token(&self) -> Result<Option<Zeroizing<String>>, WalletError> {
+        let Some(sub_idx) = self.subseed_index else {
+            return Ok(None);
+        };
+        if self.mnemonic_entropy_hex.is_some() {
+            return Err(WalletError::Msg(
+                "corrupt wallet: sub-seed wallet must not store mnemonic_entropy_hex".into(),
+            ));
+        }
+        let seed = self.decode_master_seed()?.ok_or_else(|| {
+            WalletError::Msg("corrupt wallet: sub-seed wallet missing master_seed_hex".into())
+        })?;
+        Ok(Some(encode_sub_seed_token(sub_idx, &seed)?))
+    }
+
+    /// Derive a SIP-0003 `xslsubA...` portable sub-seed envelope for slot `index` (`>= 1`)
+    /// from this primary mnemonic-backed HD wallet.
+    ///
+    /// Hard-rejects `index == 0` ([`crate::crypto::CryptoError::InvalidSubSeedIndex`]), refuses
+    /// if this wallet is already a SIP-0003 sub-seed wallet (flat hierarchy per SIP-0003 §3.2),
+    /// and refuses non-mnemonic or non-HD wallets.
+    pub fn derive_sub_seed_token(&self, index: u32) -> Result<Zeroizing<String>, WalletError> {
+        if self.is_sub_seed() {
+            return Err(WalletError::Msg(
+                "cannot derive a sub-seed from an existing sub-seed wallet (SIP-0003 requires provisioning from a primary mnemonic-backed wallet)"
+                    .into(),
+            ));
+        }
+        let seed = self.decode_master_seed()?.ok_or_else(|| {
+            WalletError::Msg("sub-seed derivation requires a mnemonic-backed HD wallet".into())
+        })?;
+        if self.recovery_mnemonic()?.is_none() {
+            return Err(WalletError::Msg(
+                "sub-seed derivation requires a mnemonic-backed primary wallet".into(),
+            ));
+        }
+        let sub_seed = derive_sub_seed(&seed, index)?;
+        Ok(encode_sub_seed_token(index, &sub_seed)?)
     }
 
     /// Returns `true` if this wallet is backed by a deterministic HD master seed.
@@ -1151,10 +1248,11 @@ impl Wallet {
         self.decode_master_seed()
     }
 
-    /// Return a deterministic 12-hex-character BLAKE3 fingerprint of this wallet's HD master seed
-    /// (used to scope eCash sidecar storage per seed so replacing a wallet file at the same path
-    /// with a different seed never collides HD counters). Returns `Ok(None)` for legacy non-HD
-    /// wallets.
+    /// Return a deterministic 12-hex-character BLAKE3 fingerprint of this wallet's 64-byte HD seed
+    /// (`master_seed_64` on primary HD wallets, `sub_seed_64` on SIP-0003 sub-seed wallets),
+    /// used to scope eCash sidecar storage per seed so replacing a wallet file at the same path
+    /// with a different seed never collides HD counters. Returns `Ok(None)` for legacy non-HD
+    /// wallets without `master_seed_hex`.
     pub fn ecash_seed_fingerprint_12hex(&self) -> Result<Option<String>, WalletError> {
         let Some(seed) = self.decode_master_seed()? else {
             return Ok(None);
@@ -1225,6 +1323,28 @@ impl Wallet {
         }
         let master_seed = self.decode_master_seed()?;
         let _ = self.recovery_mnemonic()?;
+        if let Some(sub_idx) = self.subseed_index {
+            if sub_idx == 0 {
+                return Err(WalletError::Msg(
+                    "corrupt wallet: subseed_index must be >= 1".into(),
+                ));
+            }
+            let Some(seed) = master_seed.as_ref() else {
+                return Err(WalletError::Msg(
+                    "corrupt wallet: sub-seed wallet missing master_seed_hex".into(),
+                ));
+            };
+            if seed.iter().fold(0u8, |acc, &b| acc | b) == 0 {
+                return Err(WalletError::Msg(
+                    "corrupt wallet: sub-seed wallet master_seed_hex must not be all-zero".into(),
+                ));
+            }
+            if self.mnemonic_entropy_hex.is_some() {
+                return Err(WalletError::Msg(
+                    "corrupt wallet: sub-seed wallet must not store mnemonic_entropy_hex".into(),
+                ));
+            }
+        }
 
         // Pass 1 (cheap structural & hash checks): validate all hex decoding, lengths, address
         // commitments, formatted addresses, and HD index uniqueness BEFORE running expensive
@@ -2183,6 +2303,9 @@ impl Wallet {
             mnemonic_entropy_hex: Option<String>,
             #[serde(default)]
             #[zeroize(skip)]
+            subseed_index: Option<u32>,
+            #[serde(default)]
+            #[zeroize(skip)]
             next_index: u32,
             #[serde(default)]
             #[zeroize(skip)]
@@ -2256,6 +2379,7 @@ impl Wallet {
         Ok(Wallet {
             master_seed_hex: raw.master_seed_hex.take(),
             mnemonic_entropy_hex: raw.mnemonic_entropy_hex.take(),
+            subseed_index: raw.subseed_index,
             next_index: raw.next_index,
             next_receive_index: raw.next_receive_index,
             next_change_index: raw.next_change_index,
@@ -10383,6 +10507,189 @@ mod tests {
         write_rekey_journal(&journal_path, &bad_journal).unwrap();
         assert!(recover_pending_wallet_rekey(&wallet_path).is_err());
         assert!(has_pending_wallet_rekey(&wallet_path));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sip0003_wallet_subseed_derivation_import_persistence_and_guards() {
+        use crate::crypto::{decode_sub_seed_token, derive_child_seed, CryptoError};
+
+        // 1. Primary mnemonic-backed wallet using SIP-0003 §3.6 Vector B mnemonic.
+        let phrase_b = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                        abandon abandon abandon abandon abandon abandon abandon abandon \
+                        abandon abandon abandon abandon abandon abandon abandon art";
+        let primary = Wallet::from_mnemonic(phrase_b, 1).expect("primary wallet");
+        assert!(!primary.is_sub_seed());
+        assert_eq!(primary.subseed_index(), None);
+        assert!(primary.has_recovery_mnemonic());
+
+        // Index 0 MUST be hard-rejected with InvalidSubSeedIndex(0).
+        assert!(matches!(
+            primary.derive_sub_seed_token(0),
+            Err(WalletError::Crypto(CryptoError::InvalidSubSeedIndex(0)))
+        ));
+
+        // Index 1 MUST match SIP-0003 §3.6 Vector B bit-for-bit.
+        let tok1 = primary.derive_sub_seed_token(1).expect("derive slot 1");
+        assert_eq!(
+            tok1.as_str(),
+            "xslsubAAQEAAADdpX_NsIenK_CIWQ_HLRGyCgtodNE-VFvfCY84YGHNXLWcRfBX9mbMQwZggJTZOcRZyI6kpfeihbg7KWuUha0QA87XVQ"
+        );
+        let tok2 = primary.derive_sub_seed_token(2).expect("derive slot 2");
+        assert_ne!(tok1.as_str(), tok2.as_str());
+
+        // 2. Import sub-seed wallet via Wallet::from_sub_seed.
+        let mut sub1 = Wallet::from_sub_seed(&tok1, 1).expect("import sub-seed slot 1");
+        assert!(sub1.is_hd());
+        assert!(sub1.is_sub_seed());
+        assert_eq!(sub1.subseed_index(), Some(1));
+        assert!(!sub1.has_recovery_mnemonic());
+        assert!(sub1.mnemonic_entropy_hex.is_none());
+        assert!(sub1.recovery_mnemonic().unwrap().is_none());
+        assert_eq!(
+            sub1.sub_seed_token()
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some(tok1.as_str())
+        );
+        assert!(primary.sub_seed_token().unwrap().is_none());
+        assert_eq!(sub1.keys.len(), 1);
+        assert_eq!(sub1.keys[0].index, Some(0));
+
+        // eCash seed fingerprints MUST work for both primary and sub-seed wallets, match
+        // `BLAKE3("scruple-ecash-seed-fp-v1" || seed)[..6]`, remain distinct across slots,
+        // and return `None` for legacy non-HD wallets.
+        let fp_primary = primary.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        let fp_sub1 = sub1.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        assert_eq!(fp_primary.len(), 12);
+        assert_eq!(fp_sub1.len(), 12);
+        assert_ne!(fp_primary, fp_sub1);
+        assert!(Wallet::default()
+            .ecash_seed_fingerprint_12hex()
+            .unwrap()
+            .is_none());
+
+        // Sub-wallet's L1 keys MUST be disjoint from primary wallet and match derive_child_seed(sub_seed, 0).
+        assert_ne!(sub1.keys[0].address, primary.keys[0].address);
+        let dec1 = decode_sub_seed_token(&tok1).unwrap();
+        let (expected_pk0, _) = generate_keypair_from_seed(derive_child_seed(&dec1.sub_seed, 0));
+        assert_eq!(sub1.keys[0].pubkey_hex, hex::encode(expected_pk0));
+
+        // Sibling sub-wallet at slot 2 MUST also be completely disjoint.
+        let sub2 = Wallet::from_sub_seed(&tok2, 1).expect("import sub-seed slot 2");
+        assert_ne!(sub1.keys[0].address, sub2.keys[0].address);
+        assert_eq!(sub2.subseed_index(), Some(2));
+        let fp_sub2 = sub2.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+        assert_ne!(fp_sub1, fp_sub2);
+        assert_ne!(fp_primary, fp_sub2);
+
+        // Sub-wallet MUST derive receive (even) and change (odd) keys deterministically from sub_seed.
+        let recv2 = sub1.try_next_receive_address().unwrap();
+        assert_eq!(recv2.index, Some(2));
+        let chg1 = sub1.try_next_change_address().unwrap();
+        assert_eq!(chg1.index, Some(1));
+        assert!(chg1.is_change());
+
+        // 3. Sub-seed wallet MUST refuse deriving nested sub-seeds (for both index 0 and >= 1).
+        assert!(sub1.derive_sub_seed_token(1).is_err());
+        assert!(sub1.derive_sub_seed_token(0).is_err());
+
+        // Legacy non-HD and mnemonic-less wallets MUST also refuse deriving sub-seeds.
+        let legacy_non_hd = Wallet::default();
+        assert!(legacy_non_hd.derive_sub_seed_token(1).is_err());
+        let mut mnemonic_less_hd = primary.clone();
+        mnemonic_less_hd.mnemonic_entropy_hex = None;
+        assert!(mnemonic_less_hd.derive_sub_seed_token(1).is_err());
+
+        // 4. Debug output MUST redact sub_seed (stored in master_seed_hex) while showing subseed_index.
+        let sub_dbg = format!("{sub1:?}");
+        assert!(sub_dbg.contains("subseed_index: Some(1)"));
+        assert!(sub_dbg.contains("[REDACTED]"));
+        let sub_seed_hex = sub1.master_seed_hex.as_ref().unwrap();
+        assert!(!sub_dbg.contains(&sub_seed_hex[..16]));
+
+        // 5. Persistence roundtrip (plaintext & encrypted) preserves subseed_index, never stores
+        //    mnemonic_entropy_hex, and validates cleanly on load.
+        let mut r = [0u8; 8];
+        OsRng.fill_bytes(&mut r);
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_sip0003_wallet_{}_{}",
+            std::process::id(),
+            hex::encode(r)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let plain_path = dir.join("sub_plain.json");
+        let enc_path = dir.join("sub_enc.json");
+        let primary_path = dir.join("primary.json");
+
+        sub1.save(&plain_path).unwrap();
+        let plain_json = fs::read_to_string(&plain_path).unwrap();
+        assert!(plain_json.contains("\"subseed_index\": 1"));
+        assert!(!plain_json.contains("mnemonic_entropy_hex"));
+        let loaded_plain = Wallet::load(&plain_path, None).unwrap();
+        assert_eq!(loaded_plain.subseed_index(), Some(1));
+        assert!(loaded_plain.is_sub_seed());
+        assert!(loaded_plain.mnemonic_entropy_hex.is_none());
+        assert_eq!(loaded_plain.keys.len(), sub1.keys.len());
+        assert_eq!(loaded_plain.keys[0].address, sub1.keys[0].address);
+
+        sub1.save_encrypted(&enc_path, "subseed-pass-123").unwrap();
+        let loaded_enc = Wallet::load(&enc_path, Some("subseed-pass-123")).unwrap();
+        assert_eq!(loaded_enc.subseed_index(), Some(1));
+        assert!(loaded_enc.is_sub_seed());
+        assert!(loaded_enc.mnemonic_entropy_hex.is_none());
+        assert_eq!(loaded_enc.keys[0].address, sub1.keys[0].address);
+
+        // Primary wallet JSON MUST omit `subseed_index` for 100% backward compatibility.
+        primary.save(&primary_path).unwrap();
+        let primary_json = fs::read_to_string(&primary_path).unwrap();
+        assert!(!primary_json.contains("subseed_index"));
+        let loaded_primary = Wallet::load(&primary_path, None).unwrap();
+        assert_eq!(loaded_primary.subseed_index(), None);
+        assert!(!loaded_primary.is_sub_seed());
+
+        // 6. Corrupt sub-seed wallet JSON variants MUST be rejected on load:
+        //    (a) subseed_index == 0
+        let mut corrupt_idx0: serde_json::Value = serde_json::from_str(&plain_json).unwrap();
+        corrupt_idx0["wallet"]["subseed_index"] = serde_json::json!(0);
+        let corrupt_idx0_path = dir.join("corrupt_idx0.json");
+        fs::write(
+            &corrupt_idx0_path,
+            serde_json::to_vec(&corrupt_idx0).unwrap(),
+        )
+        .unwrap();
+        assert!(Wallet::load(&corrupt_idx0_path, None).is_err());
+
+        //    (b) subseed_index present alongside mnemonic_entropy_hex
+        let mut corrupt_mnem: serde_json::Value = serde_json::from_str(&plain_json).unwrap();
+        corrupt_mnem["wallet"]["mnemonic_entropy_hex"] =
+            serde_json::json!(primary.mnemonic_entropy_hex.as_ref().unwrap());
+        let corrupt_mnem_path = dir.join("corrupt_mnem.json");
+        fs::write(
+            &corrupt_mnem_path,
+            serde_json::to_vec(&corrupt_mnem).unwrap(),
+        )
+        .unwrap();
+        assert!(Wallet::load(&corrupt_mnem_path, None).is_err());
+
+        //    (c) subseed_index present with all-zero master_seed_hex
+        let mut corrupt_zero: serde_json::Value = serde_json::from_str(&plain_json).unwrap();
+        corrupt_zero["wallet"]["master_seed_hex"] = serde_json::json!("00".repeat(64));
+        corrupt_zero["wallet"]["keys"] = serde_json::json!([]);
+        let corrupt_zero_path = dir.join("corrupt_zero.json");
+        fs::write(
+            &corrupt_zero_path,
+            serde_json::to_vec(&corrupt_zero).unwrap(),
+        )
+        .unwrap();
+        assert!(Wallet::load(&corrupt_zero_path, None).is_err());
+
+        // 7. Wallet::from_sub_seed strictly rejects whitespace / malformed tokens.
+        assert!(Wallet::from_sub_seed(&format!(" {}", tok1.as_str()), 1).is_err());
+        assert!(Wallet::from_sub_seed(&format!("{}\n", tok1.as_str()), 1).is_err());
+        assert!(Wallet::from_sub_seed("not-a-subseed", 1).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

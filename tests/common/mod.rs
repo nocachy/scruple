@@ -172,6 +172,7 @@ impl MockFedServer {
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256],
+            htlc_preimage_disclosure: false,
         };
 
         let state = Arc::new(Mutex::new(MockFedState {
@@ -223,12 +224,39 @@ impl MockFedServer {
         mnemonic: &str,
         amount_grains: u64,
     ) {
+        let parsed_mnemonic = parse_mnemonic_24(mnemonic).unwrap();
+        let master_seed = mnemonic_to_master_seed(&parsed_mnemonic, "");
+        self.fund_wallet_dir_with_root_seed(ecash_dir, passphrase, &master_seed, amount_grains);
+    }
+
+    /// Mint a real HD-derived unspent bearer note using the wallet's persisted active root seed
+    /// (`master_seed_64` on primary mnemonic wallets or `sub_seed_64` on SIP-0003 sub-seed wallets).
+    #[allow(dead_code)]
+    pub fn fund_wallet_dir_auto(
+        &self,
+        ecash_dir: &std::path::Path,
+        passphrase: Option<&str>,
+        amount_grains: u64,
+    ) {
+        let store = WalletStore::new(ecash_dir, passphrase.map(str::to_string));
+        let data = store.load().expect("load wallet.json for auto funding");
+        let root_seed = data
+            .resolve_root_seed()
+            .expect("resolve active root seed for auto funding");
+        self.fund_wallet_dir_with_root_seed(ecash_dir, passphrase, &root_seed, amount_grains);
+    }
+
+    fn fund_wallet_dir_with_root_seed(
+        &self,
+        ecash_dir: &std::path::Path,
+        passphrase: Option<&str>,
+        root_seed: &[u8; 64],
+        amount_grains: u64,
+    ) {
         let store = WalletStore::new(ecash_dir, passphrase.map(str::to_string));
         let mut data = store.load().expect("load wallet.json for funding");
         let counter = data.counters.allocate_next(&self.fed_id, 0).unwrap();
-        let parsed_mnemonic = parse_mnemonic_24(mnemonic).unwrap();
-        let master_seed = mnemonic_to_master_seed(&parsed_mnemonic, "");
-        let secret = derive_note_secret(&master_seed, &self.fed_id, 0, counter);
+        let secret = derive_note_secret(root_seed, &self.fed_id, 0, counter);
         let note_id = compute_note_id(&secret);
         let cm = compute_commitment(&self.fed_id, 0, amount_grains, &BEARER_LOCK_HASH, &note_id)
             .unwrap();
@@ -431,6 +459,7 @@ fn handle_conn(stream: &mut std::net::TcpStream, state: &Arc<Mutex<MockFedState>
         let json = serde_json::to_string(&CheckStateResponse {
             tree_id: req.tree_id,
             states,
+            preimages: Vec::new(),
         })
         .unwrap();
         write_json(stream, 200, "OK", &json);

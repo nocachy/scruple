@@ -189,6 +189,7 @@ fn dummy_fed_record(
             epoch_timestamp: 1_750_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         },
         guardian_urls: vec![url.to_string(), second_url],
         soft_balance_cap_grains: DEFAULT_SOFT_BALANCE_CAP_GRAINS,
@@ -2341,6 +2342,88 @@ fn cli_htlc_create_claim_and_refund_blake3_and_sha256_end_to_end() {
         alice_bal_json["spending"]["available_grains"],
         alice_bal_before_refund + 39_999
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sip0003_sub_seed_wallet_cli_ecash_flows_succeed_without_mnemonic() {
+    let dir = temp_dir("sip0003-subseed-cli");
+    let primary_path = dir.join("primary.json");
+    let sub_path = dir.join("sub1.json");
+    let (primary, _mnemonic) = L1Wallet::create_new();
+    primary.save_with_passphrase(&primary_path, None).unwrap();
+
+    // 1. Derive slot 1 token via CLI and import as a sub-seed wallet.
+    let derive_out = run_cli(
+        &[
+            "wallet",
+            "derive-subseed",
+            "--wallet",
+            primary_path.to_str().unwrap(),
+            "--index",
+            "1",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        derive_out.status.success(),
+        "derive-subseed failed: stderr={}",
+        stderr_str(&derive_out)
+    );
+    let token = stdout_str(&derive_out).trim().to_string();
+    assert!(token.starts_with("xslsubA"));
+
+    let import_out = run_cli(
+        &[
+            "wallet",
+            "import-subseed",
+            "--wallet",
+            sub_path.to_str().unwrap(),
+            "--subseed",
+            "-",
+        ],
+        &[("SCRUPLE_PASSPHRASE", "sub-cli-pass")],
+        Some(format!("{token}\n").as_bytes()),
+    );
+    assert!(
+        import_out.status.success(),
+        "import-subseed failed: stderr={}",
+        stderr_str(&import_out)
+    );
+
+    // 2. Every offline `scruple ecash` command MUST succeed on the encrypted sub-seed wallet
+    //    (fresh initialization + reopen from disk, never WalletMissingMnemonic).
+    let sub_arg = sub_path.to_str().unwrap();
+    for sub in ["balance", "pending", "history"] {
+        let out = run_cli(
+            &[
+                "ecash",
+                "--network",
+                "devnet",
+                "--wallet",
+                sub_arg,
+                "--no-auto-mint",
+                sub,
+                "--json",
+            ],
+            &[("SCRUPLE_PASSPHRASE", "sub-cli-pass")],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "ecash {sub} on sub-seed wallet failed: stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    // Verify sidecar directory was created under the sub-seed wallet's deterministic seed fingerprint.
+    let loaded_sub = L1Wallet::load(&sub_path, Some("sub-cli-pass")).unwrap();
+    assert!(loaded_sub.is_sub_seed());
+    assert_eq!(loaded_sub.subseed_index(), Some(1));
+    let sub_fp = loaded_sub.ecash_seed_fingerprint_12hex().unwrap().unwrap();
+    assert!(ecash_network_dir(&sub_path, &sub_fp, Network::Devnet).exists());
 
     let _ = fs::remove_dir_all(&dir);
 }
