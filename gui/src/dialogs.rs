@@ -1465,7 +1465,17 @@ impl ScrupleApp {
 
                 // SEC-32: show the FULL recipient address (grouped for readability) so the user
                 // can verify every character; no implicit external-browser link on click.
+                // Intentional exception for pasted legacy addresses: echo the exact unchecksummed
+                // characters the user pasted so they can verify against the sender's source, and
+                // also display the canonical Bech32m equivalent alongside the checksum warning.
                 let grouped_to = group_address_for_display(to);
+                let canonical_bech32m = is_legacy_to.then(|| {
+                    scruple::crypto::format_address_bech32m(
+                        self.network,
+                        *recipient_version,
+                        recipient_hash,
+                    )
+                });
                 inset_well(ui, p, |ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
                     ui.label(
@@ -1481,7 +1491,7 @@ impl ScrupleApp {
                         )
                         .wrap(),
                     );
-                    if is_legacy_to {
+                    if let Some(ref bech) = canonical_bech32m {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
@@ -1489,6 +1499,14 @@ impl ScrupleApp {
                                 )
                                 .font(FontId::new(11.0, FontFamily::Proportional))
                                 .color(p.warning),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Bech32m equivalent: {bech}"))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(p.text_muted),
                             )
                             .wrap(),
                         );
@@ -2256,15 +2274,11 @@ impl ScrupleApp {
                         if !entry.wallet_outputs.is_empty() {
                             section_heading(ui, p, "Wallet Outputs");
                             for o in &entry.wallet_outputs {
-                                let addr = crate::format_history_output_addr(
+                                let addr_opt = crate::format_history_output_addr(
                                     self.network,
                                     &entry.output_addrs,
                                     o.out_index,
-                                    &o.addr_hash,
                                 );
-                                let addr_url = explorer::address_url(self.network, &addr);
-                                let addr_tip =
-                                    explorer::explorer_tooltip("address", &addr_url, self.network);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
                                     ui.label(
@@ -2272,17 +2286,31 @@ impl ScrupleApp {
                                             .font(FontId::new(12.0, FontFamily::Monospace))
                                             .color(p.text_muted),
                                     );
-                                    if explorer_link(
-                                        ui,
-                                        p,
-                                        &short(&addr, 12),
-                                        FontId::new(12.0, FontFamily::Monospace),
-                                        p.success,
-                                        &addr_tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        open_url = Some(addr_url);
+                                    if let Some(addr) = &addr_opt {
+                                        let addr_url = explorer::address_url(self.network, addr);
+                                        let addr_tip = explorer::explorer_tooltip(
+                                            "address",
+                                            &addr_url,
+                                            self.network,
+                                        );
+                                        if explorer_link(
+                                            ui,
+                                            p,
+                                            &short(addr, 12),
+                                            FontId::new(12.0, FontFamily::Monospace),
+                                            p.success,
+                                            &addr_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_url = Some(addr_url);
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(short(&o.addr_hash, 12))
+                                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                                .color(p.text_muted),
+                                        );
                                     }
                                     scruple_label(
                                         ui,
@@ -2297,15 +2325,11 @@ impl ScrupleApp {
                         if !entry.external_outputs.is_empty() {
                             section_heading(ui, p, "External Outputs");
                             for o in &entry.external_outputs {
-                                let addr = crate::format_history_output_addr(
+                                let addr_opt = crate::format_history_output_addr(
                                     self.network,
                                     &entry.output_addrs,
                                     o.out_index,
-                                    &o.addr_hash,
                                 );
-                                let addr_url = explorer::address_url(self.network, &addr);
-                                let addr_tip =
-                                    explorer::explorer_tooltip("address", &addr_url, self.network);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
                                     ui.label(
@@ -2313,17 +2337,31 @@ impl ScrupleApp {
                                             .font(FontId::new(12.0, FontFamily::Monospace))
                                             .color(p.text_muted),
                                     );
-                                    if explorer_link(
-                                        ui,
-                                        p,
-                                        &short(&addr, 12),
-                                        FontId::new(12.0, FontFamily::Monospace),
-                                        p.text_secondary,
-                                        &addr_tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        open_url = Some(addr_url);
+                                    if let Some(addr) = &addr_opt {
+                                        let addr_url = explorer::address_url(self.network, addr);
+                                        let addr_tip = explorer::explorer_tooltip(
+                                            "address",
+                                            &addr_url,
+                                            self.network,
+                                        );
+                                        if explorer_link(
+                                            ui,
+                                            p,
+                                            &short(addr, 12),
+                                            FontId::new(12.0, FontFamily::Monospace),
+                                            p.text_secondary,
+                                            &addr_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_url = Some(addr_url);
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(short(&o.addr_hash, 12))
+                                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                                .color(p.text_muted),
+                                        );
                                     }
                                     scruple_label(
                                         ui,

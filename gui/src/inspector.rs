@@ -345,16 +345,14 @@ impl ScrupleApp {
                     if !entry.wallet_outputs.is_empty() {
                         section_heading(ui, p, "Wallet Outputs");
                         for o in &entry.wallet_outputs {
-                            let addr = format_history_output_addr(
+                            let addr_opt = format_history_output_addr(
                                 self.network,
                                 &entry.output_addrs,
                                 o.out_index,
-                                &o.addr_hash,
                             );
-                            let addr_lbl = lookup_address_label(labels, self.network, &addr);
-                            let addr_url = explorer::address_url(self.network, &addr);
-                            let addr_tip =
-                                explorer::explorer_tooltip("address", &addr_url, self.network);
+                            let addr_lbl = addr_opt
+                                .as_deref()
+                                .and_then(|addr| lookup_address_label(labels, self.network, addr));
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -365,17 +363,31 @@ impl ScrupleApp {
                                                 .color(p.text_primary),
                                         );
                                     }
-                                    if explorer_link(
-                                        ui,
-                                        p,
-                                        &short(&addr, 10),
-                                        FontId::new(11.5, FontFamily::Monospace),
-                                        p.success,
-                                        &addr_tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        open_url = Some(addr_url);
+                                    if let Some(addr) = &addr_opt {
+                                        let addr_url = explorer::address_url(self.network, addr);
+                                        let addr_tip = explorer::explorer_tooltip(
+                                            "address",
+                                            &addr_url,
+                                            self.network,
+                                        );
+                                        if explorer_link(
+                                            ui,
+                                            p,
+                                            &short(addr, 10),
+                                            FontId::new(11.5, FontFamily::Monospace),
+                                            p.success,
+                                            &addr_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_url = Some(addr_url);
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(short(&o.addr_hash, 10))
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(p.text_muted),
+                                        );
                                     }
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -388,27 +400,37 @@ impl ScrupleApp {
                     if !entry.external_outputs.is_empty() {
                         section_heading(ui, p, "External Outputs");
                         for o in &entry.external_outputs {
-                            let addr = format_history_output_addr(
+                            let addr_opt = format_history_output_addr(
                                 self.network,
                                 &entry.output_addrs,
                                 o.out_index,
-                                &o.addr_hash,
                             );
-                            let addr_url = explorer::address_url(self.network, &addr);
-                            let addr_tip =
-                                explorer::explorer_tooltip("address", &addr_url, self.network);
                             ui.horizontal(|ui| {
-                                if explorer_link(
-                                    ui,
-                                    p,
-                                    &short(&addr, 10),
-                                    FontId::new(11.5, FontFamily::Monospace),
-                                    p.text_secondary,
-                                    &addr_tip,
-                                )
-                                .clicked()
-                                {
-                                    open_url = Some(addr_url);
+                                if let Some(addr) = &addr_opt {
+                                    let addr_url = explorer::address_url(self.network, addr);
+                                    let addr_tip = explorer::explorer_tooltip(
+                                        "address",
+                                        &addr_url,
+                                        self.network,
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &short(addr, 10),
+                                        FontId::new(11.5, FontFamily::Monospace),
+                                        p.text_secondary,
+                                        &addr_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(addr_url);
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(short(&o.addr_hash, 10))
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                    );
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     tabular_xsl_label(

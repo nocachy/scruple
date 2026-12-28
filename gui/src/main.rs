@@ -333,33 +333,30 @@ pub(crate) enum NodeSubView {
     Consensus,
 }
 
-/// Format any parseable Scruple address (legacy `xsl1:`/`xsl2:` or Bech32m) into its canonical
-/// Bech32m representation for `network`. Unparseable inputs are returned unchanged so malformed
-/// records remain visible verbatim rather than silently disappearing.
+/// Format a legacy (`xsl1:`/`xsl2:`) or active-network Bech32m Scruple address into its canonical
+/// Bech32m representation for `network`.
+///
+/// Cross-network Bech32m addresses (whose HRP does not match `network`) and unparseable strings
+/// are returned unchanged so mismatched addresses are never silently disguised as valid for the
+/// active network and malformed records remain visible verbatim.
 pub(crate) fn format_display_address(network: Network, address: &str) -> String {
-    match scruple::crypto::parse_address(address) {
-        Ok((version, hash)) => format_address_bech32m(network, version, &hash),
+    match scruple::crypto::parse_address_for_network(address, network) {
+        Ok((version, hash, _)) => format_address_bech32m(network, version, &hash),
         Err(_) => address.to_owned(),
     }
 }
 
-/// Resolve an output's Bech32m display address from a `ChainTxHistoryRow`'s `output_addrs` map,
-/// falling back to decoding `addr_hash_hex` as Bech32m so legacy `xsl1:` strings are never shown.
+/// Resolve an output's canonical Bech32m display address from a `ChainTxHistoryRow`'s `output_addrs`
+/// map. Returns `None` if `output_addrs` does not contain `out_index` so callers never fabricate a
+/// v1 Bech32m address for an output whose `addr_version` is unknown (e.g. v2 multisig).
 pub(crate) fn format_history_output_addr(
     network: Network,
     output_addrs: &HashMap<u32, String>,
     out_index: u32,
-    addr_hash_hex: &str,
-) -> String {
-    if let Some(addr) = output_addrs.get(&out_index) {
-        return format_display_address(network, addr);
-    }
-    if let Ok(raw) = hex::decode(addr_hash_hex) {
-        if let Ok(hash) = <[u8; 32]>::try_from(raw.as_slice()) {
-            return format_address_bech32m(network, ADDR_VERSION_SQISIGN_L1, &hash);
-        }
-    }
-    addr_hash_hex.to_owned()
+) -> Option<String> {
+    output_addrs
+        .get(&out_index)
+        .map(|addr| format_display_address(network, addr))
 }
 
 /// Look up a wallet address label regardless of whether the label map stores it under the
@@ -376,7 +373,7 @@ pub(crate) fn lookup_address_label<'a>(
     if let Some(v) = labels.get(&lower) {
         return Some(v.as_str());
     }
-    if let Ok((ver, hash)) = scruple::crypto::parse_address(address) {
+    if let Ok((ver, hash, _)) = scruple::crypto::parse_address_for_network(address, network) {
         let bech32m = format_address_bech32m(network, ver, &hash);
         if let Some(v) = labels.get(&bech32m) {
             return Some(v.as_str());
@@ -7076,7 +7073,28 @@ mod tests {
             .expect("sending to pasted legacy v1 address must build preview");
         assert_eq!(preview.send_amount, 25_000_000);
 
-        // ConfirmSend dialog renders without legacy xsl1:/xsl2: prefix in Address Type.
+        // ConfirmSend with a standard Bech32m recipient must never show legacy text.
+        app.view.send_to = ext_bech_v1.clone();
+        app.dialog = Some(Dialog::ConfirmSend {
+            to: ext_bech_v1.clone(),
+            recipient_version: ADDR_VERSION_SQISIGN_L1,
+            recipient_hash: ext_hash,
+            selected_utxos: chosen.clone(),
+            preview,
+            send_max: false,
+            fee_rate: MIN_RELAY_FEE_PER_BYTE,
+            coin_control: false,
+            verified_step: false,
+        });
+        let confirm_bech_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("ConfirmSend (Bech32m)", &confirm_bech_texts);
+        assert!(confirm_bech_texts.iter().any(|t| t == "SQIsign Single-Sig"));
+        app.dialog = None;
+
+        // Intentional SEC-32 exception for pasted legacy addresses: ConfirmSend echoes the
+        // exact grouped characters the user pasted for checksumless verification, alongside
+        // the unchecksummed warning and canonical Bech32m equivalent (and no xsl1:/xsl2: in Type).
+        app.view.send_to = ext_legacy_v1.clone();
         app.dialog = Some(Dialog::ConfirmSend {
             to: ext_legacy_v1.clone(),
             recipient_version: ADDR_VERSION_SQISIGN_L1,
@@ -7088,11 +7106,19 @@ mod tests {
             coin_control: false,
             verified_step: false,
         });
-        let confirm_texts = render_texts(&mut app, &snap);
-        assert!(confirm_texts.iter().any(|t| t == "SQIsign Single-Sig"));
-        assert!(!confirm_texts
+        let confirm_legacy_texts = render_texts(&mut app, &snap);
+        assert!(confirm_legacy_texts
+            .iter()
+            .any(|t| t == "SQIsign Single-Sig"));
+        assert!(!confirm_legacy_texts
             .iter()
             .any(|t| t.contains("xsl1: SQIsign") || t.contains("xsl2: M-of-N")));
+        assert!(confirm_legacy_texts
+            .iter()
+            .any(|t| t.contains("Legacy unchecksummed format")));
+        assert!(confirm_legacy_texts
+            .iter()
+            .any(|t| t == &format!("Bech32m equivalent: {ext_bech_v1}")));
         app.dialog = None;
 
         // Paste legacy v2 multisig URI via Paste/QR path.
@@ -7104,19 +7130,98 @@ mod tests {
             .iter()
             .any(|t| t == "Multisig Vault · Legacy"));
 
-        // 7. eCash Withdraw → Custom Address also accepts a Ctrl+V pasted legacy address cleanly.
+        // 7. eCash Withdraw → Custom Address: Ctrl+V pasted legacy renders canonical Bech32m in
+        //    the `To:` summary, surfaces the no-checksum warning, and never leaks `xsl1:` when
+        //    Options is collapsed.
         app.tab = Tab::Transfer;
         app.ecash.ready = true;
         app.ecash.snapshot = Some(make_rich_ecash_snapshot());
         app.ecash.transfer_dir = TransferDirection::Withdraw;
         app.ecash.withdraw_options_open = true;
         app.ecash.withdraw_dest_mode = WithdrawDestMode::CustomAddress;
-        app.ecash.withdraw_custom_addr = ext_legacy_v1;
+        app.ecash.withdraw_custom_addr = ext_legacy_v1.clone();
         app.ecash.withdraw_amount = "0.5".into();
-        let wd_texts = render_texts(&mut app, &snap);
-        assert!(!wd_texts
+        let wd_open_texts = render_texts(&mut app, &snap);
+        assert!(!wd_open_texts
             .iter()
             .any(|t| t.contains("Enter a standard Bech32m Scruple address")));
+        assert!(
+            wd_open_texts
+                .iter()
+                .any(|t| t == &format!("To: {}", short(&ext_bech_v1, 10))),
+            "Withdraw To: summary must display canonical Bech32m: {wd_open_texts:?}"
+        );
+        assert!(
+            wd_open_texts
+                .iter()
+                .any(|t| t.contains("Legacy address format (no typo checksum)")),
+            "Withdraw must show no-checksum warning for pasted legacy address: {wd_open_texts:?}"
+        );
+
+        app.ecash.withdraw_options_open = false;
+        let wd_collapsed_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("Transfer Withdraw (collapsed)", &wd_collapsed_texts);
+        assert!(wd_collapsed_texts
+            .iter()
+            .any(|t| t.contains("Legacy address format (no typo checksum)")));
+
+        // 8. Cross-network Bech32m addresses must NOT be silently rewritten to the active HRP.
+        let mainnet_bech =
+            format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &ext_hash);
+        assert_eq!(
+            format_display_address(Network::Devnet, &mainnet_bech),
+            mainnet_bech,
+            "cross-network Bech32m must preserve its original HRP verbatim"
+        );
+        assert_eq!(
+            format_display_address(Network::Devnet, &ext_legacy_v1),
+            ext_bech_v1,
+            "legacy hex address must convert to active network Bech32m"
+        );
+        app.ecash.withdraw_custom_addr = mainnet_bech.clone();
+        let wd_wrong_net_texts = render_texts(&mut app, &snap);
+        assert!(
+            wd_wrong_net_texts
+                .iter()
+                .any(|t| t == &format!("To: {}", short(&mainnet_bech, 10))),
+            "cross-network Bech32m in Withdraw To: must preserve original HRP: {wd_wrong_net_texts:?}"
+        );
+        assert!(
+            wd_wrong_net_texts
+                .iter()
+                .any(|t| t.contains("address network mismatch")),
+            "cross-network Bech32m in Withdraw must report network mismatch: {wd_wrong_net_texts:?}"
+        );
+
+        // 9. format_history_output_addr must never fabricate a v1 Bech32m address when
+        //    output_addrs lacks an entry (e.g. for an unversioned synthetic v2 output).
+        let empty_addrs: HashMap<u32, String> = HashMap::new();
+        assert_eq!(
+            format_history_output_addr(Network::Devnet, &empty_addrs, 0),
+            None
+        );
+        let mut v2_addrs = HashMap::new();
+        let ext_bech_v2 =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_MULTISIG_SQISIGN_L1, &ext_hash);
+        v2_addrs.insert(0, ext_bech_v2.clone());
+        assert_eq!(
+            format_history_output_addr(Network::Devnet, &v2_addrs, 0),
+            Some(ext_bech_v2)
+        );
+        let mut unversioned_row = snap.chain_history[0].clone();
+        unversioned_row.output_addrs.clear();
+        app.dialog = Some(Dialog::TxDetail {
+            entry: Box::new(unversioned_row),
+        });
+        let unversioned_dlg_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("TxDetail (missing output_addrs)", &unversioned_dlg_texts);
+        assert!(
+            !unversioned_dlg_texts
+                .iter()
+                .any(|t| t.starts_with("dxsl1p")),
+            "TxDetail must not fabricate a v1 Bech32m address when output_addrs is missing: {unversioned_dlg_texts:?}"
+        );
+        app.dialog = None;
 
         shutdown_headless_test_app(app, tmp_dir);
     }
