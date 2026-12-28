@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use scruple::crypto::Hash32;
+use scruple::crypto::{format_address_bech32m, Hash32};
 use scruple::p2p::NodeContext;
-use scruple::params::{Network, NetworkParams};
+use scruple::params::{Network, NetworkParams, ADDR_VERSION_SQISIGN_L1};
 use scruple::pool::{
     run_pool_miner_with_telemetry, validate_pool_url, PoolLiveTelemetry, PoolMineConfig,
     PoolStatusSnapshot,
@@ -165,6 +165,7 @@ pub fn prepare_mining_payout(
     active_wallet: &Arc<Mutex<Option<ActiveWallet>>>,
     known_used: &HashSet<Hash32>,
 ) -> Result<(Option<u32>, String, Hash32), String> {
+    let network = ctx.chain.lock().unwrap().params.network;
     let mut guard = active_wallet.lock().unwrap();
     let aw = guard
         .as_mut()
@@ -176,7 +177,8 @@ pub fn prepare_mining_payout(
         aw.save_locked()?;
     }
     let hash = rec.addr_hash().map_err(|e| e.to_string())?;
-    Ok((rec.index, rec.address.clone(), hash))
+    let bech32m = format_address_bech32m(network, ADDR_VERSION_SQISIGN_L1, &hash);
+    Ok((rec.index, bech32m, hash))
 }
 
 /// Called strictly AFTER a mined block is accepted into `ChainState`:
@@ -190,6 +192,7 @@ pub fn on_mined_block_accepted(
     mined_addr: &str,
     mined_height: u64,
 ) -> Result<(Option<u32>, String, Hash32), String> {
+    let network = ctx.chain.lock().unwrap().params.network;
     let mut guard = active_wallet.lock().unwrap();
     let aw = guard
         .as_mut()
@@ -200,7 +203,8 @@ pub fn on_mined_block_accepted(
         })?;
     aw.save_locked()?;
     let next_hash = next_rec.addr_hash().map_err(|e| e.to_string())?;
-    Ok((next_rec.index, next_rec.address.clone(), next_hash))
+    let bech32m = format_address_bech32m(network, ADDR_VERSION_SQISIGN_L1, &next_hash);
+    Ok((next_rec.index, bech32m, next_hash))
 }
 
 /// Spawn the continuous background RandomX solo miner thread with per-block payout rotation.
@@ -353,7 +357,7 @@ pub fn spawn_continuous_miner(
                         Ok((next_idx, next_addr, next_hash)) => {
                             let idx_tag = next_idx
                                 .map(|i| format!("[{i}]"))
-                                .unwrap_or_else(|| "[legacy]".into());
+                                .unwrap_or_else(|| "[non-HD]".into());
                             miner_ctrl.push_event(
                                 false,
                                 format!(
@@ -510,7 +514,7 @@ pub fn spawn_single_block_miner(
                         Ok((next_idx, next_addr, _next_hash)) => {
                             let idx_tag = next_idx
                                 .map(|i| format!("[{i}]"))
-                                .unwrap_or_else(|| "[legacy]".into());
+                                .unwrap_or_else(|| "[non-HD]".into());
                             miner_ctrl.set_active_payout(next_idx, next_addr.clone());
                             miner_ctrl.push_event(
                                 false,
@@ -657,9 +661,9 @@ mod tests {
     use std::path::PathBuf;
 
     use scruple::chain::ChainState;
-    use scruple::crypto::format_address;
+    use scruple::crypto::format_address_bech32m;
     use scruple::p2p::NodeContextConfig;
-    use scruple::params::{Network, NetworkParams};
+    use scruple::params::{Network, NetworkParams, ADDR_VERSION_SQISIGN_L1};
 
     use crate::wallet_store::{create_wallet_locked, delete_wallet_files, open_wallet_locked};
 
@@ -680,7 +684,9 @@ mod tests {
         let dir = temp_dir("rotate_e2e");
         let (wallet, _mnem, path, lock) =
             create_wallet_locked(&dir, "solo", None).expect("create wallet");
-        let addr0 = wallet.keys[0].address.clone();
+        let hash0 = wallet.keys[0].addr_hash().unwrap();
+        let addr0_bech32m =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &hash0);
         let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
             name: "solo".into(),
             path: path.clone(),
@@ -738,7 +744,8 @@ mod tests {
             );
         }
 
-        assert_eq!(expected_payouts[0], addr0);
+        assert_eq!(expected_payouts[0], addr0_bech32m);
+        assert!(expected_payouts.iter().all(|a| a.starts_with("dxsl1p")));
         let uniq: HashSet<&String> = expected_payouts.iter().collect();
         assert_eq!(
             uniq.len(),
@@ -753,7 +760,8 @@ mod tests {
             for h in 1..=3u64 {
                 let b = c.get_block_by_height(h).unwrap();
                 let out = &b.transactions[0].outputs[0];
-                let paid = format_address(out.addr_version, &out.addr_hash);
+                let paid =
+                    format_address_bech32m(Network::Devnet, out.addr_version, &out.addr_hash);
                 assert_eq!(paid, expected_payouts[(h - 1) as usize]);
             }
         }
@@ -788,15 +796,15 @@ mod tests {
         *active_wallet.lock().unwrap() = None;
         let (reloaded, _, lock2) = open_wallet_locked(&path, None).unwrap();
         assert_eq!(
-            reloaded.get_label(&expected_payouts[0]),
+            crate::lookup_address_label(&reloaded.labels, Network::Devnet, &expected_payouts[0]),
             Some("Mined block #1")
         );
         assert_eq!(
-            reloaded.get_label(&expected_payouts[1]),
+            crate::lookup_address_label(&reloaded.labels, Network::Devnet, &expected_payouts[1]),
             Some("Mined block #2")
         );
         assert_eq!(
-            reloaded.get_label(&expected_payouts[2]),
+            crate::lookup_address_label(&reloaded.labels, Network::Devnet, &expected_payouts[2]),
             Some("Mined block #3")
         );
         assert!(reloaded.keys.iter().any(|k| k.index == Some(6)));

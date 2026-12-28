@@ -417,17 +417,26 @@ pub fn rotate_mining_address_after_block<F>(
 where
     F: FnMut(&Hash32) -> bool,
 {
+    let mined_hash = parse_address(mined_addr).ok().map(|(_, h)| h);
     if height > 0 {
         let label = format!("Mined block #{height}");
-        if wallet.get_label(mined_addr).is_none() {
-            wallet.set_label(mined_addr.to_string(), label.clone());
+        let canonical_key = mined_hash
+            .and_then(|mh| {
+                wallet
+                    .keys
+                    .iter()
+                    .find(|k| k.addr_hash().ok() == Some(mh))
+                    .map(|k| k.address.clone())
+            })
+            .unwrap_or_else(|| mined_addr.to_string());
+        if wallet.get_label(&canonical_key).is_none() && wallet.get_label(mined_addr).is_none() {
+            wallet.set_label(canonical_key, label.clone());
         }
         let coinbase_op_key = format!("{height}:0:0");
         if wallet.get_label(&coinbase_op_key).is_none() {
             wallet.set_label(coinbase_op_key, label);
         }
     }
-    let mined_hash = parse_address(mined_addr).ok().map(|(_, h)| h);
     let (next_rec, _derived) =
         resolve_unused_mining_address(wallet, |h| mined_hash == Some(*h) || is_used(h))?;
     Ok(next_rec)

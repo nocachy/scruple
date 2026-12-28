@@ -1406,10 +1406,12 @@ impl ScrupleApp {
                 verified_step,
             } => {
                 let addr_kind = if *recipient_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
-                    "xsl2: M-of-N Multisig"
+                    "M-of-N Multisig"
                 } else {
-                    "xsl1: SQIsign Single-Sig"
+                    "SQIsign Single-Sig"
                 };
+                let is_legacy_to = scruple::crypto::parse_address_for_network(to, self.network)
+                    .is_ok_and(|(_, _, leg)| leg);
                 let change_desc = if preview.change_amount > 0 {
                     fmt_xsl_sym(preview.change_amount)
                 } else if preview.change_absorbed_as_fee > 0 {
@@ -1479,6 +1481,18 @@ impl ScrupleApp {
                         )
                         .wrap(),
                     );
+                    if is_legacy_to {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Legacy unchecksummed format — verify every character carefully.",
+                                )
+                                .font(FontId::new(11.0, FontFamily::Proportional))
+                                .color(p.warning),
+                            )
+                            .wrap(),
+                        );
+                    }
                 });
                 ui.add_space(8.0);
 
@@ -2242,11 +2256,12 @@ impl ScrupleApp {
                         if !entry.wallet_outputs.is_empty() {
                             section_heading(ui, p, "Wallet Outputs");
                             for o in &entry.wallet_outputs {
-                                let addr = entry
-                                    .output_addrs
-                                    .get(&o.out_index)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
+                                let addr = crate::format_history_output_addr(
+                                    self.network,
+                                    &entry.output_addrs,
+                                    o.out_index,
+                                    &o.addr_hash,
+                                );
                                 let addr_url = explorer::address_url(self.network, &addr);
                                 let addr_tip =
                                     explorer::explorer_tooltip("address", &addr_url, self.network);
@@ -2282,11 +2297,12 @@ impl ScrupleApp {
                         if !entry.external_outputs.is_empty() {
                             section_heading(ui, p, "External Outputs");
                             for o in &entry.external_outputs {
-                                let addr = entry
-                                    .output_addrs
-                                    .get(&o.out_index)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
+                                let addr = crate::format_history_output_addr(
+                                    self.network,
+                                    &entry.output_addrs,
+                                    o.out_index,
+                                    &o.addr_hash,
+                                );
                                 let addr_url = explorer::address_url(self.network, &addr);
                                 let addr_tip =
                                     explorer::explorer_tooltip("address", &addr_url, self.network);

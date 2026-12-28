@@ -1686,8 +1686,8 @@ impl ScrupleApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scruple::crypto::format_address;
-    use scruple::params::BLOCK_REWARD;
+    use scruple::crypto::format_address_bech32m;
+    use scruple::params::{Network, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD};
     use scruple::types::{OutPoint, Output, Utxo};
 
     use crate::snapshot::compute_utxo_analytics;
@@ -1702,7 +1702,7 @@ mod tests {
                 is_coinbase: true,
             })
             .collect();
-        let summary = compute_utxo_analytics(five_solo);
+        let summary = compute_utxo_analytics(five_solo, Network::Devnet);
         let analytics = ChainAnalytics {
             total_supply_grains: summary.total_supply_grains,
             unique_funded_addresses: summary.unique_funded_addresses,
@@ -1737,7 +1737,7 @@ mod tests {
                 is_coinbase: true,
             });
         }
-        let s2 = compute_utxo_analytics(mixed);
+        let s2 = compute_utxo_analytics(mixed, Network::Devnet);
         let a2 = ChainAnalytics {
             total_supply_grains: s2.total_supply_grains,
             unique_funded_addresses: s2.unique_funded_addresses,
@@ -1756,7 +1756,7 @@ mod tests {
 
     #[test]
     fn classify_rich_pattern_uses_coinbase_count_not_amount_heuristic() {
-        let addr = format_address(1, &[0x42; 32]);
+        let addr = format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &[0x42; 32]);
         assert_eq!(
             classify_rich_pattern(&RichListEntry {
                 address: addr.clone(),

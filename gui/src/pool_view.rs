@@ -376,10 +376,15 @@ impl ScrupleApp {
                         .margin(Margin::symmetric(10, 8))
                         .desired_width(f32::INFINITY),
                 );
+                let hrp_sample = match app.network {
+                    scruple::params::Network::Testnet => "txsl1…",
+                    scruple::params::Network::Devnet => "dxsl1…",
+                    scruple::params::Network::Mainnet => "xsl1…",
+                };
                 ui.label(
-                    RichText::new(
-                        "Optional xsl1... override; leave blank to auto-credit your open wallet.",
-                    )
+                    RichText::new(format!(
+                        "Optional {hrp_sample} override; leave blank to auto-credit your open wallet.",
+                    ))
                     .font(FontId::new(11.0, FontFamily::Proportional))
                     .color(p.text_muted),
                 );
@@ -557,7 +562,7 @@ impl ScrupleApp {
                 let display_payout = (!pool_active)
                     .then(|| self.miner.active_payout())
                     .flatten()
-                    .map(|pay| (pay.hd_index, pay.address))
+                    .map(|pay| (pay.hd_index, self.receive_address_display(&pay.address)))
                     .or_else(|| {
                         self.next_unused_receive_preview(snap)
                             .map(|(idx, addr, _)| (idx, addr))
@@ -777,7 +782,7 @@ impl ScrupleApp {
                                 card_eyebrow(ui, p, "Rotating Coinbase Payout Target");
                                 let idx_str = idx
                                     .map(|i| format!("HD #{i}"))
-                                    .unwrap_or_else(|| "Legacy".into());
+                                    .unwrap_or_else(|| "Non-HD".into());
                                 pill_badge(ui, p, &idx_str, p.accent);
                                 if explorer_link(
                                     ui,
@@ -1189,7 +1194,12 @@ impl ScrupleApp {
                                         {
                                             "Wallet".to_owned()
                                         } else {
-                                            short(entry.custom_address.trim(), 7)
+                                            short(
+                                                &self.receive_address_display(
+                                                    entry.custom_address.trim(),
+                                                ),
+                                                7,
+                                            )
                                         };
                                         ui.label(
                                             RichText::new(format!(

@@ -16,7 +16,7 @@ use eframe::egui::{
 };
 use zeroize::Zeroize;
 
-use scruple::crypto::{format_address, Hash32};
+use scruple::crypto::Hash32;
 use scruple::multisig_qr::{bip39_prefix_suggestions, is_valid_bip39_word, CosignerRole};
 use scruple::params::{
     ADDR_VERSION_MULTISIG_SQISIGN_L1, MAX_MULTISIG_KEYS, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
@@ -165,6 +165,7 @@ impl ScrupleApp {
             }
         }
 
+        let net = self.network;
         let (wallet_open, saved_vaults, local_keys): (
             bool,
             Vec<MultisigVault>,
@@ -182,7 +183,7 @@ impl ScrupleApp {
                             (
                                 k.index,
                                 k.is_change(),
-                                k.address.clone(),
+                                crate::format_display_address(net, &k.address),
                                 k.pubkey_hex.clone(),
                             )
                         })
@@ -2069,7 +2070,7 @@ impl ScrupleApp {
                 });
             });
 
-            // Collapsible Technical Details (legacy hex address & pubkeys)
+            // Collapsible Technical Details (cosigner public keys)
             ui.add_space(10.0);
             ui.collapsing(
                 RichText::new("Advanced / Technical Details")
@@ -2077,16 +2078,6 @@ impl ScrupleApp {
                     .color(p.text_muted),
                 |ui| {
                     if let Some(payload) = &self.multisig.wizard.final_payload {
-                        if let Ok(hash) = payload.addr_hash() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Legacy xsl2 address: {}",
-                                    format_address(ADDR_VERSION_MULTISIG_SQISIGN_L1, &hash)
-                                ))
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(p.text_muted),
-                            );
-                        }
                         for (idx, c) in payload.cosigners.iter().enumerate() {
                             ui.label(
                                 RichText::new(format!(
@@ -2686,9 +2677,14 @@ impl ScrupleApp {
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    let vault_send_hint = match self.network {
+                        scruple::params::Network::Testnet => "Recipient address (txsl1…)",
+                        scruple::params::Network::Devnet => "Recipient address (dxsl1…)",
+                        scruple::params::Network::Mainnet => "Recipient address (xsl1…)",
+                    };
                     ui.add(
                         egui::TextEdit::singleline(&mut self.multisig.propose_to)
-                            .hint_text("Recipient address (xsl1…)")
+                            .hint_text(vault_send_hint)
                             .margin(Margin::symmetric(10, 7))
                             .desired_width(280.0),
                     );
@@ -4310,7 +4306,7 @@ impl ScrupleApp {
                     ui.add_space(12.0);
                     hairline(ui, p);
                     ui.add_space(10.0);
-                    card_eyebrow(ui, p, "Manual Hex Key Vault Derivation (Legacy)");
+                    card_eyebrow(ui, p, "Manual Hex Key Vault Derivation");
                     ui.add_space(6.0);
                     if !local_keys.is_empty() {
                         if self.multisig.local_key_idx >= local_keys.len() {
@@ -4324,7 +4320,7 @@ impl ScrupleApp {
                                     "#{} ({})",
                                     sel.0
                                         .map(|i| i.to_string())
-                                        .unwrap_or_else(|| "legacy".into()),
+                                        .unwrap_or_else(|| "non-HD".into()),
                                     short(&sel.2, 6)
                                 ))
                                 .show_ui(ui, |ui| {
@@ -4332,7 +4328,7 @@ impl ScrupleApp {
                                         let lbl = format!(
                                             "#{} ({}) {}",
                                             k.0.map(|i| i.to_string())
-                                                .unwrap_or_else(|| "legacy".into()),
+                                                .unwrap_or_else(|| "non-HD".into()),
                                             if k.1 { "change" } else { "recv" },
                                             short(&k.2, 6)
                                         );

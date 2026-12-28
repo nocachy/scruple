@@ -2602,15 +2602,10 @@ impl ScrupleApp {
                                 dest_ready = false;
                             } else {
                                 match parse_address_for_network(raw, self.network) {
-                                    Ok((_, _, true)) => {
-                                        dest_ready = false;
-                                        addr_err = Some(
-                                            "Enter a standard Bech32m Scruple address.".into(),
-                                        );
-                                    }
-                                    Ok((_, _, false)) => {
+                                    Ok((ver, hash, _)) => {
                                         dest_ready = true;
-                                        custom_addr = Some(raw.to_string());
+                                        custom_addr =
+                                            Some(format_address_bech32m(self.network, ver, &hash));
                                     }
                                     Err(_) => {
                                         dest_ready = false;
