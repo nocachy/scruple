@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Layout, RichText, Ui, Vec2};
 
-use scruple::crypto::format_address;
+use scruple::crypto::format_address_bech32m;
 use scruple::rpc::SpendableUtxo;
 
 use crate::explorer;
@@ -18,7 +18,10 @@ use crate::ui_kit::{
     inset_well, pill_badge, qr_card_clickable, section_heading, small_pill_button, status_pill,
     tx_direction_icon, ButtonTone,
 };
-use crate::{fmt_grains, fmt_time, outpoint_key, short, Dialog, ScrupleApp, Tab};
+use crate::{
+    fmt_grains, fmt_time, format_history_output_addr, lookup_address_label, outpoint_key, short,
+    Dialog, ScrupleApp, Tab,
+};
 
 pub(crate) enum CoinInspectorAction {
     None,
@@ -342,15 +345,14 @@ impl ScrupleApp {
                     if !entry.wallet_outputs.is_empty() {
                         section_heading(ui, p, "Wallet Outputs");
                         for o in &entry.wallet_outputs {
-                            let addr = entry
-                                .output_addrs
-                                .get(&o.out_index)
-                                .cloned()
-                                .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
-                            let addr_lbl = labels.get(&addr).map(String::as_str);
-                            let addr_url = explorer::address_url(self.network, &addr);
-                            let addr_tip =
-                                explorer::explorer_tooltip("address", &addr_url, self.network);
+                            let addr_opt = format_history_output_addr(
+                                self.network,
+                                &entry.output_addrs,
+                                o.out_index,
+                            );
+                            let addr_lbl = addr_opt
+                                .as_deref()
+                                .and_then(|addr| lookup_address_label(labels, self.network, addr));
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -361,17 +363,31 @@ impl ScrupleApp {
                                                 .color(p.text_primary),
                                         );
                                     }
-                                    if explorer_link(
-                                        ui,
-                                        p,
-                                        &short(&addr, 10),
-                                        FontId::new(11.5, FontFamily::Monospace),
-                                        p.success,
-                                        &addr_tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        open_url = Some(addr_url);
+                                    if let Some(addr) = &addr_opt {
+                                        let addr_url = explorer::address_url(self.network, addr);
+                                        let addr_tip = explorer::explorer_tooltip(
+                                            "address",
+                                            &addr_url,
+                                            self.network,
+                                        );
+                                        if explorer_link(
+                                            ui,
+                                            p,
+                                            &short(addr, 10),
+                                            FontId::new(11.5, FontFamily::Monospace),
+                                            p.success,
+                                            &addr_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_url = Some(addr_url);
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(short(&o.addr_hash, 10))
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(p.text_muted),
+                                        );
                                     }
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -384,26 +400,37 @@ impl ScrupleApp {
                     if !entry.external_outputs.is_empty() {
                         section_heading(ui, p, "External Outputs");
                         for o in &entry.external_outputs {
-                            let addr = entry
-                                .output_addrs
-                                .get(&o.out_index)
-                                .cloned()
-                                .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
-                            let addr_url = explorer::address_url(self.network, &addr);
-                            let addr_tip =
-                                explorer::explorer_tooltip("address", &addr_url, self.network);
+                            let addr_opt = format_history_output_addr(
+                                self.network,
+                                &entry.output_addrs,
+                                o.out_index,
+                            );
                             ui.horizontal(|ui| {
-                                if explorer_link(
-                                    ui,
-                                    p,
-                                    &short(&addr, 10),
-                                    FontId::new(11.5, FontFamily::Monospace),
-                                    p.text_secondary,
-                                    &addr_tip,
-                                )
-                                .clicked()
-                                {
-                                    open_url = Some(addr_url);
+                                if let Some(addr) = &addr_opt {
+                                    let addr_url = explorer::address_url(self.network, addr);
+                                    let addr_tip = explorer::explorer_tooltip(
+                                        "address",
+                                        &addr_url,
+                                        self.network,
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &short(addr, 10),
+                                        FontId::new(11.5, FontFamily::Monospace),
+                                        p.text_secondary,
+                                        &addr_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(addr_url);
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(short(&o.addr_hash, 10))
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                    );
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     tabular_xsl_label(
@@ -443,7 +470,11 @@ impl ScrupleApp {
         let mut open_url: Option<String> = None;
         let op = s.outpoint;
         let key = outpoint_key(&op);
-        let addr_str = format_address(s.utxo.output.addr_version, &s.utxo.output.addr_hash);
+        let addr_str = format_address_bech32m(
+            self.network,
+            s.utxo.output.addr_version,
+            &s.utxo.output.addr_hash,
+        );
 
         card(ui, p, |ui| {
             ui.horizontal(|ui| {
@@ -652,7 +683,8 @@ impl ScrupleApp {
         ui: &mut Ui,
         idx: Option<u32>,
         is_chg: bool,
-        address: &str,
+        label_key: &str,
+        display_address: &str,
         bal: u64,
         count: usize,
         used: bool,
@@ -677,7 +709,7 @@ impl ScrupleApp {
                     let path_lbl = match (idx, is_chg) {
                         (Some(i), false) => format!("Receive HD #{i}"),
                         (Some(i), true) => format!("Change HD #{i}"),
-                        (None, _) => "Legacy Address".into(),
+                        (None, _) => "Imported Address".into(),
                     };
                     ui.label(
                         RichText::new(path_lbl)
@@ -695,26 +727,26 @@ impl ScrupleApp {
             let mut enlarge_qr = false;
             ui.add_space(10.0);
             ui.vertical_centered(|ui| {
-                if qr_card_clickable(ui, p, address, 178.0, "Click to enlarge QR code") {
+                if qr_card_clickable(ui, p, display_address, 178.0, "Click to enlarge QR code") {
                     enlarge_qr = true;
                 }
             });
             if enlarge_qr {
                 self.dialog = Some(Dialog::Qr {
-                    address: address.to_string(),
+                    address: display_address.to_string(),
                     payment_uri: None,
                     amount_grains: None,
                 });
             }
             ui.add_space(10.0);
 
-            let addr_url = explorer::address_url(self.network, address);
+            let addr_url = explorer::address_url(self.network, display_address);
             let addr_tip = explorer::explorer_tooltip("address", &addr_url, self.network);
             inset_well(ui, p, |ui| {
                 if explorer_link_wrap(
                     ui,
                     p,
-                    address,
+                    display_address,
                     FontId::new(11.5, FontFamily::Monospace),
                     p.text_primary,
                     &addr_tip,
@@ -728,7 +760,7 @@ impl ScrupleApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let is_copied = self.was_just_copied(address);
+                let is_copied = self.was_just_copied(display_address);
                 if action_button(
                     ui,
                     p,
@@ -740,8 +772,8 @@ impl ScrupleApp {
                 )
                 .clicked()
                 {
-                    ui.ctx().copy_text(address.to_owned());
-                    self.mark_copied(address);
+                    ui.ctx().copy_text(display_address.to_owned());
+                    self.mark_copied(display_address);
                     self.set_ok("Address copied to clipboard.");
                 }
                 if action_button(
@@ -766,8 +798,12 @@ impl ScrupleApp {
 
             card_eyebrow(ui, p, "Address Label");
             ui.add_space(4.0);
-            if self.inline_label_cell(ui, address, "Add label (e.g. Pool Payout)…", f32::INFINITY)
-            {
+            if self.inline_label_cell(
+                ui,
+                label_key,
+                "Add label (e.g. Pool Payout)…",
+                f32::INFINITY,
+            ) {
                 labels_changed = true;
             }
 
@@ -780,7 +816,7 @@ impl ScrupleApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(match (idx, is_chg) {
-                            (None, _) => "Legacy / Imported (non-HD)",
+                            (None, _) => "Imported (non-HD)",
                             (Some(_), true) => "Internal Change (odd)",
                             (Some(_), false) => "External Receive (even)",
                         })

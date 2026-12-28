@@ -333,17 +333,64 @@ pub(crate) enum NodeSubView {
     Consensus,
 }
 
+/// Format a legacy (`xsl1:`/`xsl2:`) or active-network Bech32m Scruple address into its canonical
+/// Bech32m representation for `network`.
+///
+/// Cross-network Bech32m addresses (whose HRP does not match `network`) and unparseable strings
+/// are returned unchanged so mismatched addresses are never silently disguised as valid for the
+/// active network and malformed records remain visible verbatim.
+pub(crate) fn format_display_address(network: Network, address: &str) -> String {
+    match scruple::crypto::parse_address_for_network(address, network) {
+        Ok((version, hash, _)) => format_address_bech32m(network, version, &hash),
+        Err(_) => address.to_owned(),
+    }
+}
+
+/// Resolve an output's canonical Bech32m display address from a `ChainTxHistoryRow`'s `output_addrs`
+/// map. Returns `None` if `output_addrs` does not contain `out_index` so callers never fabricate a
+/// v1 Bech32m address for an output whose `addr_version` is unknown (e.g. v2 multisig).
+pub(crate) fn format_history_output_addr(
+    network: Network,
+    output_addrs: &HashMap<u32, String>,
+    out_index: u32,
+) -> Option<String> {
+    output_addrs
+        .get(&out_index)
+        .map(|addr| format_display_address(network, addr))
+}
+
+/// Look up a wallet address label regardless of whether the label map stores it under the
+/// wallet's internal `KeyRecord.address` (`xsl1:<hex>`) or its Bech32m representation.
+pub(crate) fn lookup_address_label<'a>(
+    labels: &'a HashMap<String, String>,
+    network: Network,
+    address: &str,
+) -> Option<&'a str> {
+    if let Some(v) = labels.get(address) {
+        return Some(v.as_str());
+    }
+    let lower = address.trim().to_ascii_lowercase();
+    if let Some(v) = labels.get(&lower) {
+        return Some(v.as_str());
+    }
+    if let Ok((ver, hash, _)) = scruple::crypto::parse_address_for_network(address, network) {
+        let bech32m = format_address_bech32m(network, ver, &hash);
+        if let Some(v) = labels.get(&bech32m) {
+            return Some(v.as_str());
+        }
+        let legacy = scruple::crypto::format_address(ver, &hash);
+        if let Some(v) = labels.get(&legacy) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AddrFilter {
     All,
     Receive,
     Change,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DerivationNoticeFormat {
-    Stored,
-    Receive,
 }
 
 #[derive(Clone)]
@@ -371,7 +418,6 @@ pub(crate) struct WalletViewState {
     pub(crate) addr_unused_only: bool,
     pub(crate) addr_filter: AddrFilter,
     pub(crate) recv_show_change: bool,
-    pub(crate) recv_legacy_format: bool,
     pub(crate) recv_request_amount: String,
     pub(crate) hist_query: String,
     pub(crate) hist_dir: usize,
@@ -398,7 +444,6 @@ impl Default for WalletViewState {
             addr_unused_only: false,
             addr_filter: AddrFilter::All,
             recv_show_change: false,
-            recv_legacy_format: false,
             recv_request_amount: String::new(),
             hist_query: String::new(),
             hist_dir: 0,
@@ -1157,11 +1202,7 @@ impl ScrupleApp {
         }
     }
 
-    pub(crate) fn derive_next_receive(
-        &mut self,
-        known_used: &HashSet<Hash32>,
-        notice_format: DerivationNoticeFormat,
-    ) {
+    pub(crate) fn derive_next_receive(&mut self, known_used: &HashSet<Hash32>) {
         let res = {
             let mut guard = self.active_wallet.lock().unwrap();
             match guard.as_mut() {
@@ -1195,10 +1236,7 @@ impl ScrupleApp {
         match res {
             Ok(rec) => {
                 self.mark_wallet_dirty();
-                let address = match notice_format {
-                    DerivationNoticeFormat::Receive => self.receive_address_display(&rec.address),
-                    DerivationNoticeFormat::Stored => rec.address.clone(),
-                };
+                let address = self.receive_address_display(&rec.address);
                 self.set_ok(format!(
                     "Derived receive address #{} ({})",
                     rec.index.unwrap_or(0),
@@ -1680,13 +1718,7 @@ impl ScrupleApp {
     // ------------------------------------------------------------ wallet helpers
 
     pub(crate) fn receive_address_display(&self, address: &str) -> String {
-        match scruple::crypto::parse_address(address) {
-            Ok((version, hash)) if self.view.recv_legacy_format => {
-                scruple::crypto::format_address(version, &hash)
-            }
-            Ok((version, hash)) => format_address_bech32m(self.network, version, &hash),
-            Err(_) => address.to_owned(),
-        }
+        format_display_address(self.network, address)
     }
 
     pub(crate) fn receive_key_display(&self, key: &KeyRecord) -> String {
@@ -1733,8 +1765,10 @@ impl ScrupleApp {
             .copied()
             .or_else(|| recv_keys.last().copied())
             .or_else(|| aw.wallet.keys.last())?;
-        let lbl = aw.wallet.get_label(&picked.address).map(ToOwned::to_owned);
-        Some((picked.index, picked.address.clone(), lbl))
+        let display_addr = self.receive_key_display(picked);
+        let lbl = lookup_address_label(&aw.wallet.labels, self.network, &picked.address)
+            .map(ToOwned::to_owned);
+        Some((picked.index, display_addr, lbl))
     }
 
     pub(crate) fn inline_label_cell(
@@ -3045,10 +3079,20 @@ mod tests {
         let mut output = ctx.run_ui(raw, |ui| app.tab_coins(ui, &snap, &palette));
         let displayed = output.shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::Text(text) => {
-                text.galley.job.text.contains("xsl1:") && text.galley.job.text.contains('…')
+                text.galley.job.text.contains("dxsl1p") && text.galley.job.text.contains('…')
             }
             _ => false,
         });
+        let any_legacy_displayed = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                text.galley.job.text.contains("xsl1:") || text.galley.job.text.contains("xsl2:")
+            }
+            _ => false,
+        });
+        assert!(
+            !any_legacy_displayed,
+            "Coins tab must never render legacy xsl1:/xsl2: addresses"
+        );
         let outpoint_displayed = output.shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::Text(text) => text.galley.job.text.contains("1:0:0"),
             _ => false,
@@ -3065,14 +3109,15 @@ mod tests {
             }
             _ => false,
         });
-        let expected_suffix = hex::encode(hash);
+        let expected_bech = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &hash);
         let address_not_elided = output.shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::Text(text) => {
-                text.galley
-                    .job
-                    .text
-                    .contains(&format!("xsl1:{}", &expected_suffix[..2]))
-                    && text.galley.job.text.ends_with(&expected_suffix[57..])
+                text.galley.job.text.contains(&expected_bech[..7])
+                    && text
+                        .galley
+                        .job
+                        .text
+                        .ends_with(&expected_bech[expected_bech.len() - 7..])
                     && !text.galley.elided
             }
             _ => false,
@@ -3142,7 +3187,7 @@ mod tests {
             },
             |ui| app.tab_coins(ui, &snap, &palette),
         );
-        let full_address = format!("xsl1:{}", expected_suffix);
+        let full_address = expected_bech.clone();
         let wide_shows_full_address = wide_output.shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::Text(text) => {
                 text.galley.job.text.contains(&full_address)
@@ -3247,7 +3292,7 @@ mod tests {
             })
             .count();
         let custom_address_tooltip = address_hover.shapes.iter().any(|shape| match &shape.shape {
-            egui::Shape::Text(text) => text.galley.job.text.starts_with("Address: xsl1:"),
+            egui::Shape::Text(text) => text.galley.job.text.starts_with("Address: dxsl1p"),
             _ => false,
         });
         address_hover.textures_delta.clear();
@@ -3343,12 +3388,12 @@ mod tests {
         let mut snap = UiSnapshot::default();
         let p0 = app.next_unused_receive_preview(&snap).unwrap();
         assert_eq!(p0.0, Some(0));
-        assert_eq!(p0.1, format!("xsl1:{}", hex::encode(hash0)));
+        assert_eq!(p0.1, addr0);
 
         snap.used_addr_hashes.insert(hash0);
         let p2 = app.next_unused_receive_preview(&snap).unwrap();
         assert_eq!(p2.0, Some(2));
-        assert_eq!(p2.1, format!("xsl1:{}", hex::encode(hash2)));
+        assert_eq!(p2.1, addr2);
 
         app.ecash.receive_pocket = MoneyPocket::Saving;
         let render = egui::Context::default();
@@ -3372,44 +3417,29 @@ mod tests {
         let label_visible = texts.iter().any(|t| t.contains("Recent address label"));
         let recent_bech32m = texts.iter().any(|t| t.contains(&addr0[..9]));
         let hero_bech32m = texts.contains(&addr2.as_str());
+        let any_legacy_or_toggle = texts.iter().any(|t| {
+            *t == "Legacy" || *t == "Bech32m" || t.contains("xsl1:") || t.contains("xsl2:")
+        });
         output.textures_delta.clear();
         assert!(label_visible, "recent row keeps its label");
         assert!(recent_bech32m, "recent row uses Bech32m");
         assert!(hero_bech32m, "hero uses Bech32m for index 2");
-
-        app.view.recv_legacy_format = true;
-        let legacy = app.next_unused_receive_preview(&snap).unwrap();
-        assert_eq!(legacy.0, Some(2));
-        assert_eq!(legacy.1, format!("xsl1:{}", hex::encode(hash2)));
-        let mut legacy_output = render.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1800.0, 1200.0),
-                )),
-                ..Default::default()
-            },
-            |ui| app.tab_receive(ui, &snap, &palette),
+        assert!(
+            !any_legacy_or_toggle,
+            "Receive tab must never show Legacy toggle or legacy addresses"
         );
-        let legacy_hero_visible = legacy_output.shapes.iter().any(|shape| match &shape.shape {
-            egui::Shape::Text(text) => text.galley.job.text == legacy.1,
-            _ => false,
-        });
-        legacy_output.textures_delta.clear();
-        assert!(legacy_hero_visible, "hero uses legacy for index 2");
 
-        // A preformatted Bech32m record must convert to canonical legacy when
-        // Legacy is selected; an invalid record must remain visible verbatim.
+        // Both legacy and Bech32m records always convert to canonical Bech32m;
+        // an invalid record must remain visible verbatim.
+        assert_eq!(app.receive_address_display(&addr0), addr0);
         assert_eq!(
-            app.receive_address_display(&addr0),
-            format!("xsl1:{}", hex::encode(hash0))
+            app.receive_address_display(&format!("xsl1:{}", hex::encode(hash0))),
+            addr0
         );
-        app.view.recv_legacy_format = false;
         assert_eq!(
             app.receive_address_display("invalid test address"),
             "invalid test address"
         );
-        app.view.recv_legacy_format = true;
         assert_eq!(app.receive_address_display(""), "");
         assert_eq!(
             app.receive_address_display(" invalid test address "),
@@ -3422,10 +3452,6 @@ mod tests {
             for version in [ADDR_VERSION_SQISIGN_L1, ADDR_VERSION_MULTISIG_SQISIGN_L1] {
                 let legacy = scruple::crypto::format_address(version, &sample_hash);
                 let bech32m = format_address_bech32m(network, version, &sample_hash);
-                app.view.recv_legacy_format = true;
-                assert_eq!(app.receive_address_display(&legacy), legacy);
-                assert_eq!(app.receive_address_display(&bech32m), legacy);
-                app.view.recv_legacy_format = false;
                 assert_eq!(app.receive_address_display(&legacy), bech32m);
                 assert_eq!(app.receive_address_display(&bech32m), bech32m);
             }
@@ -3434,7 +3460,6 @@ mod tests {
         // Even a malformed stored record remains visible in both the hero and
         // Recent Addresses; it must not masquerade as an empty wallet.
         app.network = Network::Devnet;
-        app.view.recv_legacy_format = false;
         let saved_address = {
             let mut guard = app.active_wallet.lock().unwrap();
             let wallet = &mut guard.as_mut().unwrap().wallet;
@@ -3469,8 +3494,7 @@ mod tests {
             "malformed address must remain in hero and recent rows"
         );
 
-        // Both receive and change records must retain the same address payload
-        // in either presentation, for every supported network.
+        // Both receive and change records must present canonical Bech32m for every network.
         let keys = app
             .active_wallet
             .lock()
@@ -3484,41 +3508,214 @@ mod tests {
         for network in [Network::Mainnet, Network::Testnet, Network::Devnet] {
             app.network = network;
             for key in &keys {
-                app.view.recv_legacy_format = false;
                 let address = app.receive_key_display(key);
                 let parsed = scruple::crypto::parse_address_for_network(&address, network).unwrap();
                 assert_eq!(
                     parsed,
                     (ADDR_VERSION_SQISIGN_L1, key.addr_hash().unwrap(), false)
                 );
-                app.view.recv_legacy_format = true;
-                assert_eq!(app.receive_key_display(key), key.address.as_str());
             }
         }
 
         app.network = Network::Devnet;
-        app.view.recv_legacy_format = false;
-        app.derive_next_receive(&snap.used_addr_hashes, DerivationNoticeFormat::Receive);
+        app.derive_next_receive(&snap.used_addr_hashes);
         assert!(
             app.status_msg
                 .as_ref()
                 .is_some_and(|(is_err, text, _)| !*is_err && text.contains("dxsl1p")),
-            "receive derivation notification should use the selected Bech32m format"
+            "receive derivation notification should always use Bech32m"
         );
-        let mut stored_notice = None;
-        for _ in 0..50 {
-            app.derive_next_receive(&snap.used_addr_hashes, DerivationNoticeFormat::Stored);
-            if let Some((false, text, _)) = app.status_msg.as_ref() {
-                if text.starts_with("Derived receive address") {
-                    stored_notice = Some(text.clone());
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+
+        app.snapshot_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = app.snapshot_handle.take() {
+            let _ = h.join();
         }
+        drop(app);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn receive_saving_qr_layout_stays_within_viewport() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let chain = ChainState::new_in_memory(params);
+        let ctx = NodeContext::new_with_config(
+            chain,
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: Vec::new(),
+                external_addr: None,
+                dns_seeds: Vec::new(),
+                peers_file: None,
+                max_inbound: None,
+                no_announce: false,
+                seed_mode: false,
+            },
+        );
+        let tmp_dir =
+            std::env::temp_dir().join(format!("scruple_gui_recv_layout_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let (mut wallet, _, path, lock) =
+            wallet_store::create_wallet_locked(&tmp_dir, "hd", None).unwrap();
+        let hash0 = wallet.keys[0].addr_hash().unwrap();
+        let hash2 = wallet
+            .try_next_receive_address()
+            .unwrap()
+            .addr_hash()
+            .unwrap();
+        let addr2 = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &hash2);
+
+        let active = ActiveWallet {
+            name: "hd".into(),
+            path,
+            encrypted: false,
+            passphrase: None,
+            wallet,
+            _lock: lock,
+        };
+        let mut app = ScrupleApp::new(
+            ctx,
+            tmp_dir.clone(),
+            tmp_dir.clone(),
+            None,
+            Some(active),
+            None,
+            Network::Devnet,
+            "127.0.0.1:18332".into(),
+            Tab::Receive,
+        );
+        app.ecash.receive_pocket = MoneyPocket::Saving;
+
+        let mut snap = UiSnapshot::default();
+        snap.used_addr_hashes.insert(hash0);
+        let palette = Palette::for_mode(ThemeMode::Dark);
+
+        // Helper: run 3 frames so ScrollArea layout settles, returning text rects.
+        let render_texts = |app: &mut ScrupleApp, width: f32, height: f32| {
+            let egui_ctx = egui::Context::default();
+            let mut last_texts: Vec<(String, egui::Rect)> = Vec::new();
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = egui_ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(palette.bg_canvas)
+                                .inner_margin(egui::Margin::symmetric(26, 20)),
+                        )
+                        .show(ui, |ui| {
+                            app.tab_receive(ui, &snap, &palette);
+                        });
+                });
+                last_texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((
+                            t.galley.job.text.clone(),
+                            t.galley.rect.translate(t.pos.to_vec2()),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                out.textures_delta.clear();
+            }
+            last_texts
+        };
+
+        let find_text = |texts: &[(String, egui::Rect)], needle: &str| -> egui::Rect {
+            texts
+                .iter()
+                .find(|(t, _)| t.contains(needle))
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("missing expected text {needle:?}"))
+        };
+
+        // 1. Desktop two-column widths (including the breakpoint edge 660px and typical 960px).
+        for viewport_w in [960.0_f32, 700.0_f32] {
+            app.view.recv_request_amount.clear();
+            let texts = render_texts(&mut app, viewport_w, 900.0);
+
+            let qr_caption = find_text(&texts, "Click QR to enlarge");
+            let eyebrow = find_text(&texts, "NEXT UNUSED RECEIVE ADDRESS");
+            let hero_addr = find_text(&texts, &addr2);
+            let copy_btn = find_text(&texts, "Copy Address");
+            let derive_btn = find_text(&texts, "Derive Fresh Address");
+            let show_change = find_text(&texts, "Show change addresses");
+            let bal_hdr = find_text(&texts, "BALANCE & ACTIONS");
+
+            // QR column must sit on the left (~220px wide + card padding), not expand across the viewport.
+            assert!(
+                qr_caption.max.x < 300.0,
+                "at {viewport_w}px, QR caption should stay in left column, got {qr_caption:?}"
+            );
+            // Details column must sit to the right of the QR column and completely inside the viewport.
+            assert!(
+                eyebrow.min.x > qr_caption.max.x,
+                "at {viewport_w}px, details eyebrow ({eyebrow:?}) should be to the right of QR column ({qr_caption:?})"
+            );
+            for (name, rect) in [
+                ("eyebrow", eyebrow),
+                ("hero_addr", hero_addr),
+                ("copy_btn", copy_btn),
+                ("derive_btn", derive_btn),
+                ("show_change", show_change),
+                ("bal_hdr", bal_hdr),
+            ] {
+                assert!(
+                    rect.max.x <= viewport_w - 8.0,
+                    "at {viewport_w}px, {name} overflowed viewport right edge: {rect:?}"
+                );
+            }
+            // Hero address must get proper wrapping width, not get crushed to a narrow sliver.
+            assert!(
+                hero_addr.width() >= 180.0,
+                "at {viewport_w}px, hero address was crushed too narrow: {hero_addr:?}"
+            );
+        }
+
+        // 2. Long payment request caption must wrap within the QR column without pushing details off-screen.
+        app.view.recv_request_amount = "12345.67890123".into();
+        let req_texts = render_texts(&mut app, 960.0, 900.0);
+        let req_caption = find_text(&req_texts, "Payment request");
+        let req_eyebrow = find_text(&req_texts, "NEXT UNUSED RECEIVE ADDRESS");
+        let req_copy_link = find_text(&req_texts, "Copy Payment Link");
         assert!(
-            stored_notice.as_deref().is_some_and(|text| text.contains("xsl1:")),
-            "address-book derivation notification should retain the stored format: {stored_notice:?}"
+            req_caption.max.x < 300.0,
+            "payment request caption expanded QR column too wide: {req_caption:?}"
+        );
+        assert!(
+            req_eyebrow.min.x > req_caption.max.x && req_eyebrow.max.x <= 952.0,
+            "details column displaced with payment request active: {req_eyebrow:?}"
+        );
+        assert!(
+            req_copy_link.max.x <= 952.0,
+            "Copy Payment Link button overflowed viewport: {req_copy_link:?}"
+        );
+
+        // 3. Narrow stacked layout (< 600px card width): QR centered above details, all within viewport.
+        app.view.recv_request_amount.clear();
+        let narrow_w = 500.0_f32;
+        let narrow_texts = render_texts(&mut app, narrow_w, 900.0);
+        let narrow_qr_caption = find_text(&narrow_texts, "Click QR to enlarge");
+        let narrow_eyebrow = find_text(&narrow_texts, "NEXT UNUSED RECEIVE ADDRESS");
+        let narrow_hero_addr = find_text(&narrow_texts, &addr2);
+        assert!(
+            (narrow_qr_caption.center().x - narrow_w * 0.5).abs() < 30.0,
+            "narrow QR caption should be horizontally centered: {narrow_qr_caption:?}"
+        );
+        assert!(
+            narrow_eyebrow.min.y > narrow_qr_caption.max.y,
+            "narrow details should stack below QR: qr={narrow_qr_caption:?} details={narrow_eyebrow:?}"
+        );
+        assert!(
+            narrow_hero_addr.max.x <= narrow_w - 8.0,
+            "narrow hero address overflowed viewport: {narrow_hero_addr:?}"
         );
 
         app.snapshot_stop.store(true, Ordering::SeqCst);
@@ -5331,10 +5528,11 @@ mod tests {
             10,
             None,
             &owned_hashes,
+            Network::Testnet,
         )
         .expect("classify_tx_for_wallet must classify v2 deposit tx");
         assert_eq!(chain_row.kind, crate::snapshot::HistoryKind::Sent);
-        assert_eq!(chain_row.counterparty, legacy_v2);
+        assert_eq!(chain_row.counterparty, REAL_V2_MINT_ADDR);
         {
             let mut snap = app.snapshot.lock().unwrap();
             snap.chain_history = vec![chain_row];
@@ -6299,13 +6497,16 @@ mod tests {
         app.view.send_qr_scanner.stop();
         app.view.send_scanned_wrong_type = None;
 
-        // 2. Receive → Saving (on-chain): Bech32m/Legacy toggle + optional request amount payment URI QR + Enlarge QR
+        // 2. Receive → Saving (on-chain): Bech32m-only + optional request amount payment URI QR + Enlarge QR
         app.tab = Tab::Receive;
         app.ecash.receive_pocket = MoneyPocket::Saving;
         app.view.recv_request_amount = "1.75".into();
         let recv_chain_texts = render_texts(&mut app);
-        assert!(recv_chain_texts.iter().any(|t| t == "Bech32m"));
-        assert!(recv_chain_texts.iter().any(|t| t == "Legacy"));
+        assert!(!recv_chain_texts.iter().any(|t| t == "Bech32m"));
+        assert!(!recv_chain_texts.iter().any(|t| t == "Legacy"));
+        assert!(!recv_chain_texts
+            .iter()
+            .any(|t| t.contains("xsl1:") || t.contains("xsl2:")));
         assert!(recv_chain_texts.iter().any(|t| t == "Enlarge QR"));
         assert!(recv_chain_texts.iter().any(|t| t == "Copy Payment Link"));
         assert!(recv_chain_texts
@@ -6664,6 +6865,361 @@ mod tests {
         assert!(
             app.ecash.send_qr_animated,
             "Toggling Animated QR mode in Dialog::EcashTokenQr must sync to ecash.send_qr_animated"
+        );
+        app.dialog = None;
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn gui_never_displays_legacy_addresses_but_allows_sending_to_pasted_legacy() {
+        use crate::ecash::{
+            ActivityPocketFilter, MoneyPocket, TransferDirection, WithdrawDestMode,
+        };
+        use crate::snapshot::{classify_tx_for_wallet, merge_history_rows};
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use scruple::crypto::format_address;
+        use scruple::types::{Output, Transaction};
+        use scruple::wallet::{TxDirection, TxHistoryEntry};
+
+        let (mut app, tmp_dir) = make_headless_test_app("bech32m_only_display", Tab::Receive);
+        let mature = mine_mature_devnet_utxos(&app, 1);
+
+        let (key0_legacy, key0_hash) = {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            let k0 = aw.wallet.keys[0].clone();
+            let h0 = k0.addr_hash().unwrap();
+            aw.wallet.set_label(k0.address.clone(), "Primary Vault Key");
+            (k0.address.clone(), h0)
+        };
+        let key0_bech =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &key0_hash);
+        let ext_hash = [0x66u8; 32];
+        let ext_legacy_v1 = format_address(ADDR_VERSION_SQISIGN_L1, &ext_hash);
+        let ext_legacy_v2 = format_address(ADDR_VERSION_MULTISIG_SQISIGN_L1, &ext_hash);
+        let ext_bech_v1 =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &ext_hash);
+
+        let sample_tx = Transaction {
+            coinbase_height: None,
+            inputs: vec![mature[0].0],
+            outputs: vec![
+                Output::new_v1(ext_hash, 40_000_000),
+                Output::new_v1(key0_hash, 59_990_000),
+            ],
+            auth: Vec::new(),
+        };
+        let owned: HashSet<Hash32> = HashSet::from([key0_hash]);
+        let spent_out = mature[0].1.output.clone();
+        let tx_row = classify_tx_for_wallet(
+            &sample_tx,
+            |_i, _op| Some(spent_out.clone()),
+            Some(5),
+            1_700_000_100,
+            6,
+            Some(10_000),
+            &owned,
+            Network::Devnet,
+        )
+        .expect("classify sample tx");
+        assert_eq!(tx_row.counterparty, ext_bech_v1);
+        assert!(tx_row
+            .output_addrs
+            .values()
+            .all(|a| !a.contains("xsl1:") && !a.contains("xsl2:")));
+
+        // Legacy tx_history entry merged into UI rows also converts to Bech32m.
+        let local_legacy = vec![TxHistoryEntry {
+            txid_hex: "aa".repeat(32),
+            direction: TxDirection::Sent,
+            recipient_address: ext_legacy_v1.clone(),
+            amount: 10_000_000,
+            fee: 1_000,
+            timestamp: 1_700_000_200,
+            confirmed: false,
+            spent_outpoints: Vec::new(),
+        }];
+        let merged = merge_history_rows(
+            std::slice::from_ref(&tx_row),
+            &local_legacy,
+            Network::Devnet,
+        );
+        assert_eq!(merged[0].counterparty, ext_bech_v1);
+
+        let mut snap = UiSnapshot {
+            height: 6,
+            utxos: vec![SpendableUtxo {
+                outpoint: mature[0].0,
+                utxo: mature[0].1.clone(),
+                mature: true,
+            }],
+            mature_utxos: mature.clone(),
+            chain_history: vec![tx_row.clone()],
+            ..UiSnapshot::default()
+        };
+        snap.wallet_balance = Some(scruple::wallet::WalletBalance {
+            spendable: mature[0].1.output.amount,
+            immature: 0,
+            pending_outgoing: 0,
+            utxo_count: 1,
+        });
+
+        let egui_ctx = egui::Context::default();
+        let render_texts = |app: &mut ScrupleApp, snap: &UiSnapshot| -> Vec<String> {
+            let mut last = Vec::new();
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1400.0))),
+                    ..Default::default()
+                };
+                let mut out = egui_ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, snap));
+                out.textures_delta.clear();
+                last = collect_painted_texts(&out);
+            }
+            last
+        };
+        let assert_no_legacy = |surface: &str, texts: &[String]| {
+            let bad: Vec<&String> = texts
+                .iter()
+                .filter(|t| t.contains("xsl1:") || t.contains("xsl2:"))
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "{surface} must never display legacy xsl1:/xsl2: addresses, found: {bad:?}"
+            );
+        };
+
+        // 1. Receive tab: Bech32m only, no format toggle.
+        app.tab = Tab::Receive;
+        app.ecash.receive_pocket = MoneyPocket::Saving;
+        let recv_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("Receive", &recv_texts);
+        assert!(recv_texts.iter().any(|t| t == &key0_bech));
+        assert!(recv_texts.iter().any(|t| t == "Primary Vault Key"));
+        assert!(!recv_texts.iter().any(|t| t == "Legacy" || t == "Bech32m"));
+
+        // 2. Addresses tab + Address Inspector: Bech32m + existing legacy-keyed label preserved.
+        app.tab = Tab::Addresses;
+        app.view.selected_address = Some(key0_legacy.clone());
+        let addr_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("Addresses + Inspector", &addr_texts);
+        assert!(addr_texts.iter().any(|t| t == &key0_bech));
+        assert!(addr_texts.iter().any(|t| t == "Primary Vault Key"));
+        app.view.selected_address = None;
+
+        // 3. Coins tab + Coin Inspector: Bech32m holding address + legacy-keyed address label preserved.
+        app.tab = Tab::Coins;
+        app.view.selected_coin = None;
+        let coin_list_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("Coins", &coin_list_texts);
+        assert!(
+            coin_list_texts
+                .iter()
+                .any(|t| t.contains("Primary Vault Key")),
+            "Coins row must display legacy-keyed address label: {coin_list_texts:?}"
+        );
+        assert!(coin_list_texts.iter().any(|t| t.contains("dxsl1p")));
+
+        app.view.selected_coin = Some(mature[0].0);
+        let coin_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("Coins + Inspector", &coin_texts);
+        assert!(coin_texts.iter().any(|t| t == &key0_bech));
+        app.view.selected_coin = None;
+
+        // 4. Activity tab + Transaction Inspector + TxDetail dialog: Bech32m outputs + label preserved.
+        app.tab = Tab::Activity;
+        app.ecash.activity_filter = ActivityPocketFilter::Saving;
+        app.view.selected_txid = Some(tx_row.txid_hex.clone());
+        let act_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("Activity + Tx Inspector", &act_texts);
+        assert!(
+            act_texts.iter().any(|t| t == "Primary Vault Key"),
+            "Tx Inspector must show legacy-keyed wallet output label: {act_texts:?}"
+        );
+        assert!(act_texts.iter().any(|t| t.starts_with("dxsl1p")));
+
+        app.dialog = Some(Dialog::TxDetail {
+            entry: Box::new(tx_row),
+        });
+        let tx_dlg_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("TxDetail dialog", &tx_dlg_texts);
+        app.dialog = None;
+        app.view.selected_txid = None;
+
+        // 5. Solo Miner tab: Bech32m payout target.
+        app.tab = Tab::SoloMiner;
+        let solo_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("SoloMiner", &solo_texts);
+        assert!(solo_texts.iter().any(|t| t.starts_with("dxsl1p")));
+
+        // 6. Send → Saving accepts pasted legacy xsl1: & xsl2: addresses (raw & URI) and builds tx preview!
+        app.tab = Tab::Send;
+        app.ecash.send_pocket = MoneyPocket::Saving;
+        app.view.send_to.clear();
+        app.view.send_amount = "0.25".into();
+        let empty_send_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("Send (empty)", &empty_send_texts);
+
+        // Paste legacy v1 address via Paste/QR path.
+        assert!(app.apply_chain_send_qr_or_paste(&ext_legacy_v1, false));
+        assert_eq!(app.view.send_to, ext_legacy_v1);
+        let send_legacy_v1_texts = render_texts(&mut app, &snap);
+        assert!(send_legacy_v1_texts
+            .iter()
+            .any(|t| t == "Single-Sig · Legacy"));
+        let (chosen, preview) = app
+            .build_send_preview(&snap, ADDR_VERSION_SQISIGN_L1, ext_hash)
+            .expect("sending to pasted legacy v1 address must build preview");
+        assert_eq!(preview.send_amount, 25_000_000);
+
+        // ConfirmSend with a standard Bech32m recipient must never show legacy text.
+        app.view.send_to = ext_bech_v1.clone();
+        app.dialog = Some(Dialog::ConfirmSend {
+            to: ext_bech_v1.clone(),
+            recipient_version: ADDR_VERSION_SQISIGN_L1,
+            recipient_hash: ext_hash,
+            selected_utxos: chosen.clone(),
+            preview,
+            send_max: false,
+            fee_rate: MIN_RELAY_FEE_PER_BYTE,
+            coin_control: false,
+            verified_step: false,
+        });
+        let confirm_bech_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("ConfirmSend (Bech32m)", &confirm_bech_texts);
+        assert!(confirm_bech_texts.iter().any(|t| t == "SQIsign Single-Sig"));
+        app.dialog = None;
+
+        // Intentional SEC-32 exception for pasted legacy addresses: ConfirmSend echoes the
+        // exact grouped characters the user pasted for checksumless verification, alongside
+        // the unchecksummed warning and canonical Bech32m equivalent (and no xsl1:/xsl2: in Type).
+        app.view.send_to = ext_legacy_v1.clone();
+        app.dialog = Some(Dialog::ConfirmSend {
+            to: ext_legacy_v1.clone(),
+            recipient_version: ADDR_VERSION_SQISIGN_L1,
+            recipient_hash: ext_hash,
+            selected_utxos: chosen,
+            preview,
+            send_max: false,
+            fee_rate: MIN_RELAY_FEE_PER_BYTE,
+            coin_control: false,
+            verified_step: false,
+        });
+        let confirm_legacy_texts = render_texts(&mut app, &snap);
+        assert!(confirm_legacy_texts
+            .iter()
+            .any(|t| t == "SQIsign Single-Sig"));
+        assert!(!confirm_legacy_texts
+            .iter()
+            .any(|t| t.contains("xsl1: SQIsign") || t.contains("xsl2: M-of-N")));
+        assert!(confirm_legacy_texts
+            .iter()
+            .any(|t| t.contains("Legacy unchecksummed format")));
+        assert!(confirm_legacy_texts
+            .iter()
+            .any(|t| t == &format!("Bech32m equivalent: {ext_bech_v1}")));
+        app.dialog = None;
+
+        // Paste legacy v2 multisig URI via Paste/QR path.
+        assert!(app.apply_chain_send_qr_or_paste(&format!("xsl:{ext_legacy_v2}?amount=0.1"), false));
+        assert_eq!(app.view.send_to, ext_legacy_v2);
+        assert_eq!(app.view.send_amount, "0.1");
+        let send_legacy_v2_texts = render_texts(&mut app, &snap);
+        assert!(send_legacy_v2_texts
+            .iter()
+            .any(|t| t == "Multisig Vault · Legacy"));
+
+        // 7. eCash Withdraw → Custom Address: Ctrl+V pasted legacy renders canonical Bech32m in
+        //    the `To:` summary, surfaces the no-checksum warning, and never leaks `xsl1:` when
+        //    Options is collapsed.
+        app.tab = Tab::Transfer;
+        app.ecash.ready = true;
+        app.ecash.snapshot = Some(make_rich_ecash_snapshot());
+        app.ecash.transfer_dir = TransferDirection::Withdraw;
+        app.ecash.withdraw_options_open = true;
+        app.ecash.withdraw_dest_mode = WithdrawDestMode::CustomAddress;
+        app.ecash.withdraw_custom_addr = ext_legacy_v1.clone();
+        app.ecash.withdraw_amount = "0.5".into();
+        let wd_open_texts = render_texts(&mut app, &snap);
+        assert!(!wd_open_texts
+            .iter()
+            .any(|t| t.contains("Enter a standard Bech32m Scruple address")));
+        assert!(
+            wd_open_texts
+                .iter()
+                .any(|t| t == &format!("To: {}", short(&ext_bech_v1, 10))),
+            "Withdraw To: summary must display canonical Bech32m: {wd_open_texts:?}"
+        );
+        assert!(
+            wd_open_texts
+                .iter()
+                .any(|t| t.contains("Legacy address format (no typo checksum)")),
+            "Withdraw must show no-checksum warning for pasted legacy address: {wd_open_texts:?}"
+        );
+
+        app.ecash.withdraw_options_open = false;
+        let wd_collapsed_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("Transfer Withdraw (collapsed)", &wd_collapsed_texts);
+        assert!(wd_collapsed_texts
+            .iter()
+            .any(|t| t.contains("Legacy address format (no typo checksum)")));
+
+        // 8. Cross-network Bech32m addresses must NOT be silently rewritten to the active HRP.
+        let mainnet_bech =
+            format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &ext_hash);
+        assert_eq!(
+            format_display_address(Network::Devnet, &mainnet_bech),
+            mainnet_bech,
+            "cross-network Bech32m must preserve its original HRP verbatim"
+        );
+        assert_eq!(
+            format_display_address(Network::Devnet, &ext_legacy_v1),
+            ext_bech_v1,
+            "legacy hex address must convert to active network Bech32m"
+        );
+        app.ecash.withdraw_custom_addr = mainnet_bech.clone();
+        let wd_wrong_net_texts = render_texts(&mut app, &snap);
+        assert!(
+            wd_wrong_net_texts
+                .iter()
+                .any(|t| t == &format!("To: {}", short(&mainnet_bech, 10))),
+            "cross-network Bech32m in Withdraw To: must preserve original HRP: {wd_wrong_net_texts:?}"
+        );
+        assert!(
+            wd_wrong_net_texts
+                .iter()
+                .any(|t| t.contains("address network mismatch")),
+            "cross-network Bech32m in Withdraw must report network mismatch: {wd_wrong_net_texts:?}"
+        );
+
+        // 9. format_history_output_addr must never fabricate a v1 Bech32m address when
+        //    output_addrs lacks an entry (e.g. for an unversioned synthetic v2 output).
+        let empty_addrs: HashMap<u32, String> = HashMap::new();
+        assert_eq!(
+            format_history_output_addr(Network::Devnet, &empty_addrs, 0),
+            None
+        );
+        let mut v2_addrs = HashMap::new();
+        let ext_bech_v2 =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_MULTISIG_SQISIGN_L1, &ext_hash);
+        v2_addrs.insert(0, ext_bech_v2.clone());
+        assert_eq!(
+            format_history_output_addr(Network::Devnet, &v2_addrs, 0),
+            Some(ext_bech_v2)
+        );
+        let mut unversioned_row = snap.chain_history[0].clone();
+        unversioned_row.output_addrs.clear();
+        app.dialog = Some(Dialog::TxDetail {
+            entry: Box::new(unversioned_row),
+        });
+        let unversioned_dlg_texts = render_texts(&mut app, &snap);
+        assert_no_legacy("TxDetail (missing output_addrs)", &unversioned_dlg_texts);
+        assert!(
+            !unversioned_dlg_texts
+                .iter()
+                .any(|t| t.starts_with("dxsl1p")),
+            "TxDetail must not fabricate a v1 Bech32m address when output_addrs is missing: {unversioned_dlg_texts:?}"
         );
         app.dialog = None;
 

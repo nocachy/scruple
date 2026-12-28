@@ -2387,7 +2387,8 @@ impl ScrupleApp {
                             if raw.is_empty() {
                                 "To: Different address (enter below)".into()
                             } else {
-                                format!("To: {}", short(raw, 10))
+                                let display = crate::format_display_address(self.network, raw);
+                                format!("To: {}", short(&display, 10))
                             }
                         }
                     };
@@ -2401,6 +2402,7 @@ impl ScrupleApp {
 
                     let mut addr_err: Option<String> = None;
                     let mut custom_addr: Option<String> = None;
+                    let mut is_legacy_custom_addr = false;
                     let dest_ready: bool;
 
                     // Handle Paste & Scan QR for custom withdrawal destination address
@@ -2602,15 +2604,15 @@ impl ScrupleApp {
                                 dest_ready = false;
                             } else {
                                 match parse_address_for_network(raw, self.network) {
-                                    Ok((_, _, true)) => {
-                                        dest_ready = false;
-                                        addr_err = Some(
-                                            "Enter a standard Bech32m Scruple address.".into(),
-                                        );
-                                    }
-                                    Ok((_, _, false)) => {
+                                    Ok((ver, hash, is_legacy)) => {
                                         dest_ready = true;
-                                        custom_addr = Some(raw.to_string());
+                                        is_legacy_custom_addr = is_legacy;
+                                        custom_addr =
+                                            Some(format_address_bech32m(self.network, ver, &hash));
+                                    }
+                                    Err(e) if e.contains("address network mismatch") => {
+                                        dest_ready = false;
+                                        addr_err = Some(e);
                                     }
                                     Err(_) => {
                                         dest_ready = false;
@@ -2667,10 +2669,24 @@ impl ScrupleApp {
                     );
 
                     if let Some(err) = &val_err {
-                        ui.label(
-                            RichText::new(err)
-                                .font(FontId::new(12.5, FontFamily::Proportional))
-                                .color(p.danger),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err)
+                                    .font(FontId::new(12.5, FontFamily::Proportional))
+                                    .color(p.danger),
+                            )
+                            .wrap(),
+                        );
+                    } else if is_legacy_custom_addr {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Legacy address format (no typo checksum) — withdrawal is supported, double-check carefully.",
+                                )
+                                .font(FontId::new(11.5, FontFamily::Proportional))
+                                .color(p.warning),
+                            )
+                            .wrap(),
                         );
                     }
 

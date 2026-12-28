@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use scruple::chain::MempoolEntry;
-use scruple::crypto::{format_address, Hash32};
+use scruple::crypto::{format_address_bech32m, Hash32};
 use scruple::p2p::{BanInfo, NodeContext, PeerInfo};
+use scruple::params::Network;
 use scruple::rpc::{HistoryInput, HistoryOutput, SpendableUtxo};
 use scruple::types::{Block, OutPoint, Output, Transaction, Utxo};
 use scruple::wallet::{TxDirection, TxHistoryEntry, WalletBalance};
@@ -86,7 +87,7 @@ pub struct ChainTxHistoryRow {
     pub wallet_inputs: Vec<HistoryInput>,
     pub wallet_outputs: Vec<HistoryOutput>,
     pub external_outputs: Vec<HistoryOutput>,
-    /// Formatted `xsl1:` / `xsl2:` addresses keyed by `out_index` for explorer links.
+    /// Formatted Bech32m addresses keyed by `out_index` for explorer links.
     pub output_addrs: HashMap<u32, String>,
     pub raw_hex: String,
 }
@@ -177,7 +178,7 @@ fn cmp_rich_candidate(
         .then_with(|| a.0.cmp(&b.0))
 }
 
-pub(crate) fn compute_utxo_analytics<I>(utxos: I) -> UtxoAnalyticsSummary
+pub(crate) fn compute_utxo_analytics<I>(utxos: I, network: Network) -> UtxoAnalyticsSummary
 where
     I: IntoIterator<Item = Utxo>,
 {
@@ -224,7 +225,7 @@ where
     let rich_list = candidates[..top_len]
         .iter()
         .map(|&((ver, hash), agg)| RichListEntry {
-            address: format_address(ver, &hash),
+            address: format_address_bech32m(network, ver, &hash),
             balance: agg.balance,
             utxo_count: agg.utxo_count,
             coinbase_utxo_count: agg.coinbase_utxo_count,
@@ -249,6 +250,7 @@ pub(crate) fn compute_block_analytics(
     newest_60_bytes: &[usize],
     target_block_time_secs: u64,
     next_target_bits: u32,
+    network: Network,
 ) -> BlockAnalyticsSummary {
     let target_secs = target_block_time_secs.max(1) as f64;
     let chart_count = raw_recent.len().min(60);
@@ -262,7 +264,7 @@ pub(crate) fn compute_block_analytics(
             .transactions
             .first()
             .and_then(|tx| tx.outputs.first())
-            .map(|o| format_address(o.addr_version, &o.addr_hash))
+            .map(|o| format_address_bech32m(network, o.addr_version, &o.addr_hash))
             .unwrap_or_else(|| "unknown".into());
         if *h > 0 {
             *dominance_counts.entry(miner_address.clone()).or_insert(0) += 1;
@@ -382,6 +384,7 @@ pub fn summarize_mempool_for_wallet(
     entries: &[MempoolEntry],
     tip_height: u64,
     owned_hashes: &HashSet<Hash32>,
+    network: Network,
 ) -> MempoolWalletSummary {
     let mut summary = MempoolWalletSummary::default();
     if owned_hashes.is_empty() {
@@ -397,6 +400,7 @@ pub fn summarize_mempool_for_wallet(
             tip_height,
             Some(entry.fee),
             owned_hashes,
+            network,
         ) {
             let is_outgoing_ours = !row.wallet_inputs.is_empty();
             row.in_mempool = true;
@@ -427,6 +431,7 @@ pub fn summarize_mempool_for_wallet(
     summary
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn classify_tx_for_wallet<F>(
     tx: &Transaction,
     mut prevout_for: F,
@@ -435,6 +440,7 @@ pub fn classify_tx_for_wallet<F>(
     tip_height: u64,
     explicit_fee: Option<u64>,
     owned_hashes: &HashSet<Hash32>,
+    network: Network,
 ) -> Option<ChainTxHistoryRow>
 where
     F: FnMut(usize, &OutPoint) -> Option<Output>,
@@ -455,7 +461,7 @@ where
         let mut external_outputs = Vec::new();
         let mut output_addrs = HashMap::new();
         for (idx, out) in tx.outputs.iter().enumerate() {
-            let formatted = format_address(out.addr_version, &out.addr_hash);
+            let formatted = format_address_bech32m(network, out.addr_version, &out.addr_hash);
             output_addrs.insert(idx as u32, formatted.clone());
             let item = HistoryOutput {
                 out_index: idx as u32,
@@ -532,7 +538,7 @@ where
     let mut output_addrs = HashMap::new();
     for (idx, out) in tx.outputs.iter().enumerate() {
         total_out = total_out.saturating_add(out.amount);
-        let formatted = format_address(out.addr_version, &out.addr_hash);
+        let formatted = format_address_bech32m(network, out.addr_version, &out.addr_hash);
         output_addrs.insert(idx as u32, formatted.clone());
         let item = HistoryOutput {
             out_index: idx as u32,
@@ -624,6 +630,7 @@ pub fn scan_block_for_wallet(
     tip_height: u64,
     prevouts: &HashMap<OutPoint, Output>,
     owned_hashes: &HashSet<Hash32>,
+    network: Network,
 ) -> Vec<ChainTxHistoryRow> {
     let mut rows = Vec::new();
     for tx in &block.transactions {
@@ -635,6 +642,7 @@ pub fn scan_block_for_wallet(
             tip_height,
             None,
             owned_hashes,
+            network,
         ) {
             rows.push(row);
         }
@@ -645,6 +653,7 @@ pub fn scan_block_for_wallet(
 pub fn merge_history_rows(
     chain_rows: &[ChainTxHistoryRow],
     local_history: &[TxHistoryEntry],
+    network: Network,
 ) -> Vec<ChainTxHistoryRow> {
     let mut seen: HashSet<String> = HashSet::with_capacity(chain_rows.len() + local_history.len());
     let local_ts_by_txid: HashMap<&str, u64> = local_history
@@ -707,7 +716,7 @@ pub fn merge_history_rows(
             timestamp: entry.timestamp,
             confirmations: 0,
             coinbase: entry.direction == TxDirection::Mined,
-            counterparty: entry.recipient_address.clone(),
+            counterparty: crate::format_display_address(network, &entry.recipient_address),
             wallet_inputs: Vec::new(),
             wallet_outputs: Vec::new(),
             external_outputs: Vec::new(),
@@ -843,6 +852,7 @@ pub fn spawn_snapshot_worker(
             let mut tip_for_snapshot: Option<Hash32> = None;
             let mut did_block_analytics = false;
             let mut target_block_time_secs = 300u64;
+            let mut chain_network = Network::Mainnet;
             let mut in_ibd = false;
             let mut fetched_blocks: Option<Vec<(u64, Block)>> = None;
             let mut fetched_utxos: Option<HashMap<OutPoint, Utxo>> = None;
@@ -863,6 +873,7 @@ pub fn spawn_snapshot_worker(
                     let mempool_len = c.mempool_len();
                     let mempool_bytes = c.mempool_bytes();
                     target_block_time_secs = c.params.target_block_time_secs;
+                    chain_network = c.params.network;
                     in_ibd = height < header_height;
 
                     next_snap.chain_busy = false;
@@ -968,7 +979,12 @@ pub fn spawn_snapshot_worker(
                             if mempool_needs_refresh {
                                 let owned_set: HashSet<Hash32> =
                                     history_state.addrs_key.iter().copied().collect();
-                                let mp = summarize_mempool_for_wallet(&entries, height, &owned_set);
+                                let mp = summarize_mempool_for_wallet(
+                                    &entries,
+                                    height,
+                                    &owned_set,
+                                    chain_network,
+                                );
                                 history_state.mempool_rows = mp.rows;
                                 history_state.unconfirmed_in_grains = mp.unconfirmed_in_grains;
                                 history_state.unconfirmed_change_grains =
@@ -1090,7 +1106,12 @@ pub fn spawn_snapshot_worker(
                                                     HashMap::new()
                                                 };
                                                 let found = scan_block_for_wallet(
-                                                    &block, h, height, &prevouts, &owned_set,
+                                                    &block,
+                                                    h,
+                                                    height,
+                                                    &prevouts,
+                                                    &owned_set,
+                                                    chain_network,
                                                 );
                                                 for row in found {
                                                     history_state.record_used_from_row(&row);
@@ -1237,6 +1258,7 @@ pub fn spawn_snapshot_worker(
                             &newest_60_bytes,
                             target_block_time_secs,
                             next_snap.target_bits,
+                            chain_network,
                         );
                         analytics.block_series = summary.block_series;
                         analytics.recent_dominance = summary.recent_dominance;
@@ -1247,7 +1269,7 @@ pub fn spawn_snapshot_worker(
                     }
                 }
                 if let Some(raw_utxos) = fetched_utxos {
-                    let summary = compute_utxo_analytics(raw_utxos.into_values());
+                    let summary = compute_utxo_analytics(raw_utxos.into_values(), chain_network);
                     analytics.total_supply_grains = summary.total_supply_grains;
                     analytics.unique_funded_addresses = summary.unique_funded_addresses;
                     analytics.single_coin_addresses = summary.single_coin_addresses;
@@ -1363,6 +1385,7 @@ mod tests {
             tip_h,
             &chain.resolve_block_prevouts(&b1),
             &alice_owned,
+            Network::Devnet,
         );
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].kind, HistoryKind::Mined);
@@ -1370,6 +1393,7 @@ mod tests {
         assert_eq!(r1[0].confirmations, tip_h - h1 + 1);
         assert!(!r1[0].wtxid_hex.is_empty());
         assert!(!r1[0].raw_hex.is_empty());
+        assert!(r1[0].counterparty.starts_with("dxsl1p"));
 
         let r2 = scan_block_for_wallet(
             &b2,
@@ -1377,6 +1401,7 @@ mod tests {
             tip_h,
             &chain.resolve_block_prevouts(&b2),
             &alice_owned,
+            Network::Devnet,
         );
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].kind, HistoryKind::Mined);
@@ -1387,6 +1412,7 @@ mod tests {
             tip_h,
             &chain.resolve_block_prevouts(&b4),
             &alice_owned,
+            Network::Devnet,
         );
         assert_eq!(r4_alice.len(), 1);
         assert_eq!(r4_alice[0].kind, HistoryKind::Sent);
@@ -1395,6 +1421,7 @@ mod tests {
         assert_eq!(r4_alice[0].txid_hex, hex::encode(tx_send.txid()));
         assert_eq!(r4_alice[0].wallet_inputs.len(), 1);
         assert_eq!(r4_alice[0].external_outputs.len(), 1);
+        assert!(r4_alice[0].counterparty.starts_with("dxsl1p"));
 
         let r4_bob = scan_block_for_wallet(
             &b4,
@@ -1402,6 +1429,7 @@ mod tests {
             tip_h,
             &chain.resolve_block_prevouts(&b4),
             &bob_owned,
+            Network::Devnet,
         );
         assert_eq!(r4_bob.len(), 2);
         assert_eq!(r4_bob[0].kind, HistoryKind::Mined);
@@ -1414,6 +1442,7 @@ mod tests {
             tip_h,
             &chain.resolve_block_prevouts(&b5),
             &alice_owned,
+            Network::Devnet,
         );
         assert_eq!(r5_alice.len(), 1);
         assert_eq!(r5_alice[0].kind, HistoryKind::SelfTransfer);
@@ -1443,10 +1472,14 @@ mod tests {
                 spent_outpoints: Vec::new(),
             },
         ];
-        let merged = merge_history_rows(&r4_alice, &local);
+        let merged = merge_history_rows(&r4_alice, &local, Network::Devnet);
         assert_eq!(merged.len(), 2);
         assert!(!merged[0].confirmed, "pending tx must appear first");
         assert_eq!(merged[0].txid_hex, "ff".repeat(32));
+        assert_eq!(
+            merged[0].counterparty,
+            format_address_bech32m(Network::Devnet, 1, &bob_0)
+        );
         assert!(merged[1].confirmed);
         assert_eq!(merged[1].txid_hex, hex::encode(tx_send.txid()));
     }
@@ -1501,7 +1534,12 @@ mod tests {
 
         let alice_owned: HashSet<Hash32> = alice.address_hashes().unwrap().into_iter().collect();
         let mp_entries = chain.mempool_entries();
-        let summary = summarize_mempool_for_wallet(&mp_entries, chain.height(), &alice_owned);
+        let summary = summarize_mempool_for_wallet(
+            &mp_entries,
+            chain.height(),
+            &alice_owned,
+            Network::Devnet,
+        );
 
         // Returning change (0.9999 XSL) + external incoming (0.5 XSL) must both be tracked!
         assert_eq!(summary.unconfirmed_change_grains, expected_change);
@@ -1554,7 +1592,7 @@ mod tests {
             confirmed: false,
             spent_outpoints: tx_alice_send.inputs.clone(),
         }];
-        let merged = merge_history_rows(&summary.rows, &local);
+        let merged = merge_history_rows(&summary.rows, &local, Network::Devnet);
         assert_eq!(merged.len(), 2);
         let merged_sent = merged
             .iter()
@@ -1622,10 +1660,10 @@ mod tests {
             });
         }
 
-        let summary_fwd = compute_utxo_analytics(forward.clone());
+        let summary_fwd = compute_utxo_analytics(forward.clone(), Network::Devnet);
         let mut reversed = forward;
         reversed.reverse();
-        let summary_rev = compute_utxo_analytics(reversed);
+        let summary_rev = compute_utxo_analytics(reversed, Network::Devnet);
 
         assert_eq!(summary_fwd.rich_list.len(), RICH_LIST_LIMIT);
         assert_eq!(summary_fwd.rich_list, summary_rev.rich_list);
@@ -1640,11 +1678,11 @@ mod tests {
         // Deterministic address order on tied Top-5 balances: [1;32]..[5;32]
         assert_eq!(
             summary_fwd.rich_list[0].address,
-            format_address(1, &[1; 32])
+            format_address_bech32m(Network::Devnet, 1, &[1; 32])
         );
         assert_eq!(
             summary_fwd.rich_list[4].address,
-            format_address(1, &[5; 32])
+            format_address_bech32m(Network::Devnet, 1, &[5; 32])
         );
         assert_eq!(summary_fwd.rich_list[0].coinbase_utxo_count, 1);
     }
@@ -1686,12 +1724,17 @@ mod tests {
             &bytes_60,
             params.target_block_time_secs,
             params.initial_target_bits,
+            Network::Devnet,
         );
         assert_eq!(full.block_series.len(), 60);
         assert!(full
             .block_series
             .iter()
             .all(|p| p.interval_secs == Some(120)));
+        assert!(full
+            .block_series
+            .iter()
+            .all(|p| p.miner_address.starts_with("dxsl1p")));
         assert_eq!(full.avg_block_interval_secs, 120.0);
 
         let raw_10 = mk_blocks(10);
@@ -1700,6 +1743,7 @@ mod tests {
             &bytes_60[..10],
             params.target_block_time_secs,
             params.initial_target_bits,
+            Network::Devnet,
         );
         assert_eq!(short.block_series.len(), 10);
         assert_eq!(short.block_series[0].interval_secs, None);

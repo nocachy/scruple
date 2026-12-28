@@ -2119,9 +2119,14 @@ pub fn spawn_vault_activity_scan(
             let mut used_hashes: HashSet<Hash32> = HashSet::new();
 
             if !vault_hashes.is_empty() {
-                let (tip, min_h, mempool) = {
+                let (tip, min_h, mempool, network) = {
                     let c = ctx.chain.lock().unwrap();
-                    (c.height(), c.pruned_below_height(), c.mempool_entries())
+                    (
+                        c.height(),
+                        c.pruned_below_height(),
+                        c.mempool_entries(),
+                        c.params.network,
+                    )
                 };
                 let now_unix = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -2139,6 +2144,7 @@ pub fn spawn_vault_activity_scan(
                         tip,
                         Some(mp.fee),
                         &vault_hashes,
+                        network,
                     ) {
                         for o in &mp.tx.outputs {
                             if vault_hashes.contains(&o.addr_hash) {
@@ -2194,6 +2200,7 @@ pub fn spawn_vault_activity_scan(
                                 tip,
                                 None,
                                 &vault_hashes,
+                                network,
                             ) {
                                 for o in &t.outputs {
                                     if vault_hashes.contains(&o.addr_hash) {
