@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
 use scruple::crypto::{parse_address, Hash32};
+#[cfg(test)]
 use scruple::p2p::NodeContext;
-use scruple::wallet::{KeyRecord, RescanSummary, Wallet, WalletFileLock};
+#[cfg(test)]
+use scruple::wallet::RescanSummary;
+use scruple::wallet::{KeyRecord, Wallet, WalletFileLock};
 
 #[derive(Debug, Clone)]
 pub struct WalletFileInfo {
@@ -286,17 +289,20 @@ pub fn delete_wallet_files(path: &Path) -> Result<(), String> {
 
 /// Outcome of a local embedded-node HD wallet rescan, including sync heights so the UI can warn
 /// when a rescan ran before Initial Block Download completed.
+#[cfg(test)]
 pub struct LocalRescanOutcome {
     pub summary: RescanSummary,
     pub synced_height: u64,
     pub header_height: u64,
 }
 
+#[cfg(test)]
 impl LocalRescanOutcome {
     pub fn is_syncing(&self) -> bool {
         self.synced_height < self.header_height
     }
 
+    #[allow(dead_code)]
     pub fn sync_suffix(&self) -> String {
         if self.is_syncing() {
             format!(
@@ -315,6 +321,7 @@ impl LocalRescanOutcome {
 /// (`SEEN_ADDRS_TABLE`) to discover all used receive & change HD keys — including coins beyond
 /// 20+ consecutive spent historical addresses — without blocking the egui UI thread if the node
 /// is busy validating blocks.
+#[cfg(test)]
 pub fn rescan_wallet_local(
     ctx: &NodeContext,
     wallet: &mut Wallet,

@@ -1,0 +1,1637 @@
+//! Non-blocking, parallel background HD wallet rescan worker for `scruple-gui`.
+//!
+//! Keeps multi-device wallets sharing the same 24-word seed (or SIP-0003 sub-seed) in sync
+//! automatically across restarts, Initial Block Download (IBD) catch-up, new blocks, reorgs,
+//! and mempool updates — without ever blocking the egui UI thread or holding `ctx.chain` while
+//! running SQIsign key derivation.
+//!
+//! Lock discipline:
+//! - NEVER acquires `active_wallet` and `ctx.chain` at the same time (zero nested locks).
+//! - Holds `active_wallet` only briefly to snapshot `(path, HdRescanSeed, existing_indices)` and
+//!   again to merge newly discovered keys and persist once at the end of a pass.
+//! - Holds `ctx.chain` only briefly per batch for fast `redb` UTXO / `SEEN_ADDRS_TABLE` lookups.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use scruple::chain::ChainState;
+use scruple::crypto::Hash32;
+use scruple::p2p::NodeContext;
+use scruple::types::{OutPoint, Utxo};
+use scruple::wallet::{HdRescanSeed, KeyRecord, MAX_WALLET_KEYS};
+
+use crate::wallet_store::ActiveWallet;
+
+/// Minimum new blocks during IBD / catch-up sync before running an incremental background HD rescan.
+pub const IBD_RESCAN_BLOCK_STRIDE: u64 = 64;
+/// Maximum interval between incremental background HD rescans while catching up during IBD.
+pub const IBD_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
+/// Minimum interval between mempool-triggered background HD checks when synced.
+pub const MEMPOOL_RESCAN_MIN_INTERVAL: Duration = Duration::from_secs(2);
+/// Retry backoff after a transient error during an automatic background rescan.
+pub const AUTO_RESCAN_ERROR_BACKOFF: Duration = Duration::from_secs(5);
+/// Idle poll cadence when no wake event is signaled.
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum concurrent worker threads used to derive a batch of SQIsign HD keys.
+const MAX_DERIVE_THREADS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RescanTrigger {
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RescanStatus {
+    /// True while a background HD discovery pass is actively running.
+    pub in_progress: bool,
+    /// Trigger of the currently active pass (when `in_progress == true`).
+    pub active_trigger: Option<RescanTrigger>,
+    /// Number of new HD keys derived so far during the active pass.
+    pub derived_so_far: usize,
+    /// Chain height observed when the last rescan completed for the active wallet.
+    pub last_completed_height: Option<u64>,
+    /// Header height observed when the last rescan completed for the active wallet.
+    pub last_completed_header_height: Option<u64>,
+    /// Number of newly discovered keys from the last completed pass.
+    pub last_derived_keys: usize,
+    /// True when the node is still syncing blocks or ahead of the last rescanned tip.
+    pub waiting_for_sync: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RescanCompletion {
+    pub trigger: RescanTrigger,
+    pub wallet_gen: u64,
+    pub derived_keys: usize,
+    pub matched_utxos: usize,
+    pub total_balance: u64,
+    pub synced_height: u64,
+    pub header_height: u64,
+    pub error: Option<String>,
+}
+
+impl RescanCompletion {
+    pub fn is_syncing(&self) -> bool {
+        self.synced_height < self.header_height
+    }
+
+    pub fn sync_suffix(&self) -> String {
+        if self.is_syncing() {
+            format!(
+                " (node syncing {}/{} — will auto-rescan again when synced)",
+                self.synced_height, self.header_height
+            )
+        } else if self.synced_height == 0 {
+            " (node at height #0 — will auto-rescan automatically as peers sync)".into()
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Handle to the dedicated background HD wallet rescan worker thread.
+pub struct RescanWorker {
+    stop: Arc<AtomicBool>,
+    wallet_gen: Arc<AtomicU64>,
+    manual_requested: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    status: Arc<Mutex<RescanStatus>>,
+    completions: Arc<Mutex<VecDeque<RescanCompletion>>>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RescanWorker {
+    pub fn spawn(
+        ctx: Arc<NodeContext>,
+        active_wallet: Arc<Mutex<Option<ActiveWallet>>>,
+        wallet_dirty: Arc<AtomicBool>,
+        force_history_rescan: Arc<AtomicBool>,
+        shared_stop: Arc<AtomicBool>,
+        gap_limit: u32,
+        initial_wallet_gen: u64,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wallet_gen = Arc::new(AtomicU64::new(initial_wallet_gen));
+        let manual_requested = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(true), Condvar::new()));
+        let status = Arc::new(Mutex::new(RescanStatus::default()));
+        let completions = Arc::new(Mutex::new(VecDeque::new()));
+        let repaint_ctx = Arc::new(Mutex::new(None));
+
+        let worker_stop = Arc::clone(&stop);
+        let worker_shared_stop = Arc::clone(&shared_stop);
+        let worker_gen = Arc::clone(&wallet_gen);
+        let worker_manual = Arc::clone(&manual_requested);
+        let worker_wake = Arc::clone(&wake);
+        let worker_status = Arc::clone(&status);
+        let worker_completions = Arc::clone(&completions);
+        let worker_repaint = Arc::clone(&repaint_ctx);
+
+        let handle = thread::spawn(move || {
+            worker_loop(
+                ctx,
+                active_wallet,
+                wallet_dirty,
+                force_history_rescan,
+                worker_stop,
+                worker_shared_stop,
+                worker_gen,
+                worker_manual,
+                worker_wake,
+                worker_status,
+                worker_completions,
+                worker_repaint,
+                gap_limit.max(1),
+            );
+        });
+
+        Self {
+            stop,
+            wallet_gen,
+            manual_requested,
+            wake,
+            status,
+            completions,
+            repaint_ctx,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn set_repaint_ctx(&self, ctx: egui::Context) {
+        *self.repaint_ctx.lock().unwrap() = Some(ctx);
+    }
+
+    pub fn current_wallet_gen(&self) -> u64 {
+        self.wallet_gen.load(Ordering::Acquire)
+    }
+
+    /// Increment wallet generation (cancelling any in-flight rescan for the previous wallet
+    /// instance or pre-rekey state), clear stale status/manual requests, and wake the worker.
+    pub fn notify_wallet_changed(&self) -> u64 {
+        let next = self
+            .wallet_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.manual_requested.store(false, Ordering::Release);
+        {
+            let mut st = self.status.lock().unwrap();
+            *st = RescanStatus::default();
+        }
+        self.signal_wake();
+        next
+    }
+
+    /// Schedule a high-priority manual rescan on the background worker.
+    pub fn request_manual(&self) {
+        self.manual_requested.store(true, Ordering::Release);
+        self.signal_wake();
+    }
+
+    pub fn status(&self) -> RescanStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn is_in_progress(&self) -> bool {
+        self.status.lock().unwrap().in_progress
+    }
+
+    pub fn drain_completions(&self) -> Vec<RescanCompletion> {
+        let mut q = self.completions.lock().unwrap();
+        q.drain(..).collect()
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.signal_wake();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    fn signal_wake(&self) {
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut pending) = lock.lock() {
+            *pending = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for RescanWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChainProbe {
+    height: u64,
+    header_height: u64,
+    tip: Hash32,
+    mempool_len: usize,
+    mempool_fp: u64,
+}
+
+struct ChainBatchResult {
+    probe: ChainProbe,
+    utxos: Vec<(OutPoint, Utxo)>,
+    seen: HashSet<Hash32>,
+}
+
+struct WalletSnapshotInput {
+    path: PathBuf,
+    is_hd: bool,
+    hd_seed: Option<HdRescanSeed>,
+    existing_by_idx: HashMap<u32, Hash32>,
+    existing_all_hashes: Vec<Hash32>,
+    existing_keys_len: usize,
+}
+
+enum PassOutcome {
+    Cancelled,
+    Completed {
+        pass_start: ChainProbe,
+        latest: ChainProbe,
+        derived_keys: usize,
+        matched_utxos: usize,
+        total_balance: u64,
+    },
+    Failed {
+        latest: Option<ChainProbe>,
+        error: String,
+    },
+}
+
+fn compute_mempool_fp(chain: &ChainState) -> (usize, u64) {
+    let entries = chain.mempool_entries();
+    let mut fp = (entries.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for e in &entries {
+        let txid = e.tx.txid();
+        let lo = u64::from_le_bytes(txid[0..8].try_into().unwrap_or([0u8; 8]));
+        let hi = u64::from_le_bytes(txid[8..16].try_into().unwrap_or([0u8; 8]));
+        fp ^= lo.rotate_left(7) ^ hi;
+    }
+    (entries.len(), fp)
+}
+
+fn read_chain_probe(chain: &ChainState) -> ChainProbe {
+    let (mempool_len, mempool_fp) = compute_mempool_fp(chain);
+    ChainProbe {
+        height: chain.height(),
+        header_height: chain.header_height(),
+        tip: chain.tip_hash(),
+        mempool_len,
+        mempool_fp,
+    }
+}
+
+fn query_chain_batch(ctx: &NodeContext, hashes: &[Hash32]) -> Result<ChainBatchResult, String> {
+    let chain = ctx
+        .chain
+        .lock()
+        .map_err(|_| "chain state lock poisoned".to_string())?;
+    let probe = read_chain_probe(&chain);
+    let utxos = if hashes.is_empty() {
+        Vec::new()
+    } else {
+        chain
+            .try_utxos_for_addresses(hashes)
+            .map_err(|e| format!("rescan UTXO query failed: {e}"))?
+    };
+    let seen = if hashes.is_empty() {
+        HashSet::new()
+    } else {
+        chain
+            .try_seen_addresses(hashes)
+            .map_err(|e| format!("rescan seen-address query failed: {e}"))?
+            .into_iter()
+            .collect()
+    };
+    Ok(ChainBatchResult { probe, utxos, seen })
+}
+
+fn request_repaint(repaint_ctx: &Mutex<Option<egui::Context>>) {
+    if let Ok(guard) = repaint_ctx.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Derive a batch of missing HD indices off-lock, parallelized across up to `MAX_DERIVE_THREADS`
+/// CPU cores, checking `cancelled()` before every key derivation so exit/wallet switches cancel
+/// promptly without waiting for the entire batch.
+fn derive_indices_parallel<F>(
+    seed: &HdRescanSeed,
+    indices: &[u32],
+    cancelled: &F,
+    derived_counter: &AtomicUsize,
+    status: &Mutex<RescanStatus>,
+    repaint_ctx: &Mutex<Option<egui::Context>>,
+) -> Option<Vec<KeyRecord>>
+where
+    F: Fn() -> bool + Sync,
+{
+    if indices.is_empty() {
+        return Some(Vec::new());
+    }
+    if cancelled() {
+        return None;
+    }
+
+    let threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(MAX_DERIVE_THREADS)
+        .min(indices.len())
+        .max(1);
+
+    if threads == 1 || indices.len() < 4 {
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            if cancelled() {
+                return None;
+            }
+            out.push(seed.derive_key_at(idx));
+            let count = derived_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Ok(mut st) = status.lock() {
+                st.derived_so_far = count;
+            }
+            request_repaint(repaint_ctx);
+        }
+        return Some(out);
+    }
+
+    let chunk_size = indices.len().div_ceil(threads);
+    let results: Mutex<Vec<KeyRecord>> = Mutex::new(Vec::with_capacity(indices.len()));
+    let aborted = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        for chunk in indices.chunks(chunk_size) {
+            let results_ref = &results;
+            let aborted_ref = &aborted;
+            scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for &idx in chunk {
+                    if aborted_ref.load(Ordering::Acquire) || cancelled() {
+                        aborted_ref.store(true, Ordering::Release);
+                        return;
+                    }
+                    local.push(seed.derive_key_at(idx));
+                    let count = derived_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Ok(mut st) = status.lock() {
+                        st.derived_so_far = count;
+                    }
+                    request_repaint(repaint_ctx);
+                }
+                if aborted_ref.load(Ordering::Acquire) || cancelled() {
+                    aborted_ref.store(true, Ordering::Release);
+                    return;
+                }
+                if let Ok(mut guard) = results_ref.lock() {
+                    guard.extend(local);
+                }
+            });
+        }
+    });
+
+    if aborted.load(Ordering::Acquire) || cancelled() {
+        return None;
+    }
+    Some(results.into_inner().unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rescan_pass(
+    ctx: &NodeContext,
+    active_wallet: &Mutex<Option<ActiveWallet>>,
+    wallet_dirty: &AtomicBool,
+    force_history_rescan: &AtomicBool,
+    wallet_gen: &AtomicU64,
+    expected_gen: u64,
+    trigger: RescanTrigger,
+    gap_limit: u32,
+    stop: &AtomicBool,
+    shared_stop: &AtomicBool,
+    status: &Mutex<RescanStatus>,
+    repaint_ctx: &Mutex<Option<egui::Context>>,
+) -> PassOutcome {
+    let cancelled = || {
+        stop.load(Ordering::Acquire)
+            || shared_stop.load(Ordering::Acquire)
+            || wallet_gen.load(Ordering::Acquire) != expected_gen
+    };
+
+    if cancelled() {
+        return PassOutcome::Cancelled;
+    }
+
+    // Phase 1: Brief `active_wallet` lock to snapshot inputs without touching `ctx.chain`.
+    let input = {
+        let guard = match active_wallet.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return PassOutcome::Failed {
+                    latest: None,
+                    error: "active wallet lock poisoned".into(),
+                }
+            }
+        };
+        if wallet_gen.load(Ordering::Acquire) != expected_gen {
+            return PassOutcome::Cancelled;
+        }
+        let Some(aw) = guard.as_ref() else {
+            return PassOutcome::Cancelled;
+        };
+        let is_hd = aw.wallet.is_hd();
+        let hd_seed = match aw.wallet.hd_rescan_seed() {
+            Ok(s) => s,
+            Err(e) => {
+                return PassOutcome::Failed {
+                    latest: None,
+                    error: format!("failed to decode wallet HD seed: {e}"),
+                }
+            }
+        };
+        let mut existing_by_idx: HashMap<u32, Hash32> = HashMap::new();
+        let mut existing_all_hashes: Vec<Hash32> = Vec::with_capacity(aw.wallet.keys.len());
+        let mut seen_init: HashSet<Hash32> = HashSet::with_capacity(aw.wallet.keys.len());
+        for k in &aw.wallet.keys {
+            let Ok(h) = k.addr_hash() else {
+                continue;
+            };
+            if let Some(idx) = k.index {
+                existing_by_idx.insert(idx, h);
+            }
+            if seen_init.insert(h) {
+                existing_all_hashes.push(h);
+            }
+        }
+        WalletSnapshotInput {
+            path: aw.path.clone(),
+            is_hd,
+            hd_seed,
+            existing_by_idx,
+            existing_all_hashes,
+            existing_keys_len: aw.wallet.keys.len(),
+        }
+    };
+
+    if cancelled() {
+        return PassOutcome::Cancelled;
+    }
+
+    // Mark active pass in shared UI status.
+    {
+        let mut st = status.lock().unwrap();
+        st.in_progress = true;
+        st.active_trigger = Some(trigger);
+        st.derived_so_far = 0;
+    }
+    request_repaint(repaint_ctx);
+
+    let outcome = run_rescan_pass_inner(
+        ctx,
+        active_wallet,
+        wallet_dirty,
+        force_history_rescan,
+        wallet_gen,
+        expected_gen,
+        trigger,
+        gap_limit,
+        &cancelled,
+        status,
+        repaint_ctx,
+        input,
+    );
+
+    if let Ok(mut st) = status.lock() {
+        st.in_progress = false;
+        st.active_trigger = None;
+        st.derived_so_far = 0;
+    }
+    request_repaint(repaint_ctx);
+
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rescan_pass_inner<F>(
+    ctx: &NodeContext,
+    active_wallet: &Mutex<Option<ActiveWallet>>,
+    wallet_dirty: &AtomicBool,
+    force_history_rescan: &AtomicBool,
+    wallet_gen: &AtomicU64,
+    expected_gen: u64,
+    trigger: RescanTrigger,
+    gap_limit: u32,
+    cancelled: &F,
+    status: &Mutex<RescanStatus>,
+    repaint_ctx: &Mutex<Option<egui::Context>>,
+    mut input: WalletSnapshotInput,
+) -> PassOutcome
+where
+    F: Fn() -> bool + Sync,
+{
+    // Phase 2: Query existing keys once under a brief `ctx.chain` lock.
+    let batch0 = match query_chain_batch(ctx, &input.existing_all_hashes) {
+        Ok(b) => b,
+        Err(error) => {
+            return PassOutcome::Failed {
+                latest: None,
+                error,
+            };
+        }
+    };
+
+    let pass_start = batch0.probe;
+    let mut latest = batch0.probe;
+    let mut all_found: HashMap<OutPoint, Utxo> = HashMap::new();
+    let mut used_hashes: HashSet<Hash32> = HashSet::new();
+    for (op, u) in batch0.utxos {
+        used_hashes.insert(u.output.addr_hash);
+        all_found.insert(op, u);
+    }
+    used_hashes.extend(batch0.seen);
+
+    let mut highest_used_even: Option<u32> = None;
+    let mut highest_used_odd: Option<u32> = None;
+    let mut pending_merge: Vec<KeyRecord> = Vec::new();
+    let mut total_derived: usize = 0;
+    let mut total_merged: usize = 0;
+    let mut needs_disk_save = false;
+    let derived_counter = AtomicUsize::new(0);
+
+    if input.is_hd {
+        if let Some(ref seed) = input.hd_seed {
+            let max_existing_even = input
+                .existing_by_idx
+                .keys()
+                .copied()
+                .filter(|i| i % 2 == 0)
+                .max();
+            let max_existing_odd = input
+                .existing_by_idx
+                .keys()
+                .copied()
+                .filter(|i| i % 2 == 1)
+                .max();
+
+            let mut cur_even: u32 = 0;
+            let mut cur_odd: u32 = 1;
+            let mut consecutive_unused_even: u32 = 0;
+            let mut consecutive_unused_odd: u32 = 0;
+
+            while let Some(&hash) = input.existing_by_idx.get(&cur_even) {
+                if used_hashes.contains(&hash) {
+                    consecutive_unused_even = 0;
+                    highest_used_even = Some(cur_even);
+                } else {
+                    consecutive_unused_even = consecutive_unused_even.saturating_add(1);
+                }
+                match cur_even.checked_add(2) {
+                    Some(n) => cur_even = n,
+                    None => {
+                        return PassOutcome::Failed {
+                            latest: Some(latest),
+                            error: "HD derivation index overflow".into(),
+                        };
+                    }
+                }
+            }
+            while let Some(&hash) = input.existing_by_idx.get(&cur_odd) {
+                if used_hashes.contains(&hash) {
+                    consecutive_unused_odd = 0;
+                    highest_used_odd = Some(cur_odd);
+                } else {
+                    consecutive_unused_odd = consecutive_unused_odd.saturating_add(1);
+                }
+                match cur_odd.checked_add(2) {
+                    Some(n) => cur_odd = n,
+                    None => {
+                        return PassOutcome::Failed {
+                            latest: Some(latest),
+                            error: "HD derivation index overflow".into(),
+                        };
+                    }
+                }
+            }
+
+            while consecutive_unused_even < gap_limit
+                || consecutive_unused_odd < gap_limit
+                || max_existing_even.is_some_and(|m| cur_even <= m)
+                || max_existing_odd.is_some_and(|m| cur_odd <= m)
+            {
+                if cancelled() {
+                    return PassOutcome::Cancelled;
+                }
+
+                let need_even = if consecutive_unused_even < gap_limit {
+                    (gap_limit - consecutive_unused_even) as usize
+                } else if let Some(m) = max_existing_even {
+                    if cur_even <= m {
+                        ((m - cur_even) / 2 + 1) as usize
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let need_odd = if consecutive_unused_odd < gap_limit {
+                    (gap_limit - consecutive_unused_odd) as usize
+                } else if let Some(m) = max_existing_odd {
+                    if cur_odd <= m {
+                        ((m - cur_odd) / 2 + 1) as usize
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+
+                let mut even_indices: Vec<u32> = Vec::with_capacity(need_even.min(1024));
+                let mut odd_indices: Vec<u32> = Vec::with_capacity(need_odd.min(1024));
+                let mut missing_indices: Vec<u32> =
+                    Vec::with_capacity((need_even + need_odd).min(2048));
+
+                for _ in 0..need_even {
+                    even_indices.push(cur_even);
+                    if !input.existing_by_idx.contains_key(&cur_even) {
+                        missing_indices.push(cur_even);
+                    }
+                    match cur_even.checked_add(2) {
+                        Some(n) => cur_even = n,
+                        None => {
+                            return PassOutcome::Failed {
+                                latest: Some(latest),
+                                error: "HD derivation index overflow".into(),
+                            };
+                        }
+                    }
+                }
+
+                for _ in 0..need_odd {
+                    odd_indices.push(cur_odd);
+                    if !input.existing_by_idx.contains_key(&cur_odd) {
+                        missing_indices.push(cur_odd);
+                    }
+                    match cur_odd.checked_add(2) {
+                        Some(n) => cur_odd = n,
+                        None => {
+                            return PassOutcome::Failed {
+                                latest: Some(latest),
+                                error: "HD derivation index overflow".into(),
+                            };
+                        }
+                    }
+                }
+
+                if input
+                    .existing_keys_len
+                    .saturating_add(total_derived)
+                    .saturating_add(missing_indices.len())
+                    > MAX_WALLET_KEYS
+                {
+                    return PassOutcome::Failed {
+                        latest: Some(latest),
+                        error: format!(
+                            "wallet key count would exceed safety limit ({MAX_WALLET_KEYS})"
+                        ),
+                    };
+                }
+
+                // Derive missing SQIsign keys in parallel with ZERO locks held.
+                let Some(derived_batch) = derive_indices_parallel(
+                    seed,
+                    &missing_indices,
+                    cancelled,
+                    &derived_counter,
+                    status,
+                    repaint_ctx,
+                ) else {
+                    return PassOutcome::Cancelled;
+                };
+
+                let mut query_hashes: Vec<Hash32> = Vec::with_capacity(derived_batch.len());
+                for rec in derived_batch {
+                    let hash = match rec.addr_hash() {
+                        Ok(h) => h,
+                        Err(e) => {
+                            return PassOutcome::Failed {
+                                latest: Some(latest),
+                                error: format!("derived key addr_hash failed: {e}"),
+                            };
+                        }
+                    };
+                    if let Some(idx) = rec.index {
+                        input.existing_by_idx.insert(idx, hash);
+                    }
+                    query_hashes.push(hash);
+                    input.existing_all_hashes.push(hash);
+                    pending_merge.push(rec);
+                    total_derived += 1;
+                }
+
+                let mut batch_found_utxos = 0usize;
+                if !query_hashes.is_empty() {
+                    if cancelled() {
+                        return PassOutcome::Cancelled;
+                    }
+                    let batch_res = match query_chain_batch(ctx, &query_hashes) {
+                        Ok(b) => b,
+                        Err(error) => {
+                            return PassOutcome::Failed {
+                                latest: Some(latest),
+                                error,
+                            };
+                        }
+                    };
+                    latest = batch_res.probe;
+                    batch_found_utxos = batch_res.utxos.len();
+                    for (op, u) in batch_res.utxos {
+                        used_hashes.insert(u.output.addr_hash);
+                        all_found.insert(op, u);
+                    }
+                    used_hashes.extend(batch_res.seen);
+                }
+
+                for idx in even_indices {
+                    if let Some(&hash) = input.existing_by_idx.get(&idx) {
+                        if used_hashes.contains(&hash) {
+                            consecutive_unused_even = 0;
+                            highest_used_even = Some(idx);
+                        } else {
+                            consecutive_unused_even = consecutive_unused_even.saturating_add(1);
+                        }
+                    }
+                }
+                for idx in odd_indices {
+                    if let Some(&hash) = input.existing_by_idx.get(&idx) {
+                        if used_hashes.contains(&hash) {
+                            consecutive_unused_odd = 0;
+                            highest_used_odd = Some(idx);
+                        } else {
+                            consecutive_unused_odd = consecutive_unused_odd.saturating_add(1);
+                        }
+                    }
+                }
+
+                // If more batches remain and we already found live coins, progressively merge
+                // keys into memory so the user sees their balance climbing live during long
+                // catch-up rescans while deferring disk encryption/write to a single save at end.
+                let will_continue = consecutive_unused_even < gap_limit
+                    || consecutive_unused_odd < gap_limit
+                    || max_existing_even.is_some_and(|m| cur_even <= m)
+                    || max_existing_odd.is_some_and(|m| cur_odd <= m);
+                if will_continue && batch_found_utxos > 0 && !pending_merge.is_empty() {
+                    let to_merge = std::mem::take(&mut pending_merge);
+                    let mut guard = match active_wallet.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return PassOutcome::Failed {
+                                latest: Some(latest),
+                                error: "active wallet lock poisoned".into(),
+                            };
+                        }
+                    };
+                    if wallet_gen.load(Ordering::Acquire) != expected_gen {
+                        return PassOutcome::Cancelled;
+                    }
+                    let Some(aw) = guard.as_mut() else {
+                        return PassOutcome::Cancelled;
+                    };
+                    if aw.path != input.path {
+                        return PassOutcome::Cancelled;
+                    }
+                    match aw.wallet.merge_discovered_hd_keys(
+                        to_merge,
+                        highest_used_even,
+                        highest_used_odd,
+                    ) {
+                        Ok(m) => {
+                            total_merged += m.merged_keys;
+                            if m.merged_keys > 0 || m.indices_advanced {
+                                needs_disk_save = true;
+                                wallet_dirty.store(true, Ordering::Release);
+                            }
+                        }
+                        Err(e) => {
+                            return PassOutcome::Failed {
+                                latest: Some(latest),
+                                error: e.to_string(),
+                            };
+                        }
+                    }
+                    drop(guard);
+                    request_repaint(repaint_ctx);
+                }
+            }
+        }
+    }
+
+    if cancelled() {
+        return PassOutcome::Cancelled;
+    }
+
+    // If the chain tip advanced mid-pass on a manual rescan, refresh UTXO summary counts at the
+    // latest tip so the completion toast matches the exact current chain state.
+    if trigger == RescanTrigger::Manual && latest.tip != pass_start.tip {
+        if let Ok(final_q) = query_chain_batch(ctx, &input.existing_all_hashes) {
+            latest = final_q.probe;
+            all_found.clear();
+            for (op, u) in final_q.utxos {
+                all_found.insert(op, u);
+            }
+        }
+    }
+
+    // Phase 3: Final atomic merge and single disk persistence under `active_wallet` lock.
+    {
+        let mut guard = match active_wallet.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return PassOutcome::Failed {
+                    latest: Some(latest),
+                    error: "active wallet lock poisoned".into(),
+                };
+            }
+        };
+        if wallet_gen.load(Ordering::Acquire) != expected_gen {
+            return PassOutcome::Cancelled;
+        }
+        let Some(aw) = guard.as_mut() else {
+            return PassOutcome::Cancelled;
+        };
+        if aw.path != input.path {
+            return PassOutcome::Cancelled;
+        }
+
+        if input.is_hd {
+            match aw.wallet.merge_discovered_hd_keys(
+                pending_merge,
+                highest_used_even,
+                highest_used_odd,
+            ) {
+                Ok(merge) => {
+                    total_merged += merge.merged_keys;
+                    if merge.merged_keys > 0 || merge.indices_advanced || needs_disk_save {
+                        if let Err(e) = aw.save_locked() {
+                            return PassOutcome::Failed {
+                                latest: Some(latest),
+                                error: format!("save wallet after rescan failed: {e}"),
+                            };
+                        }
+                    }
+                }
+                Err(e) => {
+                    return PassOutcome::Failed {
+                        latest: Some(latest),
+                        error: e.to_string(),
+                    };
+                }
+            }
+        }
+    }
+
+    if total_merged > 0 || trigger == RescanTrigger::Manual {
+        wallet_dirty.store(true, Ordering::Release);
+    }
+    if trigger == RescanTrigger::Manual {
+        force_history_rescan.store(true, Ordering::Release);
+    }
+
+    let total_balance = all_found
+        .values()
+        .fold(0u64, |acc, u| acc.saturating_add(u.output.amount));
+
+    PassOutcome::Completed {
+        pass_start,
+        latest,
+        derived_keys: total_merged,
+        matched_utxos: all_found.len(),
+        total_balance,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_loop(
+    ctx: Arc<NodeContext>,
+    active_wallet: Arc<Mutex<Option<ActiveWallet>>>,
+    wallet_dirty: Arc<AtomicBool>,
+    force_history_rescan: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    shared_stop: Arc<AtomicBool>,
+    wallet_gen: Arc<AtomicU64>,
+    manual_requested: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    status: Arc<Mutex<RescanStatus>>,
+    completions: Arc<Mutex<VecDeque<RescanCompletion>>>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    gap_limit: u32,
+) {
+    let mut tracked_wallet_gen: Option<u64> = None;
+    let mut last_scanned_tip: Option<Hash32> = None;
+    let mut last_scanned_height: u64 = 0;
+    let mut last_scanned_mempool_fp: u64 = 0;
+    let mut last_scan_at: Option<Instant> = None;
+    let mut last_error_at: Option<Instant> = None;
+    let mut blocked_since: Option<Instant> = None;
+
+    let should_stop = || stop.load(Ordering::Acquire) || shared_stop.load(Ordering::Acquire);
+
+    while !should_stop() {
+        let current_gen = wallet_gen.load(Ordering::Acquire);
+
+        // Quick check whether a wallet is open and whether it is HD.
+        let wallet_kind: Option<bool> = {
+            let guard = active_wallet.lock().unwrap();
+            guard.as_ref().map(|aw| aw.wallet.is_hd())
+        };
+
+        let Some(is_hd) = wallet_kind else {
+            tracked_wallet_gen = None;
+            last_scanned_tip = None;
+            last_scanned_height = 0;
+            last_scanned_mempool_fp = 0;
+            last_scan_at = None;
+            last_error_at = None;
+            blocked_since = None;
+            manual_requested.store(false, Ordering::Release);
+            {
+                let mut st = status.lock().unwrap();
+                if st.in_progress
+                    || st.waiting_for_sync
+                    || st.last_completed_height.is_some()
+                    || st.last_derived_keys != 0
+                {
+                    *st = RescanStatus::default();
+                }
+            }
+            wait_for_wake(&wake, &stop, &shared_stop, WORKER_POLL_INTERVAL);
+            continue;
+        };
+
+        // Reset per-wallet watermarks immediately when the wallet changed.
+        let wallet_changed = tracked_wallet_gen != Some(current_gen);
+        if wallet_changed {
+            last_scanned_tip = None;
+            last_scanned_height = 0;
+            last_scanned_mempool_fp = 0;
+            last_scan_at = None;
+            last_error_at = None;
+            blocked_since = None;
+        }
+
+        let manual_pending = manual_requested.load(Ordering::Acquire);
+
+        // Probe current chain state without blocking P2P validation unless a manual request is
+        // waiting or `try_lock` has been contended for >= 2s during continuous IBD.
+        let force_probe_lock =
+            manual_pending || blocked_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+        let probe = if force_probe_lock {
+            match ctx.chain.lock() {
+                Ok(c) => {
+                    blocked_since = None;
+                    read_chain_probe(&c)
+                }
+                Err(_) => {
+                    wait_for_wake(&wake, &stop, &shared_stop, WORKER_POLL_INTERVAL);
+                    continue;
+                }
+            }
+        } else {
+            match ctx.chain.try_lock() {
+                Ok(c) => {
+                    blocked_since = None;
+                    read_chain_probe(&c)
+                }
+                Err(TryLockError::WouldBlock) => {
+                    blocked_since.get_or_insert_with(Instant::now);
+                    wait_for_wake(&wake, &stop, &shared_stop, Duration::from_millis(100));
+                    continue;
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    wait_for_wake(&wake, &stop, &shared_stop, WORKER_POLL_INTERVAL);
+                    continue;
+                }
+            }
+        };
+
+        let is_syncing = probe.height < probe.header_height || probe.height == 0;
+        let tip_unscanned = last_scanned_tip != Some(probe.tip);
+
+        {
+            let mut st = status.lock().unwrap();
+            st.waiting_for_sync = is_hd && (is_syncing || tip_unscanned);
+        }
+
+        let trigger = if manual_requested.swap(false, Ordering::AcqRel) {
+            Some(RescanTrigger::Manual)
+        } else if !is_hd {
+            tracked_wallet_gen = Some(current_gen);
+            None
+        } else if last_error_at.is_some_and(|t| t.elapsed() < AUTO_RESCAN_ERROR_BACKOFF) {
+            None
+        } else if probe.height == 0 && probe.mempool_len == 0 {
+            // Empty genesis chain with empty mempool: nothing can match yet; wait for first block/tx.
+            tracked_wallet_gen = Some(current_gen);
+            None
+        } else if wallet_changed {
+            Some(RescanTrigger::Auto)
+        } else if !is_syncing && tip_unscanned {
+            // Covers BOTH IBD completion (`syncing -> synced`) and every new block / reorg.
+            Some(RescanTrigger::Auto)
+        } else if is_syncing
+            && tip_unscanned
+            && (probe.height.saturating_sub(last_scanned_height) >= IBD_RESCAN_BLOCK_STRIDE
+                || last_scan_at.is_none_or(|t| t.elapsed() >= IBD_RESCAN_INTERVAL))
+        {
+            // Periodic incremental catch-up rescan while syncing many missed blocks.
+            Some(RescanTrigger::Auto)
+        } else if !is_syncing
+            && last_scanned_mempool_fp != probe.mempool_fp
+            && last_scan_at.is_none_or(|t| t.elapsed() >= MEMPOOL_RESCAN_MIN_INTERVAL)
+        {
+            // Unconfirmed mempool activity (e.g., another PC just sent a tx creating change).
+            Some(RescanTrigger::Auto)
+        } else {
+            None
+        };
+
+        let Some(trigger) = trigger else {
+            wait_for_wake(&wake, &stop, &shared_stop, WORKER_POLL_INTERVAL);
+            continue;
+        };
+
+        match run_rescan_pass(
+            &ctx,
+            &active_wallet,
+            &wallet_dirty,
+            &force_history_rescan,
+            &wallet_gen,
+            current_gen,
+            trigger,
+            gap_limit,
+            &stop,
+            &shared_stop,
+            &status,
+            &repaint_ctx,
+        ) {
+            PassOutcome::Cancelled => {
+                // Loop immediately so any newly opened wallet or stop signal is handled promptly.
+                continue;
+            }
+            PassOutcome::Completed {
+                pass_start,
+                latest,
+                derived_keys,
+                matched_utxos,
+                total_balance,
+            } => {
+                tracked_wallet_gen = Some(current_gen);
+                // Stamp watermarks to `pass_start` (captured before the first batch query) so if
+                // a new block or mempool tx arrived mid-pass, the next loop tick immediately runs
+                // a fast verification pass against the newer tip.
+                last_scanned_tip = Some(pass_start.tip);
+                last_scanned_height = pass_start.height;
+                last_scanned_mempool_fp = pass_start.mempool_fp;
+                last_scan_at = Some(Instant::now());
+                last_error_at = None;
+
+                let still_syncing = latest.height < latest.header_height
+                    || latest.height == 0
+                    || latest.tip != pass_start.tip;
+                {
+                    let mut st = status.lock().unwrap();
+                    st.last_completed_height = Some(latest.height);
+                    st.last_completed_header_height = Some(latest.header_height);
+                    st.last_derived_keys = derived_keys;
+                    st.waiting_for_sync = is_hd && still_syncing;
+                }
+
+                if trigger == RescanTrigger::Manual || derived_keys > 0 {
+                    let mut q = completions.lock().unwrap();
+                    q.push_back(RescanCompletion {
+                        trigger,
+                        wallet_gen: current_gen,
+                        derived_keys,
+                        matched_utxos,
+                        total_balance,
+                        synced_height: latest.height,
+                        header_height: latest.header_height,
+                        error: None,
+                    });
+                }
+                request_repaint(&repaint_ctx);
+
+                // If the tip already moved while we were scanning, loop immediately without sleep.
+                if latest.tip != pass_start.tip {
+                    continue;
+                }
+            }
+            PassOutcome::Failed { latest, error } => {
+                last_error_at = Some(Instant::now());
+                if trigger == RescanTrigger::Manual {
+                    let mut q = completions.lock().unwrap();
+                    q.push_back(RescanCompletion {
+                        trigger,
+                        wallet_gen: current_gen,
+                        derived_keys: 0,
+                        matched_utxos: 0,
+                        total_balance: 0,
+                        synced_height: latest.map(|p| p.height).unwrap_or(0),
+                        header_height: latest.map(|p| p.header_height).unwrap_or(0),
+                        error: Some(error),
+                    });
+                    request_repaint(&repaint_ctx);
+                } else {
+                    eprintln!("[rescan] background HD rescan error: {error}");
+                }
+            }
+        }
+    }
+}
+
+fn wait_for_wake(
+    wake: &(Mutex<bool>, Condvar),
+    stop: &AtomicBool,
+    shared_stop: &AtomicBool,
+    timeout: Duration,
+) {
+    if stop.load(Ordering::Acquire) || shared_stop.load(Ordering::Acquire) {
+        return;
+    }
+    let (lock, cvar) = wake;
+    if let Ok(mut pending) = lock.lock() {
+        if *pending {
+            *pending = false;
+            return;
+        }
+        let (mut guard, _) = cvar
+            .wait_timeout(pending, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use zeroize::Zeroizing;
+
+    use scruple::chain::ChainState;
+    use scruple::p2p::NodeContextConfig;
+    use scruple::params::{Network, NetworkParams, BLOCK_REWARD};
+    use scruple::pow::RandomXEngine;
+    use scruple::wallet::{Wallet, WalletFileLock};
+
+    fn test_ctx(chain: ChainState) -> Arc<NodeContext> {
+        NodeContext::new_with_config(
+            chain,
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: Vec::new(),
+                external_addr: None,
+                dns_seeds: Vec::new(),
+                peers_file: None,
+                max_inbound: None,
+                no_announce: false,
+                seed_mode: false,
+            },
+        )
+    }
+
+    fn wait_until<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        pred()
+    }
+
+    #[test]
+    fn background_rescan_auto_discovers_multi_pc_blocks_and_change_on_restart_and_new_blocks() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        // PC 1 (always-on) creates seed, mines to indices 0, 2, 4, 6, 8, and spends UTXOs to
+        // generate change on odd indices 1 and 3.
+        let (mut pc1, phrase) = Wallet::create_new();
+        let (external, _) = Wallet::create_new();
+        let ext_hash = external.keys[0].addr_hash().unwrap();
+
+        let h0 = pc1.keys[0].addr_hash().unwrap();
+        let h2 = pc1.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let h4 = pc1.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let h6 = pc1.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let h8 = pc1.try_next_receive_address().unwrap().addr_hash().unwrap();
+
+        chain.mine_one_block(h0, &mut pow).unwrap();
+        chain.mine_one_block(h2, &mut pow).unwrap();
+        chain.mine_one_block(h4, &mut pow).unwrap();
+
+        // Spend block 1 (index 0) -> creates change on odd index 1.
+        let utxos_h0 = chain.utxos_for_addresses(&[h0]);
+        let tx1 = pc1
+            .build_and_sign_tx(&utxos_h0, ext_hash, 40_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(tx1).unwrap();
+        chain.mine_one_block(h6, &mut pow).unwrap();
+
+        // Spend block 2 (index 2) -> creates change on odd index 3.
+        let utxos_h2 = chain.utxos_for_addresses(&[h2]);
+        let tx2 = pc1
+            .build_and_sign_tx(&utxos_h2, ext_hash, 30_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(tx2).unwrap();
+        chain.mine_one_block(h8, &mut pow).unwrap();
+
+        // PC 3 (was off since height 1) only has index 0 in its encrypted wallet file on disk!
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_multi_pc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wallet_path = tmp.join("pc3.json");
+        let pass = Zeroizing::new("pc3-secret-pass".to_string());
+        let pc3_initial = Wallet::from_mnemonic(&phrase, 1).unwrap();
+        assert_eq!(pc3_initial.keys.len(), 1);
+        pc3_initial
+            .save_with_passphrase(&wallet_path, Some(pass.as_str()))
+            .unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "pc3".into(),
+            path: wallet_path.clone(),
+            encrypted: true,
+            passphrase: Some(pass.clone()),
+            wallet: pc3_initial,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Start RescanWorker with gap_limit = 3 (fast in debug) and wallet_gen = 1 (simulating startup).
+        let mut worker = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            3,
+            1,
+        );
+
+        // 1) Startup auto-rescan MUST discover indices 2, 4, 6, 8 AND change indices 1, 3 automatically!
+        assert!(
+            wait_until(Duration::from_secs(30), || {
+                let st = worker.status();
+                st.last_completed_height == Some(5) && !st.in_progress
+            }),
+            "startup auto-rescan did not finish in time: {:?}",
+            worker.status()
+        );
+
+        let completions = worker.drain_completions();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].trigger, RescanTrigger::Auto);
+        assert!(completions[0].derived_keys >= 6);
+        assert_eq!(completions[0].matched_utxos, 5); // h4, h6, h8 + change1 + change3
+        assert!(wallet_dirty.load(Ordering::Acquire));
+
+        // PC 1 mined blocks 4 & 5 itself, so the 100k fee from tx1 & tx2 returned to PC 1's coinbase.
+        let expected_balance_5 = BLOCK_REWARD * 5 - 40_000_000 - 30_000_000;
+        assert_eq!(completions[0].total_balance, expected_balance_5);
+
+        // Verify encrypted wallet on disk persisted all newly discovered keys cleanly.
+        let reloaded = Wallet::load(&wallet_path, Some(pass.as_str())).unwrap();
+        let reloaded_hashes = reloaded.address_hashes().unwrap();
+        let live_on_disk = ctx
+            .chain
+            .lock()
+            .unwrap()
+            .utxos_for_addresses(&reloaded_hashes);
+        let disk_total: u64 = live_on_disk.iter().map(|(_, u)| u.output.amount).sum();
+        assert_eq!(disk_total, expected_balance_5);
+
+        // 2) Now PC 1 mines 4 MORE blocks beyond PC 3's existing lookahead window (indices 10, 12, 14, 16)
+        //    while PC 3 is running — background worker MUST detect the new tip and auto-discover all 4!
+        let h10 = pc1.derive_key_at(10).unwrap().addr_hash().unwrap();
+        let h12 = pc1.derive_key_at(12).unwrap().addr_hash().unwrap();
+        let h14 = pc1.derive_key_at(14).unwrap().addr_hash().unwrap();
+        let h16 = pc1.derive_key_at(16).unwrap().addr_hash().unwrap();
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.mine_one_block(h10, &mut pow).unwrap();
+            c.mine_one_block(h12, &mut pow).unwrap();
+            c.mine_one_block(h14, &mut pow).unwrap();
+            c.mine_one_block(h16, &mut pow).unwrap();
+        }
+
+        assert!(
+            wait_until(Duration::from_secs(30), || {
+                let st = worker.status();
+                st.last_completed_height == Some(9) && !st.in_progress
+            }),
+            "new-block auto-rescan did not catch up to height 9: {:?}",
+            worker.status()
+        );
+
+        let all_hashes_after = active_wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .wallet
+            .address_hashes()
+            .unwrap();
+        assert!(all_hashes_after.contains(&h16));
+        let final_utxos = ctx
+            .chain
+            .lock()
+            .unwrap()
+            .utxos_for_addresses(&all_hashes_after);
+        let final_total: u64 = final_utxos.iter().map(|(_, u)| u.output.amount).sum();
+        assert_eq!(final_total, expected_balance_5 + BLOCK_REWARD * 4);
+
+        // 3) Manual rescan forces history rescan + emits explicit Manual completion event.
+        force_history.store(false, Ordering::Release);
+        worker.drain_completions();
+        worker.request_manual();
+        assert!(
+            wait_until(Duration::from_secs(15), || {
+                !worker.is_in_progress() && force_history.load(Ordering::Acquire)
+            }),
+            "manual rescan did not complete"
+        );
+        let manual_events = worker.drain_completions();
+        assert!(manual_events
+            .iter()
+            .any(|e| e.trigger == RescanTrigger::Manual
+                && e.error.is_none()
+                && e.total_balance == final_total));
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn background_rescan_waits_at_height_zero_then_auto_triggers_on_first_block() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (pc1, phrase) = Wallet::create_new();
+        let h2 = pc1.derive_key_at(2).unwrap().addr_hash().unwrap();
+        let h4 = pc1.derive_key_at(4).unwrap().addr_hash().unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_height0_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wallet_path = tmp.join("fresh.json");
+        let w = Wallet::from_mnemonic(&phrase, 1).unwrap();
+        w.save(&wallet_path).unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "fresh".into(),
+            path: wallet_path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet: w,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut worker = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            2,
+            1,
+        );
+
+        // At height 0 with empty mempool, worker waits for sync without deriving keys.
+        assert!(wait_until(Duration::from_secs(3), || {
+            worker.status().waiting_for_sync
+        }));
+        assert_eq!(
+            active_wallet
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .wallet
+                .keys
+                .len(),
+            1
+        );
+
+        // Once blocks sync (height > 0), worker automatically discovers h2 and h4!
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.mine_one_block(h2, &mut pow).unwrap();
+            c.mine_one_block(h4, &mut pow).unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(2) && !st.in_progress && !st.waiting_for_sync
+            }),
+            "auto-rescan after height 0 -> 2 did not finish: {:?}",
+            worker.status()
+        );
+        let hashes = active_wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .wallet
+            .address_hashes()
+            .unwrap();
+        assert!(hashes.contains(&h2));
+        assert!(hashes.contains(&h4));
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn background_rescan_discovers_beyond_spent_gap_and_mempool_tx() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        // PC 1 creates 4 consecutive receive addresses (0, 2, 4, 6), mines to them, then spends
+        // ALL 4 to an external address so none hold live UTXOs anymore (gap_limit = 2 would stop
+        // early without SEEN_ADDRS_TABLE!), then mines to index 8 AND sends a mempool tx to index 10.
+        let (mut pc1, phrase) = Wallet::create_new();
+        let (mut ext, _) = Wallet::create_new();
+        let ext_hash = ext.keys[0].addr_hash().unwrap();
+
+        let mut mined_hashes = Vec::new();
+        mined_hashes.push(pc1.keys[0].addr_hash().unwrap());
+        for _ in 0..3 {
+            mined_hashes.push(pc1.try_next_receive_address().unwrap().addr_hash().unwrap());
+        }
+        for &h in &mined_hashes {
+            chain.mine_one_block(h, &mut pow).unwrap();
+        }
+        // Mine 2 maturity blocks to external so all 4 PC 1 coinbases are spendable.
+        chain.mine_one_block(ext_hash, &mut pow).unwrap();
+        chain.mine_one_block(ext_hash, &mut pow).unwrap();
+
+        let to_spend = chain.utxos_for_addresses(&mined_hashes);
+        assert_eq!(to_spend.len(), 4);
+        let sweep_tx = pc1
+            .build_and_sign_tx_coin_control(
+                &to_spend,
+                scruple::params::ADDR_VERSION_SQISIGN_L1,
+                ext_hash,
+                None, // sweep all (no change)
+                1,
+                None,
+                |_| false,
+            )
+            .unwrap()
+            .0;
+        chain.add_to_mempool(sweep_tx).unwrap();
+        let h8 = pc1.derive_key_at(8).unwrap().addr_hash().unwrap();
+        chain.mine_one_block(h8, &mut pow).unwrap();
+
+        // PC 3 boots with only key 0 and gap_limit = 2 (< 4 spent addresses!).
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_spent_gap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wallet_path = tmp.join("pc3_gap.json");
+        let pc3_w = Wallet::from_mnemonic(&phrase, 1).unwrap();
+        pc3_w.save(&wallet_path).unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "pc3_gap".into(),
+            path: wallet_path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet: pc3_w,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut worker = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            2,
+            1,
+        );
+
+        // Background rescan MUST bridge the 4 spent addresses via SEEN_ADDRS_TABLE and discover h8!
+        assert!(
+            wait_until(Duration::from_secs(30), || {
+                let st = worker.status();
+                st.last_completed_height == Some(7) && !st.in_progress
+            }),
+            "rescan past spent gap failed: {:?}",
+            worker.status()
+        );
+        let hashes = active_wallet
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .wallet
+            .address_hashes()
+            .unwrap();
+        assert!(
+            hashes.contains(&h8),
+            "must discover index 8 beyond 4 consecutive spent addresses"
+        );
+
+        // Now mine 2 maturity blocks to external, then send an UNCONFIRMED mempool tx to index 12
+        // (at the edge of lookahead) -> mempool-triggered rescan MUST discover index 12 & top up!
+        let h12 = pc1.derive_key_at(12).unwrap().addr_hash().unwrap();
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.mine_one_block(ext_hash, &mut pow).unwrap();
+            c.mine_one_block(ext_hash, &mut pow).unwrap();
+        }
+        assert!(wait_until(Duration::from_secs(15), || {
+            let st = worker.status();
+            st.last_completed_height == Some(9) && !st.in_progress
+        }));
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            let ext_utxos = c.utxos_for_addresses(&[ext_hash]);
+            let mature: Vec<_> = ext_utxos
+                .into_iter()
+                .filter(|(op, _)| op.height <= 6)
+                .take(1)
+                .collect();
+            let mp_tx = ext
+                .build_and_sign_tx(&mature, h12, 25_000_000, 100_000)
+                .unwrap();
+            c.add_to_mempool(mp_tx).unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(15), || {
+                let guard = active_wallet.lock().unwrap();
+                let w = &guard.as_ref().unwrap().wallet;
+                // Because index 12 is seen in mempool, gap_limit = 2 must top up to index 16!
+                w.keys.iter().any(|k| k.index == Some(16))
+            }),
+            "mempool tx to index 12 must trigger lookahead top-up to index 16"
+        );
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

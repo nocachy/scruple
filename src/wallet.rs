@@ -835,6 +835,46 @@ pub struct RescanSummary {
     pub highest_used_index: Option<u32>,
 }
 
+/// Zeroized, opaque HD seed handle for off-lock deterministic SQIsign key derivation
+/// during background wallet rescans.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct HdRescanSeed {
+    master_seed: [u8; 64],
+}
+
+impl std::fmt::Debug for HdRescanSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HdRescanSeed")
+            .field("master_seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl HdRescanSeed {
+    /// Deterministically derive the SQIsign Level 1 [`KeyRecord`] at HD `index`.
+    pub fn derive_key_at(&self, index: u32) -> KeyRecord {
+        let child_seed = Zeroizing::new(derive_child_seed(&self.master_seed, index));
+        let (pk, sk) = generate_keypair_from_seed(*child_seed);
+        let hash = address_hash_from_pubkey(&pk);
+        KeyRecord {
+            index: Some(index),
+            address: format_address(ADDR_VERSION_SQISIGN_L1, &hash),
+            addr_hash_hex: hex::encode(hash),
+            pubkey_hex: hex::encode(pk),
+            secret_key_hex: hex::encode(&*sk),
+        }
+    }
+}
+
+/// Summary of an off-lock HD discovery merge into a live [`Wallet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HdDiscoveryMerge {
+    /// Number of newly derived HD keys inserted into `wallet.keys`.
+    pub merged_keys: usize,
+    /// True if `next_receive_index` or `next_change_index` advanced.
+    pub indices_advanced: bool,
+}
+
 /// Breakdown of wallet balances across mature, immature, and pending-spent UTXOs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WalletBalance {
@@ -1623,22 +1663,119 @@ impl Wallet {
         hashes
     }
 
+    /// Return a zeroized opaque [`HdRescanSeed`] handle for deriving HD keys off-lock in a
+    /// background rescan worker, or `Ok(None)` for legacy non-HD wallets.
+    pub fn hd_rescan_seed(&self) -> Result<Option<HdRescanSeed>, WalletError> {
+        Ok(self
+            .decode_master_seed()?
+            .map(|seed| HdRescanSeed { master_seed: *seed }))
+    }
+
     /// Deterministically derive the SQIsign keypair at HD `index` without mutating the wallet.
     pub fn derive_key_at(&self, index: u32) -> Result<KeyRecord, WalletError> {
         let seed = self
-            .decode_master_seed()?
+            .hd_rescan_seed()?
             .ok_or_else(|| WalletError::Msg("wallet has no HD master seed".into()))?;
-        let child_seed = Zeroizing::new(derive_child_seed(&seed, index));
-        let (pk, sk) = generate_keypair_from_seed(*child_seed);
-        let hash = address_hash_from_pubkey(&pk);
-        let rec = KeyRecord {
-            index: Some(index),
-            address: format_address(ADDR_VERSION_SQISIGN_L1, &hash),
-            addr_hash_hex: hex::encode(hash),
-            pubkey_hex: hex::encode(pk),
-            secret_key_hex: hex::encode(&*sk),
+        Ok(seed.derive_key_at(index))
+    }
+
+    /// Atomically merge HD keys discovered off-lock (e.g., by a background rescan worker) into
+    /// `self`, preserving all existing keys, labels, frozen coins, pending spends, and history.
+    ///
+    /// - Deduplicates against existing `self.keys` indices and within `new_keys`.
+    /// - Enforces [`MAX_WALLET_KEYS`] before mutating `self`.
+    /// - Advances `next_receive_index` and `next_change_index` strictly monotonically (never
+    ///   moving backward below their current values).
+    pub fn merge_discovered_hd_keys(
+        &mut self,
+        new_keys: Vec<KeyRecord>,
+        highest_used_even: Option<u32>,
+        highest_used_odd: Option<u32>,
+    ) -> Result<HdDiscoveryMerge, WalletError> {
+        if !self.is_hd() {
+            return Err(WalletError::Msg("wallet has no HD master seed".into()));
+        }
+        let min_receive = if self.next_receive_index.is_multiple_of(2) {
+            self.next_receive_index
+        } else {
+            self.next_receive_index
+                .checked_add(1)
+                .ok_or_else(|| WalletError::Msg("HD derivation index overflow".into()))?
         };
-        Ok(rec)
+        let min_change = if self.next_change_index == 0 {
+            1
+        } else if self.next_change_index % 2 == 1 {
+            self.next_change_index
+        } else {
+            self.next_change_index
+                .checked_add(1)
+                .ok_or_else(|| WalletError::Msg("HD derivation index overflow".into()))?
+        };
+
+        let mut existing_indices: HashSet<u32> = self.keys.iter().filter_map(|k| k.index).collect();
+        let mut to_add: Vec<KeyRecord> = Vec::new();
+        for rec in new_keys {
+            let idx = rec.index.ok_or_else(|| {
+                WalletError::Msg("cannot merge non-HD key into HD discovery".into())
+            })?;
+            if existing_indices.insert(idx) {
+                to_add.push(rec);
+            }
+        }
+
+        if self.keys.len().saturating_add(to_add.len()) > MAX_WALLET_KEYS {
+            return Err(WalletError::Msg(format!(
+                "wallet key count {} exceeds safety limit {MAX_WALLET_KEYS}",
+                self.keys.len().saturating_add(to_add.len())
+            )));
+        }
+
+        let computed_receive = match highest_used_even {
+            Some(h) => {
+                if !h.is_multiple_of(2) {
+                    return Err(WalletError::Msg("highest_used_even must be even".into()));
+                }
+                h.checked_add(2)
+                    .ok_or_else(|| WalletError::Msg("HD derivation index overflow".into()))?
+            }
+            None => {
+                if existing_indices.contains(&0) {
+                    2
+                } else {
+                    0
+                }
+            }
+        };
+        let computed_change = match highest_used_odd {
+            Some(h) => {
+                if h % 2 != 1 {
+                    return Err(WalletError::Msg("highest_used_odd must be odd".into()));
+                }
+                h.checked_add(2)
+                    .ok_or_else(|| WalletError::Msg("HD derivation index overflow".into()))?
+            }
+            None => 1,
+        };
+
+        let next_receive = computed_receive.max(min_receive);
+        let next_change = computed_change.max(min_change);
+
+        let merged_keys = to_add.len();
+        if merged_keys > 0 {
+            self.keys.extend(to_add);
+            self.keys.sort_by_key(|k| (k.index.is_none(), k.index));
+        }
+
+        let indices_advanced =
+            next_receive != self.next_receive_index || next_change != self.next_change_index;
+        self.next_receive_index = next_receive;
+        self.next_change_index = next_change;
+        self.sync_next_index();
+
+        Ok(HdDiscoveryMerge {
+            merged_keys,
+            indices_advanced,
+        })
     }
 
     fn derive_or_get_hd_key(&mut self, index: u32) -> Result<KeyRecord, WalletError> {
@@ -10692,5 +10829,59 @@ mod tests {
         assert!(Wallet::from_sub_seed("not-a-subseed", 1).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hd_rescan_seed_and_merge_discovered_hd_keys_preserve_wallet_state() {
+        let (mut wallet, _phrase) = Wallet::create_new();
+        let addr0 = wallet.keys[0].address.clone();
+        wallet.set_label(addr0.clone(), "Primary");
+
+        let seed = wallet
+            .hd_rescan_seed()
+            .unwrap()
+            .expect("HD wallet must expose HdRescanSeed");
+        assert!(format!("{seed:?}").contains("[REDACTED]"));
+
+        // Derive keys out-of-order plus a duplicate of already-present index 0.
+        let k0_dup = seed.derive_key_at(0);
+        let k4 = seed.derive_key_at(4);
+        let k1 = seed.derive_key_at(1);
+        let k2 = seed.derive_key_at(2);
+        let k3 = seed.derive_key_at(3);
+        assert_eq!(k0_dup.address, addr0);
+
+        let merge = wallet
+            .merge_discovered_hd_keys(
+                vec![k0_dup, k4.clone(), k1.clone(), k2.clone(), k3.clone()],
+                Some(4),
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(merge.merged_keys, 4);
+        assert!(merge.indices_advanced);
+        assert_eq!(wallet.next_receive_index, 6);
+        assert_eq!(wallet.next_change_index, 3);
+        assert_eq!(wallet.get_label(&addr0), Some("Primary"));
+
+        let indices: Vec<Option<u32>> = wallet.keys.iter().map(|k| k.index).collect();
+        assert_eq!(indices, vec![Some(0), Some(1), Some(2), Some(3), Some(4)]);
+
+        // Re-merging with lower highest_used indices is strictly monotonic and idempotent.
+        let merge2 = wallet
+            .merge_discovered_hd_keys(vec![k2, k3], Some(0), None)
+            .unwrap();
+        assert_eq!(merge2.merged_keys, 0);
+        assert!(!merge2.indices_advanced);
+        assert_eq!(wallet.next_receive_index, 6);
+        assert_eq!(wallet.next_change_index, 3);
+
+        // Invalid parity is rejected without mutating wallet.
+        assert!(wallet
+            .merge_discovered_hd_keys(vec![], Some(3), None)
+            .is_err());
+        assert!(wallet
+            .merge_discovered_hd_keys(vec![], None, Some(2))
+            .is_err());
     }
 }

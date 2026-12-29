@@ -18,6 +18,7 @@ mod pool_directory;
 mod pool_view;
 mod power;
 mod qr_uri;
+mod rescan;
 mod snapshot;
 mod theme;
 mod ui_kit;
@@ -70,6 +71,7 @@ use pool_directory::{
 };
 use pool_view::PoolSubTab;
 use power::ActivityGuard;
+use rescan::{RescanTrigger, RescanWorker};
 use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
 use theme::{Palette, ThemeMode};
 use visualizer::{spawn_pool_visualizer_poller, PoolPollerShared, VisualizerView};
@@ -648,6 +650,7 @@ pub(crate) struct ScrupleApp {
     pub(crate) pool_account_opt_in_url: Option<String>,
     pub(crate) snapshot_stop: Arc<AtomicBool>,
     pub(crate) snapshot_handle: Option<JoinHandle<()>>,
+    pub(crate) rescan: RescanWorker,
     /// Keeps macOS App Nap from throttling the embedded P2P/RPC node when backgrounded.
     _node_activity_guard: ActivityGuard,
 
@@ -657,7 +660,7 @@ pub(crate) struct ScrupleApp {
     pub(crate) wallets: Vec<WalletFileInfo>,
     pub(crate) active_wallet: Arc<Mutex<Option<ActiveWallet>>>,
     pub(crate) view: WalletViewState,
-    pub(crate) last_reconciled_height: u64,
+    pub(crate) last_reconciled_tip: Option<(u64, String)>,
 
     // Embedded RandomX solo & pool miner
     pub(crate) miner: Arc<MinerControl>,
@@ -748,12 +751,14 @@ impl ScrupleApp {
             }
         };
         let wallets = wallet_store::list_wallets(&wallets_dir, explicit_wallet_path.as_deref());
+        let initial_wallet_gen = u64::from(initial_wallet.is_some());
         let active_wallet = Arc::new(Mutex::new(initial_wallet));
         let snapshot = Arc::new(Mutex::new(UiSnapshot {
             effective_listen_addr: ctx.effective_listen_addr(),
             ..UiSnapshot::default()
         }));
         let wallet_dirty = Arc::new(AtomicBool::new(true));
+        let force_history_rescan = Arc::new(AtomicBool::new(false));
         let block_analytics_active = Arc::new(AtomicBool::new(matches!(
             initial_tab,
             Tab::Visualizer | Tab::SoloMiner | Tab::Pool
@@ -765,9 +770,19 @@ impl ScrupleApp {
             Arc::clone(&active_wallet),
             Arc::clone(&snapshot),
             Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history_rescan),
             Arc::clone(&block_analytics_active),
             Arc::clone(&utxo_analytics_active),
             Arc::clone(&snapshot_stop),
+        );
+        let rescan = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history_rescan),
+            Arc::clone(&snapshot_stop),
+            DEFAULT_GAP_LIMIT,
+            initial_wallet_gen,
         );
         let max_threads = thread::available_parallelism()
             .map(|n| n.get())
@@ -857,13 +872,14 @@ impl ScrupleApp {
             pool_account_opt_in_url: None,
             snapshot_stop,
             snapshot_handle: Some(snapshot_handle),
+            rescan,
             _node_activity_guard: ActivityGuard::begin_node(),
             wallets_dir,
             explicit_wallet_path,
             wallets,
             active_wallet,
             view: WalletViewState::default(),
-            last_reconciled_height: u64::MAX,
+            last_reconciled_tip: None,
             miner: Arc::new(MinerControl::new()),
             miner_handle: None,
             single_handle: None,
@@ -1077,6 +1093,9 @@ impl ScrupleApp {
 
     pub(crate) fn set_active_wallet(&mut self, aw: ActiveWallet) {
         self.stop_and_join_miners();
+        // Bump generation first so any in-flight background rescan for the previous wallet
+        // cancels cleanly before we lock and replace `active_wallet`.
+        self.rescan.notify_wallet_changed();
         {
             let mut guard = self.active_wallet.lock().unwrap();
             if let Some(mut prev) = guard.take() {
@@ -1088,10 +1107,12 @@ impl ScrupleApp {
         self.multisig.reset_wizard_and_secrets();
         self.view = WalletViewState::default();
         self.pool_account_opt_in_url = None;
-        self.last_reconciled_height = u64::MAX;
+        self.last_reconciled_tip = None;
         self.reopen_ecash_for_active_wallet(None);
         self.sync_pool_visualizer_target();
         self.mark_wallet_dirty();
+        // Wake the background rescan worker now that the new wallet is installed.
+        self.rescan.notify_wallet_changed();
     }
 
     pub(crate) fn open_wallet_file(
@@ -1131,6 +1152,7 @@ impl ScrupleApp {
 
     pub(crate) fn close_active_wallet(&mut self, lock_message: bool) {
         self.stop_and_join_miners();
+        self.rescan.notify_wallet_changed();
         let closed_name = {
             let mut guard = self.active_wallet.lock().unwrap();
             if let Some(mut aw) = guard.take() {
@@ -1145,7 +1167,7 @@ impl ScrupleApp {
         self.ecash.close_and_zeroize();
         self.view = WalletViewState::default();
         self.pool_account_opt_in_url = None;
-        self.last_reconciled_height = u64::MAX;
+        self.last_reconciled_tip = None;
         self.sync_pool_visualizer_target();
         self.mark_wallet_dirty();
         if let Some(name) = closed_name {
@@ -1193,6 +1215,7 @@ impl ScrupleApp {
         &mut self,
         snap_height: u64,
         snap_header_height: u64,
+        snap_tip_hash: &str,
         snap_wallet_path: &Option<PathBuf>,
         owned: &Option<(u64, HashSet<OutPoint>)>,
         snap_utxos: &[scruple::rpc::SpendableUtxo],
@@ -1200,7 +1223,12 @@ impl ScrupleApp {
         let Some((owned_height, live_outpoints)) = owned else {
             return;
         };
-        if *owned_height != snap_height || self.last_reconciled_height == snap_height {
+        if *owned_height != snap_height
+            || self
+                .last_reconciled_tip
+                .as_ref()
+                .is_some_and(|(h, t)| *h == snap_height && t == snap_tip_hash)
+        {
             return;
         }
         let changed = {
@@ -1254,35 +1282,60 @@ impl ScrupleApp {
                 false
             }
         };
-        self.last_reconciled_height = snap_height;
+        self.last_reconciled_tip = Some((snap_height, snap_tip_hash.to_owned()));
         if changed {
             self.mark_wallet_dirty();
         }
     }
 
     pub(crate) fn rescan_active_wallet(&mut self) {
-        let res = {
-            let mut guard = self.active_wallet.lock().unwrap();
-            let Some(aw) = guard.as_mut() else {
-                return;
-            };
-            match wallet_store::rescan_wallet_local(&self.ctx, &mut aw.wallet, DEFAULT_GAP_LIMIT) {
-                Ok(outcome) => aw.save_locked().map(|()| outcome),
-                Err(e) => Err(e),
+        if !self.is_wallet_open() {
+            self.set_err("Open or unlock a wallet first.");
+            return;
+        }
+        let already_running = self.rescan.is_in_progress();
+        self.rescan.request_manual();
+        if already_running {
+            self.set_ok("Rescan in progress — will re-check at latest block.");
+        } else {
+            self.set_ok("Rescanning wallet addresses and blocks in the background…");
+        }
+    }
+
+    pub(crate) fn poll_rescan_events(&mut self) {
+        let current_gen = self.rescan.current_wallet_gen();
+        for ev in self.rescan.drain_completions() {
+            if ev.wallet_gen != current_gen {
+                continue;
             }
-        };
-        match res {
-            Ok(outcome) => {
+            if ev.derived_keys > 0 || ev.trigger == RescanTrigger::Manual {
+                self.last_reconciled_tip = None;
                 self.mark_wallet_dirty();
-                self.set_ok(format!(
-                    "Rescan done: +{} derived keys, {} UTXOs, {} total{}.",
-                    outcome.summary.derived_keys,
-                    outcome.summary.matched_utxos,
-                    fmt_xsl_sym(outcome.summary.total_balance),
-                    outcome.sync_suffix()
-                ));
             }
-            Err(e) => self.set_err(e),
+            match (ev.trigger, ev.error.as_deref()) {
+                (RescanTrigger::Manual, Some(err)) => {
+                    self.set_err(format!("Rescan failed: {err}"));
+                }
+                (RescanTrigger::Manual, None) => {
+                    self.set_ok(format!(
+                        "Rescan done: +{} derived keys, {} UTXOs, {} total{}.",
+                        ev.derived_keys,
+                        ev.matched_utxos,
+                        fmt_xsl_sym(ev.total_balance),
+                        ev.sync_suffix()
+                    ));
+                }
+                (RescanTrigger::Auto, None) if ev.derived_keys > 0 => {
+                    self.set_ok(format!(
+                        "Wallet synced: discovered +{} HD {}, {} UTXOs ({} total).",
+                        ev.derived_keys,
+                        if ev.derived_keys == 1 { "key" } else { "keys" },
+                        ev.matched_utxos,
+                        fmt_xsl_sym(ev.total_balance),
+                    ));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2427,6 +2480,7 @@ impl eframe::App for ScrupleApp {
                 let _ = h.join();
             }
         }
+        self.rescan.shutdown();
         if let Some(h) = self.snapshot_handle.take() {
             let _ = h.join();
         }
@@ -2444,6 +2498,7 @@ impl eframe::App for ScrupleApp {
         let ctx = ui.ctx().clone();
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ctx.clone());
+            self.rescan.set_repaint_ctx(ctx.clone());
         }
 
         // Smooth animation tick when mining/syncing/proving/scanning, calm 500ms tick otherwise
@@ -2451,10 +2506,12 @@ impl eframe::App for ScrupleApp {
             || self.miner.single_running.load(Ordering::Relaxed)
             || self.miner.initializing_dataset.load(Ordering::Relaxed)
             || self.ecash.busy_label.is_some()
+            || self.rescan.is_in_progress()
             || self.any_webcam_active();
         ctx.request_repaint_after(Duration::from_millis(if is_animating { 60 } else { 500 }));
 
         self.sample_miner_hashrate();
+        self.poll_rescan_events();
 
         for (is_err, msg) in self.ecash.poll_events() {
             if is_err {
@@ -2497,6 +2554,7 @@ impl eframe::App for ScrupleApp {
         self.maybe_reconcile_wallet(
             snap.height,
             snap.header_height,
+            &snap.tip_hash,
             &snap.wallet_path,
             &snap.owned_outpoints,
             &snap.utxos,
@@ -8098,5 +8156,75 @@ mod tests {
         stop_srv.store(true, Ordering::Relaxed);
         shutdown_headless_test_app(app2, tmp_dir);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn gui_rescan_buttons_visible_and_header_reflects_syncing() {
+        let (mut app, tmp_dir) = make_headless_test_app("rescan_ui_vis", Tab::Overview);
+        let mut snap = make_rich_ui_snapshot();
+        snap.height = 120;
+        snap.header_height = 500;
+        snap.chain_busy = false;
+
+        let egui_ctx = egui::Context::default();
+        let render_tab = |app: &mut ScrupleApp, tab: Tab, snap: &UiSnapshot| -> Vec<String> {
+            app.tab = tab;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = egui_ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, snap));
+            out.textures_delta.clear();
+            collect_painted_texts(&out)
+        };
+
+        // 1) Portfolio (Overview): Rescan button is visible on Saving card, header shows
+        //    Syncing 120/500 instead of misleading "Node Ready", and Saving shows sync note.
+        let overview_texts = render_tab(&mut app, Tab::Overview, &snap);
+        assert!(
+            overview_texts.iter().any(|t| t == "Rescan"),
+            "Portfolio Saving card must display a visible Rescan button: {overview_texts:?}"
+        );
+        assert!(
+            overview_texts.iter().any(|t| t.contains("Syncing 120/500")),
+            "Top header must show Syncing 120/500 while header_height > height: {overview_texts:?}"
+        );
+        assert!(
+            !overview_texts.iter().any(|t| t == "Node Ready"),
+            "Top header must NOT claim Node Ready while syncing: {overview_texts:?}"
+        );
+        assert!(
+            overview_texts
+                .iter()
+                .any(|t| t.contains("Node syncing 120/500")),
+            "Saving card must show auto-rescan sync notice during IBD: {overview_texts:?}"
+        );
+
+        // 2) Coins tab: Rescan button is visible in toolbar.
+        let coins_texts = render_tab(&mut app, Tab::Coins, &snap);
+        assert!(
+            coins_texts.iter().any(|t| t == "Rescan"),
+            "Coins tab toolbar must display Rescan button: {coins_texts:?}"
+        );
+
+        // 3) Address Book tab: Rescan button is visible in toolbar.
+        let addr_texts = render_tab(&mut app, Tab::Addresses, &snap);
+        assert!(
+            addr_texts.iter().any(|t| t == "Rescan"),
+            "Address Book toolbar must display Rescan button: {addr_texts:?}"
+        );
+
+        // 4) Activity (Saving filter): Rescan button is visible in toolbar.
+        app.ecash.activity_filter = ecash::ActivityPocketFilter::Saving;
+        let act_texts = render_tab(&mut app, Tab::Activity, &snap);
+        assert!(
+            act_texts.iter().any(|t| t == "Rescan"),
+            "Saving Activity toolbar must display Rescan button: {act_texts:?}"
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
     }
 }
