@@ -33,17 +33,19 @@ pub struct SavedPoolEntry {
     pub custom_address: String,
 }
 
-/// Load saved pools from `pools.json`, dropping any entry whose URL fails
-/// [`validate_pool_url`] (e.g. hand-edited `http://` or malformed URLs), so every
-/// loaded entry is a normalized `ws://`/`wss://` URL that the plaintext-warning and
-/// miner paths agree on.
-pub fn load_saved_pools(data_dir: &Path) -> Vec<SavedPoolEntry> {
+/// Load saved pools from `pools.json`, returning `(entries, file_existed)`.
+///
+/// Distinguishing a missing `pools.json` (first launch) from an existing file (including an
+/// intentionally emptied `[]`) lets the GUI prepopulate decentralized pools on first run without
+/// overwriting or resurrecting profiles the user explicitly removed.
+pub fn load_saved_pools_with_origin(data_dir: &Path) -> (Vec<SavedPoolEntry>, bool) {
     let path = data_dir.join(POOLS_FILENAME);
+    let file_existed = path.exists();
     let parsed = match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<Vec<SavedPoolEntry>>(&raw).unwrap_or_default(),
         Err(_) => Vec::new(),
     };
-    parsed
+    let entries = parsed
         .into_iter()
         .filter_map(|mut entry| match validate_pool_url(&entry.url) {
             Ok(normalized) => {
@@ -58,7 +60,17 @@ pub fn load_saved_pools(data_dir: &Path) -> Vec<SavedPoolEntry> {
                 None
             }
         })
-        .collect()
+        .collect();
+    (entries, file_existed)
+}
+
+/// Load saved pools from `pools.json`, dropping any entry whose URL fails
+/// [`validate_pool_url`] (e.g. hand-edited `http://` or malformed URLs), so every
+/// loaded entry is a normalized `ws://`/`wss://` URL that the plaintext-warning and
+/// miner paths agree on.
+#[cfg(test)]
+pub fn load_saved_pools(data_dir: &Path) -> Vec<SavedPoolEntry> {
+    load_saved_pools_with_origin(data_dir).0
 }
 
 pub fn save_pools_atomic(data_dir: &Path, pools: &[SavedPoolEntry]) -> Result<(), String> {

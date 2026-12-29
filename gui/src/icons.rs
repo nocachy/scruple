@@ -46,6 +46,7 @@ pub enum Icon {
     ChevronRight,
     ChevronDown,
     HelpCircle,
+    Shield,
 }
 
 /// Paint a crisp 1.5px-stroke vector icon centered inside `rect`.
@@ -133,7 +134,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(0.45, 0.54), p(0.72, 0.54)], stroke);
             painter.line_segment([p(0.45, 0.70), p(0.62, 0.70)], stroke);
         }
-        Icon::Multisig => {
+        Icon::Multisig | Icon::Shield => {
             let pts = vec![
                 p(0.50, 0.12),
                 p(0.82, 0.24),

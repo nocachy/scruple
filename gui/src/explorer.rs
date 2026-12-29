@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use scruple::params::Network;
 
 pub const EXPLORER_BASE_URL: &str = "https://explorer.scruple.money";
+pub const POOLS_DIRECTORY_WEB_URL: &str = "https://pools.scruple.money";
 
 /// Network-aware base URL for the Scruple block explorer (no trailing slash).
 ///
@@ -61,29 +62,45 @@ pub fn explorer_tooltip(kind: &str, url: &str, network: Network) -> String {
     }
 }
 
-/// Validate that `url` is strictly an `https://explorer.scruple.money/...` URL with
-/// safe ASCII characters before handing it to the OS launcher.
-pub fn validate_explorer_url(url: &str) -> Result<(), String> {
-    if !url.starts_with(EXPLORER_BASE_URL) {
-        return Err("Refusing to open non-explorer URL.".into());
+pub fn pools_directory_pool_url(pool_id: &str) -> String {
+    let clean = pool_id.trim().trim_matches('/');
+    if clean.is_empty() {
+        POOLS_DIRECTORY_WEB_URL.to_string()
+    } else {
+        format!("{POOLS_DIRECTORY_WEB_URL}/pool/{clean}")
     }
-    let rest = &url[EXPLORER_BASE_URL.len()..];
+}
+
+fn validate_scruple_web_url(url: &str, base: &str, label: &str) -> Result<(), String> {
+    if !url.starts_with(base) {
+        return Err(format!("Refusing to open non-{label} URL."));
+    }
+    let rest = &url[base.len()..];
     if !rest.is_empty() && !rest.starts_with('/') {
-        return Err("Invalid explorer URL path.".into());
+        return Err(format!("Invalid {label} URL path."));
     }
     if !url
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'_' | b'-'))
     {
-        return Err("Explorer URL contains unexpected characters.".into());
+        return Err(format!("{label} URL contains unexpected characters."));
     }
     Ok(())
 }
 
-/// Open a validated `explorer.scruple.money` URL in the user's default system browser.
-pub fn open_explorer_url(url: &str) -> Result<(), String> {
-    validate_explorer_url(url)?;
+/// Validate that `url` is strictly an `https://explorer.scruple.money/...` URL with
+/// safe ASCII characters before handing it to the OS launcher.
+pub fn validate_explorer_url(url: &str) -> Result<(), String> {
+    validate_scruple_web_url(url, EXPLORER_BASE_URL, "explorer")
+}
 
+/// Validate that `url` is strictly an `https://pools.scruple.money/...` URL with
+/// safe ASCII characters before handing it to the OS launcher.
+pub fn validate_pools_directory_url(url: &str) -> Result<(), String> {
+    validate_scruple_web_url(url, POOLS_DIRECTORY_WEB_URL, "pools directory")
+}
+
+fn spawn_browser_for_validated_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");
@@ -111,6 +128,18 @@ pub fn open_explorer_url(url: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not launch browser: {e}"))
+}
+
+/// Open a validated `explorer.scruple.money` URL in the user's default system browser.
+pub fn open_explorer_url(url: &str) -> Result<(), String> {
+    validate_explorer_url(url)?;
+    spawn_browser_for_validated_url(url)
+}
+
+/// Open a validated `pools.scruple.money` URL in the user's default system browser.
+pub fn open_pools_directory_url(url: &str) -> Result<(), String> {
+    validate_pools_directory_url(url)?;
+    spawn_browser_for_validated_url(url)
 }
 
 #[cfg(test)]
@@ -260,5 +289,19 @@ mod tests {
             explorer_tooltip("transaction", &dev_url, Network::Devnet),
             "View transaction on explorer.scruple.money (mainnet explorer)\nhttps://explorer.scruple.money/tx/abcd"
         );
+    }
+
+    #[test]
+    fn pools_directory_urls_and_validation() {
+        assert_eq!(pools_directory_pool_url(""), "https://pools.scruple.money");
+        assert_eq!(
+            pools_directory_pool_url("scruplepool"),
+            "https://pools.scruple.money/pool/scruplepool"
+        );
+        assert!(validate_pools_directory_url(POOLS_DIRECTORY_WEB_URL).is_ok());
+        assert!(validate_pools_directory_url("https://pools.scruple.money/pool/mycelium").is_ok());
+        assert!(validate_pools_directory_url("https://pools.scruple.money.evil.com/").is_err());
+        assert!(validate_pools_directory_url("https://evil.example/pool/foo").is_err());
+        assert!(validate_pools_directory_url("https://pools.scruple.money/pool/a;rm").is_err());
     }
 }

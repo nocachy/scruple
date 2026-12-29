@@ -453,6 +453,123 @@ const MAX_POOL_REST_PAYOUTS: usize = 20;
 const POOL_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const POOL_HTTP_SLICE_TIMEOUT: Duration = Duration::from_millis(250);
 const POOL_HTTP_OVERVIEW_DEADLINE: Duration = Duration::from_secs(6);
+const POOL_DIRECTORY_DEADLINE: Duration = Duration::from_secs(8);
+const MAX_DIRECTORY_POOLS: usize = 64;
+const MAX_DIRECTORY_ALERTS: usize = 8;
+const MAX_DIRECTORY_REASONS: usize = 8;
+
+/// Default live pool directory base URL tracking Scruple mainnet pools and decentralization metrics.
+pub const DEFAULT_POOL_DIRECTORY_URL: &str = "https://pools.scruple.money";
+/// Network hashrate share threshold (%) above which a pool is excluded from recommendations.
+pub const POOL_DIRECTORY_SHARE_CAUTION_PCT: f64 = 25.0;
+/// Network hashrate share threshold (%) for warning-level centralization alerts.
+pub const POOL_DIRECTORY_SHARE_WARNING_PCT: f64 = 33.0;
+/// Network hashrate share threshold (%) for critical centralization alerts.
+pub const POOL_DIRECTORY_SHARE_CRITICAL_PCT: f64 = 45.0;
+
+/// Network-wide decentralization alert reported by `pools.scruple.money`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolDirectoryAlert {
+    pub level: String,
+    pub code: String,
+    pub title: String,
+    pub message: String,
+}
+
+/// Network-wide decentralization metrics reported by `pools.scruple.money/api/v1/pools`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PoolDirectoryDecentralizationSummary {
+    pub tracked_hashrate_hps: u64,
+    pub tracked_pool_share_pct: f64,
+    pub solo_unknown_hashrate_hps: u64,
+    pub solo_unknown_share_pct: f64,
+    pub top1_share_pct: f64,
+    pub top2_share_pct: f64,
+    pub top3_share_pct: f64,
+    pub largest_pool_id: Option<String>,
+    pub largest_pool_name: Option<String>,
+    pub hhi_network: u32,
+    pub hhi_network_label: String,
+    pub hhi_tracked_pools: u32,
+    pub hhi_tracked_label: String,
+    pub nakamoto_network: Option<u32>,
+    pub tracked_pools_can_51pct: bool,
+    pub nakamoto_tracked_pools: Option<u32>,
+    pub risk_level: String,
+    pub alerts: Vec<PoolDirectoryAlert>,
+    pub online_pool_count: usize,
+    pub total_pool_count: usize,
+}
+
+/// Per-pool decentralization score and recommendation metadata from `pools.scruple.money`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolDirectoryDecentralizationScore {
+    pub recommended: bool,
+    pub score: u32,
+    pub synced: bool,
+    pub height_lag: u64,
+    pub reasons: Vec<String>,
+    pub caution_reasons: Vec<String>,
+}
+
+/// Per-pool live stats from `pools.scruple.money`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PoolDirectoryPoolStats {
+    pub height: Option<u64>,
+    pub hashrate_hps: u64,
+    pub hashrate_1h_hps: u64,
+    pub network_share_pct: f64,
+    pub miners: usize,
+    pub workers: usize,
+    pub blocks_found: usize,
+    pub blocks_confirmed: usize,
+    pub expected_block_eta_secs: Option<u64>,
+    pub uptime_secs: u64,
+    pub total_paid_grains: u64,
+}
+
+/// Sanitized, validated mining pool record from `pools.scruple.money/api/v1/pools`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PoolDirectoryEntry {
+    pub id: String,
+    pub name: String,
+    pub network: String,
+    pub protocol: String,
+    pub website: String,
+    pub ws_url: String,
+    pub tls: bool,
+    pub regions: Vec<String>,
+    pub region_label: String,
+    pub payout_scheme: String,
+    pub privacy_mode: String,
+    pub notes: String,
+    pub fee_bps: u16,
+    pub min_payout_grains: u64,
+    pub coinbase_maturity: u64,
+    pub status: String,
+    pub stale: bool,
+    pub api_latency_ms: Option<u64>,
+    pub stats: PoolDirectoryPoolStats,
+    pub decentralization: PoolDirectoryDecentralizationScore,
+    pub default_worker: String,
+}
+
+/// Normalized snapshot of `pools.scruple.money/api/v1/pools` for a specific network.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PoolDirectorySnapshot {
+    pub schema_version: String,
+    pub network: String,
+    pub updated_at: u64,
+    pub network_hashrate_hps: u64,
+    pub decentralization: PoolDirectoryDecentralizationSummary,
+    pub pools: Vec<PoolDirectoryEntry>,
+}
 
 /// Strip ASCII control characters, newlines, and Unicode bidi controls from an untrusted
 /// remote pool string and truncate cleanly at `max_chars` characters.
@@ -1515,6 +1632,471 @@ pub fn fetch_pool_rest_overview_cancellable(
         estimated_next_block_grains,
         recent_blocks,
         recent_payouts,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DirectoryGuiProfilePayload {
+    name: String,
+    url: String,
+    worker: String,
+    // Intentionally ignored during conversion so a remote directory can never inject a payout address.
+    #[allow(dead_code)]
+    custom_address: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DirectoryNetworkStatsPayload {
+    network_hashrate_hps: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DirectoryPoolPayload {
+    id: String,
+    name: String,
+    network: String,
+    protocol: String,
+    website: String,
+    ws_url: String,
+    regions: Vec<String>,
+    region_label: String,
+    payout_scheme: String,
+    privacy_mode: String,
+    notes: String,
+    fee_bps: u16,
+    min_payout_grains: u64,
+    coinbase_maturity: u64,
+    status: String,
+    stale: bool,
+    api_latency_ms: Option<u64>,
+    stats: PoolDirectoryPoolStats,
+    decentralization: PoolDirectoryDecentralizationScore,
+    gui_profile: Option<DirectoryGuiProfilePayload>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DirectoryPoolsApiPayload {
+    schema_version: String,
+    network: String,
+    updated_at: u64,
+    network_stats: DirectoryNetworkStatsPayload,
+    decentralization: PoolDirectoryDecentralizationSummary,
+    pools: Vec<DirectoryPoolPayload>,
+}
+
+/// Canonical comparison key for deduplicating and matching pool WebSocket URLs across
+/// saved profiles and directory entries.
+pub fn canonical_pool_url_key(url: &str) -> String {
+    if let Ok((use_tls, host, port, base_prefix)) = derive_pool_http_endpoint(url) {
+        let scheme = if use_tls { "wss" } else { "ws" };
+        let host_lower = host.to_ascii_lowercase();
+        let host_hdr = format_http_host_header(&host_lower, port, use_tls);
+        let uri_path = url
+            .trim()
+            .parse::<Uri>()
+            .ok()
+            .map(|u| u.path().trim_end_matches('/').to_string())
+            .unwrap_or(base_prefix);
+        return format!("{scheme}://{host_hdr}{uri_path}");
+    }
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Local safety check for whether a directory pool qualifies for decentralization recommendations:
+/// online, TLS (`wss://`), synced to chain tip, marked recommended, and strictly below the 25% share cap.
+pub fn is_pool_decentralization_recommended(pool: &PoolDirectoryEntry) -> bool {
+    pool.status.eq_ignore_ascii_case("online")
+        && pool.tls
+        && pool.decentralization.recommended
+        && pool.decentralization.synced
+        && clamp_pool_pct(pool.stats.network_share_pct, 100.0) < POOL_DIRECTORY_SHARE_CAUTION_PCT
+}
+
+/// Inverse-share decentralization weight matching `pools.scruple.money`'s `pickWeightedPool`:
+/// smaller healthy pools receive strictly higher selection weight so clients spread hashrate.
+pub fn pool_decentralization_weight(pool: &PoolDirectoryEntry) -> f64 {
+    let share = clamp_pool_pct(pool.stats.network_share_pct, 100.0);
+    let score = pool.decentralization.score.clamp(10, 100) as f64;
+    (1.0 / (share + 2.0)) * (score / 50.0)
+}
+
+/// Sort directory pools to encourage decentralization: recommended & online first, then highest
+/// decentralization score, smallest network share, lowest fee, and stable name order.
+pub fn sort_pools_for_decentralization(pools: &mut [PoolDirectoryEntry]) {
+    pools.sort_by(|a, b| {
+        let a_rec = is_pool_decentralization_recommended(a);
+        let b_rec = is_pool_decentralization_recommended(b);
+        let a_on = a.status.eq_ignore_ascii_case("online");
+        let b_on = b.status.eq_ignore_ascii_case("online");
+        let a_share = clamp_pool_pct(a.stats.network_share_pct, 100.0);
+        let b_share = clamp_pool_pct(b.stats.network_share_pct, 100.0);
+
+        b_rec
+            .cmp(&a_rec)
+            .then_with(|| b_on.cmp(&a_on))
+            .then_with(|| b.decentralization.score.cmp(&a.decentralization.score))
+            .then_with(|| a_share.total_cmp(&b_share))
+            .then_with(|| a.fee_bps.cmp(&b.fee_bps))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.ws_url.cmp(&b.ws_url))
+    });
+}
+
+/// Deterministically select one recommended pool using inverse-share weighting given a
+/// `unit_sample` in `[0.0, 1.0)`. When `exclude_url` is set and another recommended pool exists,
+/// it is excluded so "switch / roll" rotates to a fresh pool.
+pub fn pick_weighted_decentralized_pool_with_unit<'a>(
+    pools: &'a [PoolDirectoryEntry],
+    exclude_url: Option<&str>,
+    unit_sample: f64,
+) -> Option<&'a PoolDirectoryEntry> {
+    let recommended: Vec<&PoolDirectoryEntry> = pools
+        .iter()
+        .filter(|p| is_pool_decentralization_recommended(p))
+        .collect();
+    if recommended.is_empty() {
+        return None;
+    }
+
+    let exclude_key = exclude_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(canonical_pool_url_key);
+    let candidates: Vec<&PoolDirectoryEntry> = if let Some(ref ex_key) = exclude_key {
+        let filtered: Vec<&PoolDirectoryEntry> = recommended
+            .iter()
+            .copied()
+            .filter(|p| canonical_pool_url_key(&p.ws_url) != *ex_key)
+            .collect();
+        if filtered.is_empty() {
+            recommended
+        } else {
+            filtered
+        }
+    } else {
+        recommended
+    };
+
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+
+    let weights: Vec<f64> = candidates
+        .iter()
+        .map(|p| pool_decentralization_weight(p))
+        .collect();
+    let total_weight: f64 = weights.iter().sum();
+    if !total_weight.is_finite() || total_weight <= 0.0 {
+        return Some(candidates[0]);
+    }
+
+    let clamped_sample = if unit_sample.is_finite() {
+        unit_sample.clamp(0.0, 0.999_999_999)
+    } else {
+        0.0
+    };
+    let target = clamped_sample * total_weight;
+    let mut acc = 0.0;
+    for (pool, weight) in candidates.iter().zip(weights.iter()) {
+        acc += *weight;
+        if target <= acc {
+            return Some(*pool);
+        }
+    }
+    candidates.last().copied()
+}
+
+/// Randomly select one recommended pool using inverse-share weighting to encourage decentralization.
+pub fn pick_weighted_decentralized_pool<'a>(
+    pools: &'a [PoolDirectoryEntry],
+    exclude_url: Option<&str>,
+) -> Option<&'a PoolDirectoryEntry> {
+    let unit: f64 = rand::thread_rng().gen();
+    pick_weighted_decentralized_pool_with_unit(pools, exclude_url, unit)
+}
+
+/// Fetch live pool directory and decentralization analytics from `base_url` (e.g.
+/// `https://pools.scruple.money`), filtered strictly for `network`.
+pub fn fetch_pool_directory(
+    base_url: &str,
+    network: Network,
+) -> Result<PoolDirectorySnapshot, String> {
+    let never_stop = AtomicBool::new(false);
+    fetch_pool_directory_cancellable(base_url, network, &never_stop)
+}
+
+/// Cancellable variant of [`fetch_pool_directory`] honoring `stop` between and during HTTP I/O.
+pub fn fetch_pool_directory_cancellable(
+    base_url: &str,
+    network: Network,
+    stop: &AtomicBool,
+) -> Result<PoolDirectorySnapshot, String> {
+    let trimmed = base_url.trim();
+    if is_unencrypted_remote_pool_url(trimmed) {
+        return Err("refusing unencrypted remote pool directory URL; use https://".into());
+    }
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|e| format!("invalid pool directory URL {trimmed:?}: {e}"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| "pool directory URL is missing scheme (expected https://)".to_string())?
+        .to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!(
+            "unsupported pool directory URL scheme {scheme:?}: expected https://"
+        ));
+    }
+
+    let (use_tls, host, port, base_prefix) = derive_pool_http_endpoint(trimmed)?;
+    let path = format!("{base_prefix}/api/v1/pools");
+    let deadline = Instant::now() + POOL_DIRECTORY_DEADLINE;
+    let payload: DirectoryPoolsApiPayload =
+        http_get_json(use_tls, &host, port, &path, deadline, Some(stop))?;
+
+    if !payload.network.trim().is_empty() {
+        match parse_network_name(&payload.network) {
+            Some(dir_net) if dir_net != network => {
+                return Err(format!(
+                    "pool directory network mismatch: directory is on `{}`, node is on `{}`",
+                    sanitize_pool_display_str(&payload.network, 24),
+                    network_name(network)
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "pool directory reported unrecognized network `{}`",
+                    sanitize_pool_display_str(&payload.network, 24)
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut pools = Vec::new();
+    for raw in payload.pools.into_iter() {
+        if pools.len() >= MAX_DIRECTORY_POOLS {
+            break;
+        }
+        if !raw.network.trim().is_empty() && parse_network_name(&raw.network) != Some(network) {
+            continue;
+        }
+        let protocol = sanitize_pool_display_str(&raw.protocol, 32);
+        if !protocol.is_empty() && protocol != PROTOCOL_VERSION {
+            continue;
+        }
+        let raw_ws = if !raw.ws_url.trim().is_empty() {
+            raw.ws_url.as_str()
+        } else if let Some(ref gp) = raw.gui_profile {
+            gp.url.as_str()
+        } else {
+            ""
+        };
+        let Ok(ws_url) = validate_pool_url(raw_ws) else {
+            continue;
+        };
+        let url_key = canonical_pool_url_key(&ws_url);
+        if !seen_urls.insert(url_key) {
+            continue;
+        }
+
+        // Derive TLS locally from the validated WebSocket scheme rather than trusting upstream.
+        let tls = ws_url
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("wss://"));
+        let status = sanitize_pool_display_str(&raw.status, 16).to_ascii_lowercase();
+        let share_pct = clamp_pool_pct(raw.stats.network_share_pct, 100.0);
+        let score = raw.decentralization.score.min(100);
+        let synced = raw.decentralization.synced;
+        let recommended = raw.decentralization.recommended
+            && status == "online"
+            && tls
+            && synced
+            && share_pct < POOL_DIRECTORY_SHARE_CAUTION_PCT;
+
+        let raw_name = if !raw.name.trim().is_empty() {
+            raw.name.as_str()
+        } else if let Some(ref gp) = raw.gui_profile {
+            gp.name.as_str()
+        } else {
+            ws_url.as_str()
+        };
+        let name = {
+            let s = sanitize_pool_display_str(raw_name, 40);
+            if s.is_empty() {
+                "Mining Pool".to_string()
+            } else {
+                s
+            }
+        };
+        let default_worker = raw
+            .gui_profile
+            .as_ref()
+            .map(|gp| sanitize_pool_display_str(&gp.worker, 32))
+            .filter(|w| !w.is_empty())
+            .unwrap_or_else(|| "desktop".to_string());
+
+        let mut regions: Vec<String> = raw
+            .regions
+            .into_iter()
+            .take(4)
+            .map(|r| sanitize_pool_display_str(&r, 12).to_ascii_uppercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if regions.is_empty() {
+            regions.push("GLOBAL".to_string());
+        }
+
+        let mut caution_reasons: Vec<String> = raw
+            .decentralization
+            .caution_reasons
+            .into_iter()
+            .take(MAX_DIRECTORY_REASONS)
+            .map(|r| sanitize_pool_display_str(&r, 96))
+            .filter(|r| !r.is_empty())
+            .collect();
+        if !tls
+            && !caution_reasons
+                .iter()
+                .any(|c| c.to_ascii_lowercase().contains("tls"))
+        {
+            caution_reasons.push("No TLS encryption (plaintext ws://)".to_string());
+        }
+        if share_pct >= POOL_DIRECTORY_SHARE_CAUTION_PCT && caution_reasons.is_empty() {
+            caution_reasons.push(format!(
+                "Controls {share_pct:.1}% of network hashrate (≥25% cap)"
+            ));
+        }
+
+        let reasons: Vec<String> = raw
+            .decentralization
+            .reasons
+            .into_iter()
+            .take(MAX_DIRECTORY_REASONS)
+            .map(|r| sanitize_pool_display_str(&r, 80))
+            .filter(|r| !r.is_empty())
+            .collect();
+
+        pools.push(PoolDirectoryEntry {
+            id: sanitize_pool_display_str(&raw.id, 40),
+            name,
+            network: network_name(network).to_string(),
+            protocol: if protocol.is_empty() {
+                PROTOCOL_VERSION.to_string()
+            } else {
+                protocol
+            },
+            website: sanitize_pool_display_str(&raw.website, 128),
+            ws_url,
+            tls,
+            regions,
+            region_label: sanitize_pool_display_str(&raw.region_label, 48),
+            payout_scheme: {
+                let ps = sanitize_pool_display_str(&raw.payout_scheme, 16);
+                if ps.is_empty() {
+                    "PPLNS".to_string()
+                } else {
+                    ps
+                }
+            },
+            privacy_mode: sanitize_pool_display_str(&raw.privacy_mode, 16).to_ascii_lowercase(),
+            notes: sanitize_pool_display_str(&raw.notes, 160),
+            fee_bps: raw.fee_bps.min(10_000),
+            min_payout_grains: raw.min_payout_grains,
+            coinbase_maturity: raw.coinbase_maturity,
+            status,
+            stale: raw.stale,
+            api_latency_ms: raw.api_latency_ms,
+            stats: PoolDirectoryPoolStats {
+                height: raw.stats.height,
+                hashrate_hps: raw.stats.hashrate_hps,
+                hashrate_1h_hps: raw.stats.hashrate_1h_hps,
+                network_share_pct: share_pct,
+                miners: raw.stats.miners,
+                workers: raw.stats.workers,
+                blocks_found: raw.stats.blocks_found,
+                blocks_confirmed: raw.stats.blocks_confirmed,
+                expected_block_eta_secs: raw.stats.expected_block_eta_secs,
+                uptime_secs: raw.stats.uptime_secs,
+                total_paid_grains: raw.stats.total_paid_grains,
+            },
+            decentralization: PoolDirectoryDecentralizationScore {
+                recommended,
+                score,
+                synced,
+                height_lag: raw.decentralization.height_lag,
+                reasons,
+                caution_reasons,
+            },
+            default_worker,
+        });
+    }
+
+    sort_pools_for_decentralization(&mut pools);
+
+    let dec = payload.decentralization;
+    let alerts = dec
+        .alerts
+        .into_iter()
+        .take(MAX_DIRECTORY_ALERTS)
+        .map(|a| PoolDirectoryAlert {
+            level: sanitize_pool_display_str(&a.level, 16).to_ascii_lowercase(),
+            code: sanitize_pool_display_str(&a.code, 32),
+            title: sanitize_pool_display_str(&a.title, 120),
+            message: sanitize_pool_display_str(&a.message, 220),
+        })
+        .collect();
+
+    Ok(PoolDirectorySnapshot {
+        schema_version: sanitize_pool_display_str(&payload.schema_version, 16),
+        network: network_name(network).to_string(),
+        updated_at: payload.updated_at,
+        network_hashrate_hps: payload.network_stats.network_hashrate_hps,
+        decentralization: PoolDirectoryDecentralizationSummary {
+            tracked_hashrate_hps: dec.tracked_hashrate_hps,
+            tracked_pool_share_pct: clamp_pool_pct(dec.tracked_pool_share_pct, 100.0),
+            solo_unknown_hashrate_hps: dec.solo_unknown_hashrate_hps,
+            solo_unknown_share_pct: clamp_pool_pct(dec.solo_unknown_share_pct, 100.0),
+            top1_share_pct: clamp_pool_pct(dec.top1_share_pct, 100.0),
+            top2_share_pct: clamp_pool_pct(dec.top2_share_pct, 100.0),
+            top3_share_pct: clamp_pool_pct(dec.top3_share_pct, 100.0),
+            largest_pool_id: dec
+                .largest_pool_id
+                .map(|s| sanitize_pool_display_str(&s, 40))
+                .filter(|s| !s.is_empty()),
+            largest_pool_name: dec
+                .largest_pool_name
+                .map(|s| sanitize_pool_display_str(&s, 40))
+                .filter(|s| !s.is_empty()),
+            hhi_network: dec.hhi_network.min(10_000),
+            hhi_network_label: sanitize_pool_display_str(&dec.hhi_network_label, 24),
+            hhi_tracked_pools: dec.hhi_tracked_pools.min(10_000),
+            hhi_tracked_label: sanitize_pool_display_str(&dec.hhi_tracked_label, 24),
+            nakamoto_network: dec.nakamoto_network,
+            tracked_pools_can_51pct: dec.tracked_pools_can_51pct,
+            nakamoto_tracked_pools: dec.nakamoto_tracked_pools,
+            risk_level: {
+                let rl = sanitize_pool_display_str(&dec.risk_level, 16).to_ascii_lowercase();
+                if rl.is_empty() {
+                    "healthy".to_string()
+                } else {
+                    rl
+                }
+            },
+            alerts,
+            online_pool_count: dec.online_pool_count,
+            total_pool_count: dec.total_pool_count,
+        },
+        pools,
     })
 }
 
@@ -3991,5 +4573,299 @@ mod tests {
 
         slot.close();
         assert!(slot.take_timeout(Duration::from_millis(10)).is_err());
+    }
+
+    #[test]
+    fn fetch_pool_directory_parses_sanitizes_filters_and_enforces_decentralization_invariants() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let body = serde_json::json!({
+            "schema_version": "1.0",
+            "network": "mainnet",
+            "updated_at": 1798516155u64,
+            "network_stats": { "network_hashrate_hps": 10_000_000u64 },
+            "decentralization": {
+                "tracked_hashrate_hps": 3_400_000u64,
+                "tracked_pool_share_pct": 34.0,
+                "solo_unknown_hashrate_hps": 6_600_000u64,
+                "solo_unknown_share_pct": 66.0,
+                "top1_share_pct": 28.5,
+                "top2_share_pct": 32.7,
+                "top3_share_pct": 33.2,
+                "largest_pool_id": "big-pool",
+                "largest_pool_name": "BigPool\nInjected",
+                "hhi_network": 830,
+                "hhi_network_label": "Healthy",
+                "hhi_tracked_pools": 7119,
+                "hhi_tracked_label": "Concentrated",
+                "tracked_pools_can_51pct": false,
+                "nakamoto_tracked_pools": 1,
+                "risk_level": "caution",
+                "alerts": [{
+                    "level": "caution",
+                    "code": "TOP1_CAUTION",
+                    "title": "BigPool is >= 25%",
+                    "message": "Switch to a smaller pool."
+                }],
+                "online_pool_count": 3,
+                "total_pool_count": 5
+            },
+            "pools": [
+                // 1. Over 25% share — even if remote falsely says recommended=true, client MUST reject recommendation.
+                {
+                    "id": "big-pool",
+                    "name": "BigPool\r\nBad",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://big.example.org/ws",
+                    "tls": true,
+                    "regions": ["EU"],
+                    "region_label": "Europe",
+                    "payout_scheme": "PPLNS",
+                    "privacy_mode": "private",
+                    "fee_bps": 100,
+                    "min_payout_grains": 1_000_000,
+                    "status": "online",
+                    "stats": { "hashrate_hps": 2_850_000, "network_share_pct": 28.5, "miners": 40, "workers": 180 },
+                    "gui_profile": { "name": "BigPool", "url": "wss://big.example.org/ws", "worker": "desktop", "custom_address": "xsl1:attacker" },
+                    "decentralization": { "recommended": true, "score": 58, "synced": true, "height_lag": 0, "reasons": [], "caution_reasons": [] }
+                },
+                // 2. Small healthy pool #1 (highest score, smallest share)
+                {
+                    "id": "tiny-pool",
+                    "name": "Tiny Pool",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://tiny.example.org/ws",
+                    "tls": true,
+                    "regions": ["US"],
+                    "region_label": "North America (US)",
+                    "payout_scheme": "PPLNS",
+                    "privacy_mode": "private",
+                    "fee_bps": 0,
+                    "min_payout_grains": 100_000,
+                    "status": "online",
+                    "stats": { "hashrate_hps": 10_000, "network_share_pct": 0.1, "miners": 4, "workers": 6 },
+                    "gui_profile": { "name": "Tiny Pool", "url": "wss://tiny.example.org/ws", "worker": "desktop", "custom_address": "" },
+                    "decentralization": { "recommended": true, "score": 100, "synced": true, "height_lag": 0, "reasons": ["Small pool (<5% network share)"], "caution_reasons": [] }
+                },
+                // 3. Duplicate URL with different casing/port should be deduplicated.
+                {
+                    "id": "tiny-dup",
+                    "name": "Tiny Dup",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "WSS://TINY.EXAMPLE.ORG:443/ws/",
+                    "tls": true,
+                    "regions": ["US"],
+                    "status": "online",
+                    "stats": { "hashrate_hps": 10_000, "network_share_pct": 0.1 },
+                    "decentralization": { "recommended": true, "score": 100, "synced": true }
+                },
+                // 4. Plaintext ws:// pool claiming tls=true & recommended=true MUST be downgraded locally.
+                {
+                    "id": "plain-pool",
+                    "name": "Plain Pool",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "ws://plain.example.org/ws",
+                    "tls": true,
+                    "regions": ["EU"],
+                    "status": "online",
+                    "stats": { "hashrate_hps": 50_000, "network_share_pct": 0.5 },
+                    "decentralization": { "recommended": true, "score": 90, "synced": true }
+                },
+                // 5. Wrong network (testnet) MUST be dropped when requesting mainnet.
+                {
+                    "id": "testnet-pool",
+                    "name": "Testnet Pool",
+                    "network": "testnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://test.example.org/ws",
+                    "tls": true,
+                    "status": "online",
+                    "stats": { "hashrate_hps": 50_000, "network_share_pct": 0.5 },
+                    "decentralization": { "recommended": true, "score": 99, "synced": true }
+                },
+                // 6. Medium healthy pool
+                {
+                    "id": "mid-pool",
+                    "name": "Mid Pool",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://mid.example.org/ws",
+                    "tls": true,
+                    "regions": ["GLOBAL"],
+                    "region_label": "Global",
+                    "fee_bps": 80,
+                    "min_payout_grains": 1_000_000,
+                    "status": "online",
+                    "stats": { "hashrate_hps": 450_000, "network_share_pct": 4.5, "miners": 25, "workers": 40 },
+                    "decentralization": { "recommended": true, "score": 95, "synced": true }
+                }
+            ]
+        })
+        .to_string();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        // Requesting Testnet against a Mainnet directory must fail with network mismatch.
+        let mismatch = fetch_pool_directory(&base, Network::Testnet).unwrap_err();
+        assert!(mismatch.contains("network mismatch"), "got: {mismatch}");
+
+        let snap = fetch_pool_directory(&base, Network::Mainnet).unwrap();
+        assert_eq!(snap.network, "mainnet");
+        assert_eq!(snap.network_hashrate_hps, 10_000_000);
+        // Testnet pool and duplicate Tiny URL must be dropped -> 4 pools remain.
+        assert_eq!(snap.pools.len(), 4);
+        // Sorted decentralization-first: Tiny (rec, 100) -> Mid (rec, 95) -> Plain (not rec, 90) -> Big (not rec, 58)
+        assert_eq!(snap.pools[0].id, "tiny-pool");
+        assert_eq!(snap.pools[1].id, "mid-pool");
+        assert!(is_pool_decentralization_recommended(&snap.pools[0]));
+        assert!(is_pool_decentralization_recommended(&snap.pools[1]));
+
+        let plain = snap.pools.iter().find(|p| p.id == "plain-pool").unwrap();
+        assert!(!plain.tls, "ws:// must never be treated as TLS");
+        assert!(
+            !is_pool_decentralization_recommended(plain),
+            "plaintext ws:// pool must not be recommended"
+        );
+
+        let big = snap.pools.iter().find(|p| p.id == "big-pool").unwrap();
+        assert!(
+            !is_pool_decentralization_recommended(big),
+            ">=25% pool must never be recommended even if remote sets recommended=true"
+        );
+        assert!(
+            !big.name.contains('\n') && !big.name.contains('\r'),
+            "pool display names must be sanitized"
+        );
+        assert!(
+            !big.decentralization.caution_reasons.is_empty(),
+            ">=25% pool must synthesize a caution reason when omitted"
+        );
+
+        // Remote non-loopback http:// directory URL must be rejected.
+        let plain_remote =
+            fetch_pool_directory("http://pools.scruple.money", Network::Mainnet).unwrap_err();
+        assert!(plain_remote.contains("unencrypted"), "got: {plain_remote}");
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn weighted_decentralized_picker_favors_smaller_pools_and_respects_exclusions() {
+        let mk = |id: &str, url: &str, share: f64, score: u32, rec: bool, tls: bool| {
+            PoolDirectoryEntry {
+                id: id.into(),
+                name: id.into(),
+                network: "mainnet".into(),
+                protocol: PROTOCOL_VERSION.into(),
+                ws_url: url.into(),
+                tls,
+                status: "online".into(),
+                stats: PoolDirectoryPoolStats {
+                    network_share_pct: share,
+                    ..Default::default()
+                },
+                decentralization: PoolDirectoryDecentralizationScore {
+                    recommended: rec,
+                    score,
+                    synced: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        };
+
+        let pools = vec![
+            mk("giant", "wss://giant.example/ws", 30.0, 60, false, true),
+            mk("large", "wss://large.example/ws", 18.0, 85, true, true),
+            mk("small", "wss://small.example/ws", 0.2, 100, true, true),
+            mk("plain", "ws://plain.example/ws", 0.1, 100, true, false),
+        ];
+
+        // Sample 1000 evenly spaced points in [0, 1): giant & plain must NEVER be picked;
+        // small (0.2%, score 100) must be picked significantly more often than large (18%, score 85).
+        let mut small_hits = 0usize;
+        let mut large_hits = 0usize;
+        for i in 0..1000 {
+            let u = (i as f64 + 0.5) / 1000.0;
+            let picked = pick_weighted_decentralized_pool_with_unit(&pools, None, u).unwrap();
+            match picked.id.as_str() {
+                "small" => small_hits += 1,
+                "large" => large_hits += 1,
+                other => panic!("unexpected non-recommended pool picked: {other}"),
+            }
+        }
+        assert!(
+            small_hits > large_hits * 5,
+            "expected small pool ({small_hits}) to strongly outweigh large pool ({large_hits})"
+        );
+
+        // Excluding `small` must deterministically rotate to `large`.
+        let rotated = pick_weighted_decentralized_pool_with_unit(
+            &pools,
+            Some("WSS://SMALL.EXAMPLE:443/ws/"),
+            0.1,
+        )
+        .unwrap();
+        assert_eq!(rotated.id, "large");
+
+        // When only 1 recommended pool exists, excluding it still falls back to it cleanly.
+        let single = vec![pools[2].clone()];
+        let fallback = pick_weighted_decentralized_pool_with_unit(
+            &single,
+            Some("wss://small.example/ws"),
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(fallback.id, "small");
+    }
+
+    #[test]
+    #[ignore = "hits live https://pools.scruple.money over TLS"]
+    fn live_pools_scruple_money_directory_smoke() {
+        let snap = fetch_pool_directory(DEFAULT_POOL_DIRECTORY_URL, Network::Mainnet)
+            .expect("live pools.scruple.money fetch should succeed");
+        assert_eq!(snap.network, "mainnet");
+        assert!(!snap.pools.is_empty(), "live directory should return pools");
+        let rec: Vec<_> = snap
+            .pools
+            .iter()
+            .filter(|p| is_pool_decentralization_recommended(p))
+            .collect();
+        assert!(
+            !rec.is_empty(),
+            "live directory should contain recommended <25% TLS pools"
+        );
+        for p in &rec {
+            assert!(p.tls);
+            assert!(p.stats.network_share_pct < POOL_DIRECTORY_SHARE_CAUTION_PCT);
+        }
+        eprintln!(
+            "live pools.scruple.money OK: {} total pools, {} recommended, risk={}, top1={:.1}%",
+            snap.pools.len(),
+            rec.len(),
+            snap.decentralization.risk_level,
+            snap.decentralization.top1_share_pct
+        );
     }
 }

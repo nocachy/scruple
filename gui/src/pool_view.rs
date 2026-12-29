@@ -10,8 +10,11 @@ use eframe::egui::{
 use scruple::crypto::parse_address_for_network;
 use scruple::params::TICKER;
 use scruple::pool::{
-    clamp_pool_pct, is_unencrypted_remote_pool_url, sanitize_pool_display_str, validate_pool_url,
-    PoolHashratePoint, PoolRestOverview, PoolWorkerSummary, PROTOCOL_VERSION,
+    canonical_pool_url_key, clamp_pool_pct, is_pool_decentralization_recommended,
+    is_unencrypted_remote_pool_url, sanitize_pool_display_str, validate_pool_url,
+    PoolDirectoryEntry, PoolDirectorySnapshot, PoolHashratePoint, PoolRestOverview,
+    PoolWorkerSummary, POOL_DIRECTORY_SHARE_CAUTION_PCT, POOL_DIRECTORY_SHARE_WARNING_PCT,
+    PROTOCOL_VERSION,
 };
 
 use crate::explorer;
@@ -20,19 +23,23 @@ use crate::ledger_ui::{
     render_ledger_viewport, render_locked_header, render_locked_row, resolve_tracks,
     tabular_xsl_label, ColSpec, LEDGER_COL_GAP, LEDGER_PAD_X,
 };
+use crate::pool_directory::{
+    find_directory_entry_for_url, selected_pool_decentralization_advisory, PoolAdvisorySeverity,
+    PoolRegionFilter,
+};
 use crate::snapshot::{target_expected_hashes, BlockAnalyticsPoint, UiSnapshot};
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
-    action_button, card, card_eyebrow, explorer_link, hairline, metric_tile_grid, pill_badge,
-    progress_bar, segmented_control, small_pill_button, sparkline_chart, status_pill, toolbar_row,
-    ButtonTone, MetricTile,
+    action_button, card, card_eyebrow, compact_card, explorer_link, hairline, inset_well,
+    metric_tile_grid, pill_badge, progress_bar, segmented_control, small_pill_button,
+    sparkline_chart, status_pill, toolbar_row, ButtonTone, MetricTile,
 };
 use crate::views::fit_str_middle;
 use crate::visualizer::{
     compute_network_difficulty_summary, fmt_compact_num, fmt_duration_short, fmt_hashrate,
     merge_pool_telemetry, now_unix_secs, MergedPoolTelemetry,
 };
-use crate::{fmt_xsl, fmt_xsl_sym, short, ScrupleApp};
+use crate::{fmt_xsl, fmt_xsl_sym, short, ScrupleApp, Tab};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PoolNetSample {
@@ -188,6 +195,7 @@ fn is_valid_hex_64(s: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PoolSubTab {
     OverviewAndWorkers,
+    Directory,
     Blocks,
     Payouts,
     FleetAndScores,
@@ -940,6 +948,25 @@ impl ScrupleApp {
 
         let pool_hps_val = fmt_hashrate(merged.pool_hps as f64);
         let pool_hps_sub = fmt_pool_hashrate_subtitle(net_share_pct, net_hps, merged.unique_miners);
+        let (dir_snap, dir_err, dir_loading, dir_updated_unix) = self.pool_directory_snapshot();
+        let selected_dir_entry = selected_entry.as_ref().and_then(|e| {
+            dir_snap
+                .as_deref()
+                .and_then(|s| find_directory_entry_for_url(s, &e.url))
+                .cloned()
+        });
+        let selected_advisory = selected_entry.as_ref().and_then(|e| {
+            selected_pool_decentralization_advisory(
+                &e.url,
+                &e.name,
+                (net_share_pct > 0.0).then_some(net_share_pct),
+                dir_snap.as_deref(),
+            )
+        });
+        let has_dir_recommended = dir_snap
+            .as_deref()
+            .is_some_and(|s| s.pools.iter().any(is_pool_decentralization_recommended));
+        let dir_enabled = self.pool_directory_url.is_some();
 
         egui::ScrollArea::vertical()
             .id_salt("pool_tab_scroll")
@@ -963,7 +990,7 @@ impl ScrupleApp {
                             toolbar_row(
                                 ui,
                                 28.0,
-                                260.0,
+                                280.0,
                                 |ui| {
                                     let (ic_r, _) = ui.allocate_exact_size(
                                         Vec2::splat(16.0),
@@ -1015,10 +1042,48 @@ impl ScrupleApp {
                                                 p.warning,
                                                 false,
                                             )
+                                        } else if dir_loading && dir_enabled {
+                                            (
+                                                "Loading Directory…".to_string(),
+                                                p.info,
+                                                true,
+                                            )
                                         } else {
                                             ("No Pool Saved".to_string(), p.text_muted, false)
                                         };
                                     status_pill(ui, p, &badge_txt, badge_col, pulse);
+                                    if let Some(ref de) = selected_dir_entry {
+                                        if is_pool_decentralization_recommended(de) {
+                                            pill_badge(
+                                                ui,
+                                                p,
+                                                &format!(
+                                                    "Decentralized · {}/100 · {:.1}% net",
+                                                    de.decentralization.score,
+                                                    de.stats.network_share_pct
+                                                ),
+                                                p.success,
+                                            );
+                                        } else if de.stats.network_share_pct
+                                            >= POOL_DIRECTORY_SHARE_CAUTION_PCT
+                                        {
+                                            pill_badge(
+                                                ui,
+                                                p,
+                                                &format!(
+                                                    "High Share · {:.1}% net",
+                                                    de.stats.network_share_pct
+                                                ),
+                                                if de.stats.network_share_pct
+                                                    >= POOL_DIRECTORY_SHARE_WARNING_PCT
+                                                {
+                                                    p.danger
+                                                } else {
+                                                    p.warning
+                                                },
+                                            );
+                                        }
+                                    }
                                     if ws_snap.as_ref().is_some_and(|ps| ps.plaintext_ws)
                                         || selected_entry
                                             .as_ref()
@@ -1039,6 +1104,7 @@ impl ScrupleApp {
                                         .clicked()
                                     {
                                         self.pool_poller_wake.store(true, Ordering::Release);
+                                        self.pool_directory_wake.store(true, Ordering::Release);
                                     }
                                     if let Some(ref entry) = selected_entry {
                                         if wallet_open
@@ -1065,6 +1131,21 @@ impl ScrupleApp {
                                         }
                                     }
                                     ui.add_enabled_ui(!is_mining && !is_single, |ui| {
+                                        if has_dir_recommended
+                                            && small_pill_button(
+                                                ui,
+                                                p,
+                                                "Pick Decentralized",
+                                                Some(Icon::Shield),
+                                                Some(p.success),
+                                            )
+                                            .on_hover_text(
+                                                "Select a healthy TLS pool (<25% share) using inverse-share weighting from pools.scruple.money",
+                                            )
+                                            .clicked()
+                                        {
+                                            pool_btn = 4;
+                                        }
                                         if !self.saved_pools.is_empty()
                                             && small_pill_button(
                                                 ui,
@@ -1116,7 +1197,7 @@ impl ScrupleApp {
                             ui.add_space(10.0);
 
                             // Row 2: Saved Pool selector + Threads + Light/Full-Mem + worker summary | Start/Stop
-                            let combo_w = (ui.available_width() * 0.22).clamp(135.0, 215.0);
+                            let combo_w = (ui.available_width() * 0.24).clamp(140.0, 235.0);
                             toolbar_row(
                                 ui,
                                 34.0,
@@ -1130,11 +1211,19 @@ impl ScrupleApp {
                                             let selected_label = selected_entry
                                                 .as_ref()
                                                 .map(|e| {
-                                                    format!(
-                                                        "{} ({})",
-                                                        fit_str_middle(&e.name, 95.0, 7.2, 6),
-                                                        short(&e.url, 12)
-                                                    )
+                                                    if let Some(ref de) = selected_dir_entry {
+                                                        format!(
+                                                            "{} ({:.1}%)",
+                                                            fit_str_middle(&e.name, 105.0, 7.2, 6),
+                                                            de.stats.network_share_pct
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} ({})",
+                                                            fit_str_middle(&e.name, 95.0, 7.2, 6),
+                                                            short(&e.url, 12)
+                                                        )
+                                                    }
                                                 })
                                                 .unwrap_or_else(|| "No pools saved".to_string());
                                             let prev_pool_idx = self.selected_pool_idx;
@@ -1145,11 +1234,51 @@ impl ScrupleApp {
                                                     for (idx, entry) in
                                                         self.saved_pools.iter().enumerate()
                                                     {
-                                                        let lbl = format!(
-                                                            "{} — {}",
-                                                            entry.name,
-                                                            short(&entry.url, 20)
-                                                        );
+                                                        let lbl = if let Some(de) = dir_snap
+                                                            .as_deref()
+                                                            .and_then(|s| {
+                                                                find_directory_entry_for_url(
+                                                                    s,
+                                                                    &entry.url,
+                                                                )
+                                                            }) {
+                                                            let fee_pct =
+                                                                de.fee_bps as f64 / 100.0;
+                                                            let reg = de
+                                                                .regions
+                                                                .first()
+                                                                .map(String::as_str)
+                                                                .unwrap_or("GLOBAL");
+                                                            if is_pool_decentralization_recommended(
+                                                                de,
+                                                            ) {
+                                                                format!(
+                                                                    "{} · {:.1}% net · {:.2}% fee · {reg}",
+                                                                    entry.name,
+                                                                    de.stats.network_share_pct,
+                                                                    fee_pct
+                                                                )
+                                                            } else if de.stats.network_share_pct
+                                                                >= POOL_DIRECTORY_SHARE_CAUTION_PCT
+                                                            {
+                                                                format!(
+                                                                    "! {} · {:.1}% net (≥25%) · {reg}",
+                                                                    entry.name,
+                                                                    de.stats.network_share_pct
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{} · {} · {reg}",
+                                                                    entry.name, de.status
+                                                                )
+                                                            }
+                                                        } else {
+                                                            format!(
+                                                                "{} — {}",
+                                                                entry.name,
+                                                                short(&entry.url, 20)
+                                                            )
+                                                        };
                                                         ui.selectable_value(
                                                             &mut self.selected_pool_idx,
                                                             idx,
@@ -1258,6 +1387,7 @@ impl ScrupleApp {
                                         self.begin_add_pool();
                                     }
                                 }
+                                4 => self.pick_decentralized_pool(None, false),
                                 _ => {}
                             }
                             match pool_cmd {
@@ -1273,6 +1403,70 @@ impl ScrupleApp {
                             ui.add_enabled_ui(!is_mining && !is_single, |ui| {
                                 self.render_idle_mining_controls(ui, p);
                             });
+
+                            if self.saved_pools.is_empty() && self.pool_directory_url.is_some() {
+                                ui.add_space(8.0);
+                                inset_well(ui, p, |ui| {
+                                    toolbar_row(
+                                        ui,
+                                        24.0,
+                                        180.0,
+                                        |ui| {
+                                            if dir_loading {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Fetching decentralized pool recommendations from pools.scruple.money…",
+                                                    )
+                                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                                    .color(p.text_secondary),
+                                                );
+                                            } else if has_dir_recommended {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "No pools saved yet. Load healthy <25%-share pools from pools.scruple.money or add one manually below.",
+                                                    )
+                                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                                    .color(p.text_secondary),
+                                                );
+                                            } else if let Some(ref derr) = dir_err {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Could not load pools.scruple.money ({derr}). Add a pool manually below or retry."
+                                                    ))
+                                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                                    .color(p.warning),
+                                                );
+                                            }
+                                        },
+                                        |ui| {
+                                            if has_dir_recommended
+                                                && small_pill_button(
+                                                    ui,
+                                                    p,
+                                                    "Load Recommended",
+                                                    Some(Icon::Shield),
+                                                    Some(p.success),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.sync_recommended_pools_from_directory();
+                                            } else if !dir_loading
+                                                && small_pill_button(
+                                                    ui,
+                                                    p,
+                                                    "Retry Directory",
+                                                    Some(Icon::Refresh),
+                                                    Some(p.accent),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.pool_directory_wake
+                                                    .store(true, Ordering::Release);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
 
                             if (self.adding_pool || self.saved_pools.is_empty())
                                 && !is_mining
@@ -1303,6 +1497,89 @@ impl ScrupleApp {
                                 }
                             }
                         });
+
+                        // DECENTRALIZATION ADVISORY BANNER (shown if selected pool is concentrated/offline/plaintext)
+                        if let Some(ref advisory) = selected_advisory {
+                            let sev_col = match advisory.severity {
+                                PoolAdvisorySeverity::Critical => p.danger,
+                                PoolAdvisorySeverity::Warning | PoolAdvisorySeverity::Caution => {
+                                    p.warning
+                                }
+                            };
+                            egui::Frame::new()
+                                .fill(p.tint(sev_col))
+                                .stroke(Stroke::new(1.0, p.tint_border(sev_col)))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                        let (ic_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(16.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_icon(ui.painter(), ic_r, Icon::Alert, sev_col);
+                                        ui.label(
+                                            RichText::new(&advisory.title)
+                                                .font(FontId::new(13.0, font_bold()))
+                                                .color(sev_col),
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(&advisory.message)
+                                            .font(FontId::new(12.0, FontFamily::Proportional))
+                                            .color(p.text_primary),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                        if has_dir_recommended {
+                                            let switch_resp = action_button(
+                                                ui,
+                                                p,
+                                                "Switch to Smaller Pool",
+                                                Some(Icon::Shield),
+                                                ButtonTone::Primary,
+                                                !is_mining && !is_single,
+                                                false,
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Stop mining first to switch pools",
+                                            );
+                                            if switch_resp.clicked() {
+                                                self.pick_decentralized_pool(None, false);
+                                            }
+                                        }
+                                        if action_button(
+                                            ui,
+                                            p,
+                                            "Browse Recommended Pools",
+                                            Some(Icon::Pool),
+                                            ButtonTone::Secondary,
+                                            true,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.pool_sub_tab = PoolSubTab::Directory;
+                                        }
+                                        if action_button(
+                                            ui,
+                                            p,
+                                            "Try Solo Mining (0% fee)",
+                                            Some(Icon::Cpu),
+                                            ButtonTone::Subtle,
+                                            true,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.tab = Tab::SoloMiner;
+                                        }
+                                    });
+                                });
+                        }
 
                         // 4-TILE POOL KPI STRIP DIRECTLY ON CANVAS
                         metric_tile_grid(
@@ -1362,6 +1639,17 @@ impl ScrupleApp {
                             is_mining && ws_pool_active,
                         );
                     }
+                    PoolSubTab::Directory => {
+                        self.render_pool_directory_tab(
+                            ui,
+                            p,
+                            dir_snap.as_deref(),
+                            dir_err.as_deref(),
+                            dir_loading,
+                            dir_updated_unix,
+                            is_mining || is_single,
+                        );
+                    }
                     PoolSubTab::Blocks => {
                         let mut open_url: Option<String> = None;
                         render_pool_blocks_card(
@@ -1395,6 +1683,674 @@ impl ScrupleApp {
 
                 ui.add_space(8.0);
             });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pool_directory_tab(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        dir_snap: Option<&PoolDirectorySnapshot>,
+        dir_err: Option<&str>,
+        dir_loading: bool,
+        dir_updated_unix: u64,
+        mining_busy: bool,
+    ) {
+        let dir_enabled = self.pool_directory_url.is_some();
+        let Some(snap) = dir_snap else {
+            card(ui, p, |ui| {
+                toolbar_row(
+                    ui,
+                    26.0,
+                    180.0,
+                    |ui| {
+                        let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        paint_icon(ui.painter(), ic_r, Icon::Shield, p.accent);
+                        ui.label(
+                            RichText::new("Decentralized Pool Directory")
+                                .font(FontId::new(15.0, font_bold()))
+                                .color(p.text_primary),
+                        );
+                        if dir_loading {
+                            status_pill(ui, p, "Fetching…", p.info, true);
+                        } else if !dir_enabled {
+                            pill_badge(ui, p, "Mainnet Only", p.text_muted);
+                        } else {
+                            pill_badge(ui, p, "Offline", p.warning);
+                        }
+                    },
+                    |ui| {
+                        if explorer_link(
+                            ui,
+                            p,
+                            "pools.scruple.money",
+                            FontId::new(12.0, font_semibold()),
+                            p.text_secondary,
+                            "Open live pool decentralization tracker in your browser\nhttps://pools.scruple.money",
+                        )
+                        .clicked()
+                        {
+                            self.open_pools_directory_url(explorer::POOLS_DIRECTORY_WEB_URL);
+                        }
+                    },
+                );
+                ui.add_space(10.0);
+
+                if self.pool_directory_url.is_none() {
+                    ui.label(
+                        RichText::new(format!(
+                            "The live pool directory (pools.scruple.money) tracks Mainnet mining pools. You are currently running on {:?}. Add a custom pool profile in Overview & Workers or pass --pool-directory-url to connect a custom directory.",
+                            self.network
+                        ))
+                        .font(FontId::new(12.5, FontFamily::Proportional))
+                        .color(p.text_secondary),
+                    );
+                } else if dir_loading {
+                    ui.label(
+                        RichText::new(
+                            "Contacting pools.scruple.money for live pool telemetry, decentralization scores, and inverse-share recommendations…",
+                        )
+                        .font(FontId::new(12.5, FontFamily::Proportional))
+                        .color(p.text_secondary),
+                    );
+                } else {
+                    let msg = dir_err.unwrap_or("Unable to reach pools.scruple.money.");
+                    ui.label(
+                        RichText::new(format!(
+                            "Could not fetch live pool recommendations from pools.scruple.money: {msg}"
+                        ))
+                        .font(FontId::new(12.5, FontFamily::Proportional))
+                        .color(p.warning),
+                    );
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if self.pool_directory_url.is_some()
+                        && action_button(
+                            ui,
+                            p,
+                            "Retry Directory",
+                            Some(Icon::Refresh),
+                            ButtonTone::Primary,
+                            !dir_loading,
+                            false,
+                        )
+                        .clicked()
+                    {
+                        self.pool_directory_wake.store(true, Ordering::Release);
+                    }
+                    if action_button(
+                        ui,
+                        p,
+                        "Add Custom Pool",
+                        Some(Icon::Plus),
+                        ButtonTone::Secondary,
+                        !mining_busy,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.pool_sub_tab = PoolSubTab::OverviewAndWorkers;
+                        self.begin_add_pool();
+                    }
+                    if action_button(
+                        ui,
+                        p,
+                        "Solo Mine (0% fee)",
+                        Some(Icon::Cpu),
+                        ButtonTone::Subtle,
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.tab = Tab::SoloMiner;
+                    }
+                });
+            });
+            return;
+        };
+
+        let dec = &snap.decentralization;
+        let rec_count = snap
+            .pools
+            .iter()
+            .filter(|pool| is_pool_decentralization_recommended(pool))
+            .count();
+        let online_count = snap
+            .pools
+            .iter()
+            .filter(|pool| pool.status.eq_ignore_ascii_case("online"))
+            .count();
+
+        let (risk_label, risk_col) = match dec.risk_level.as_str() {
+            "critical" => ("Critical", p.danger),
+            "warning" => ("Warning", p.warning),
+            "caution" => ("Caution", p.warning),
+            _ => ("Healthy", p.success),
+        };
+        let top1_sub = if let Some(ref largest) = dec.largest_pool_name {
+            format!("Top: {largest} ({:.1}%)", dec.top1_share_pct)
+        } else {
+            format!("Top pool: {:.1}%", dec.top1_share_pct)
+        };
+        let rec_val = format!("{rec_count} / {online_count} online");
+        let solo_val = format!("{:.1}%", dec.solo_unknown_share_pct);
+        let solo_sub = format!("Tracked pools: {:.1}%", dec.tracked_pool_share_pct);
+        let hhi_val = format!("{}", dec.hhi_network);
+        let hhi_sub = if dec.hhi_network_label.is_empty() {
+            "<1500 healthy".to_string()
+        } else {
+            format!("{} · <1500 healthy", dec.hhi_network_label)
+        };
+
+        metric_tile_grid(
+            ui,
+            p,
+            &[
+                MetricTile {
+                    title: "Network Risk",
+                    value: risk_label,
+                    subtitle: Some(&top1_sub),
+                    accent: risk_col,
+                },
+                MetricTile {
+                    title: "Recommended Pools",
+                    value: &rec_val,
+                    subtitle: Some("TLS · synced · <25% share"),
+                    accent: p.success,
+                },
+                MetricTile {
+                    title: "Solo / Unknown",
+                    value: &solo_val,
+                    subtitle: Some(&solo_sub),
+                    accent: p.info,
+                },
+                MetricTile {
+                    title: "Network HHI",
+                    value: &hhi_val,
+                    subtitle: Some(&hhi_sub),
+                    accent: if dec.hhi_network < 1500 {
+                        p.success
+                    } else if dec.hhi_network < 2500 {
+                        p.warning
+                    } else {
+                        p.danger
+                    },
+                },
+            ],
+            155.0,
+        );
+
+        // DECENTRALIZATION CONTROLS, ALERTS & FILTERS CARD
+        let mut do_pick = false;
+        let mut do_sync = false;
+        let mut do_refresh = false;
+        let mut do_open_solo = false;
+        let mut open_web_url: Option<String> = None;
+
+        card(ui, p, |ui| {
+            let freshness = if dir_loading {
+                ("Refreshing…".to_string(), p.info, true)
+            } else if dir_updated_unix > 0 {
+                let age = now_unix_secs().saturating_sub(dir_updated_unix);
+                (
+                    format!("Live · {} ago", fmt_duration_short(age)),
+                    p.success,
+                    false,
+                )
+            } else {
+                ("Directory Ready".to_string(), p.success, false)
+            };
+
+            toolbar_row(
+                ui,
+                26.0,
+                230.0,
+                |ui| {
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    paint_icon(ui.painter(), ic_r, Icon::Shield, p.success);
+                    ui.label(
+                        RichText::new("Decentralization-First Recommendations")
+                            .font(FontId::new(14.5, font_bold()))
+                            .color(p.text_primary),
+                    );
+                    status_pill(ui, p, &freshness.0, freshness.1, freshness.2);
+                },
+                |ui| {
+                    if self.pool_directory_url.is_some()
+                        && small_pill_button(ui, p, "Refresh", Some(Icon::Refresh), None).clicked()
+                    {
+                        do_refresh = true;
+                    }
+                    if explorer_link(
+                        ui,
+                        p,
+                        "pools.scruple.money",
+                        FontId::new(12.0, font_semibold()),
+                        p.text_secondary,
+                        "Open live pool decentralization tracker in your browser\nhttps://pools.scruple.money",
+                    )
+                    .clicked()
+                    {
+                        open_web_url = Some(explorer::POOLS_DIRECTORY_WEB_URL.to_string());
+                    }
+                },
+            );
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Mining on healthy pools under 25% of network hashrate protects Scruple from 51% and censorship risk without reducing expected long-term XSL yield. Picking a pool below uses inverse-share weighting so smaller pools grow first.",
+                )
+                .font(FontId::new(12.0, FontFamily::Proportional))
+                .color(p.text_secondary),
+            );
+
+            if !dec.alerts.is_empty() {
+                ui.add_space(8.0);
+                for alert in dec.alerts.iter().take(2) {
+                    let col = if alert.level == "critical" {
+                        p.danger
+                    } else {
+                        p.warning
+                    };
+                    egui::Frame::new()
+                        .fill(p.tint(col))
+                        .stroke(Stroke::new(1.0, p.tint_border(col)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(&alert.title)
+                                    .font(FontId::new(12.0, font_bold()))
+                                    .color(col),
+                            );
+                            if !alert.message.is_empty() {
+                                ui.label(
+                                    RichText::new(&alert.message)
+                                        .font(FontId::new(11.5, FontFamily::Proportional))
+                                        .color(p.text_primary),
+                                );
+                            }
+                        });
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let pick_resp = action_button(
+                    ui,
+                    p,
+                    "Pick Decentralized Pool",
+                    Some(Icon::Shield),
+                    ButtonTone::Primary,
+                    !mining_busy && rec_count > 0,
+                    false,
+                )
+                .on_hover_text(
+                    "Select a healthy TLS pool (<25% share) using inverse-share weighting so miners spread across smaller pools",
+                )
+                .on_disabled_hover_text(if mining_busy {
+                    "Stop mining first to switch pools"
+                } else {
+                    "No recommended pools currently available"
+                });
+                if pick_resp.clicked() {
+                    do_pick = true;
+                }
+
+                let sync_resp = action_button(
+                    ui,
+                    p,
+                    "Sync Recommended to Saved",
+                    Some(Icon::Plus),
+                    ButtonTone::Secondary,
+                    !mining_busy && rec_count > 0,
+                    false,
+                )
+                .on_hover_text(
+                    "Merge all healthy <25%-share TLS pools into pools.json without overwriting existing profiles",
+                );
+                if sync_resp.clicked() {
+                    do_sync = true;
+                }
+
+                if action_button(
+                    ui,
+                    p,
+                    "Solo Mine (0% fee)",
+                    Some(Icon::Cpu),
+                    ButtonTone::Subtle,
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    do_open_solo = true;
+                }
+            });
+
+            ui.add_space(10.0);
+            hairline(ui, p);
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                segmented_control(
+                    ui,
+                    p,
+                    &mut self.pool_directory_region_filter,
+                    &[
+                        (PoolRegionFilter::Any, "All Regions"),
+                        (PoolRegionFilter::Us, "US"),
+                        (PoolRegionFilter::Eu, "EU"),
+                        (PoolRegionFilter::Global, "Global"),
+                    ],
+                );
+                segmented_control(
+                    ui,
+                    p,
+                    &mut self.pool_directory_recommended_only,
+                    &[(false, "All Pools"), (true, "Recommended (<25%)")],
+                );
+            });
+
+            if let Some(err) = dir_err {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Last refresh warning: {err}"))
+                        .font(FontId::new(11.5, FontFamily::Monospace))
+                        .color(p.warning),
+                );
+            }
+        });
+
+        if do_refresh {
+            self.pool_directory_wake.store(true, Ordering::Release);
+        }
+        if do_pick {
+            self.pick_decentralized_pool(Some(self.pool_directory_region_filter), false);
+        }
+        if do_sync {
+            self.sync_recommended_pools_from_directory();
+        }
+        if do_open_solo {
+            self.tab = Tab::SoloMiner;
+        }
+        if let Some(url) = open_web_url {
+            self.open_pools_directory_url(&url);
+        }
+
+        // RANKED POOL DIRECTORY LIST
+        let selected_key = self
+            .saved_pools
+            .get(self.selected_pool_idx)
+            .map(|e| canonical_pool_url_key(&e.url));
+        let saved_keys: std::collections::HashSet<String> = self
+            .saved_pools
+            .iter()
+            .map(|e| canonical_pool_url_key(&e.url))
+            .collect();
+
+        let filtered: Vec<&PoolDirectoryEntry> = snap
+            .pools
+            .iter()
+            .filter(|pool| self.pool_directory_region_filter.matches(pool))
+            .filter(|pool| {
+                !self.pool_directory_recommended_only || is_pool_decentralization_recommended(pool)
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            compact_card(ui, p, |ui| {
+                toolbar_row(
+                    ui,
+                    24.0,
+                    120.0,
+                    |ui| {
+                        ui.label(
+                            RichText::new(
+                                "No pools match the current region/recommendation filter.",
+                            )
+                            .font(FontId::new(12.5, FontFamily::Proportional))
+                            .color(p.text_muted),
+                        );
+                    },
+                    |ui| {
+                        if small_pill_button(ui, p, "Reset Filters", None, Some(p.accent)).clicked()
+                        {
+                            self.pool_directory_region_filter = PoolRegionFilter::Any;
+                            self.pool_directory_recommended_only = false;
+                        }
+                    },
+                );
+            });
+            return;
+        }
+
+        let mut use_pool: Option<PoolDirectoryEntry> = None;
+        let mut save_pool: Option<PoolDirectoryEntry> = None;
+        let mut jump_control = false;
+        let mut open_pool_web: Option<String> = None;
+
+        for pool in filtered {
+            let pool_key = canonical_pool_url_key(&pool.ws_url);
+            let is_selected = selected_key.as_deref() == Some(pool_key.as_str());
+            let is_saved = saved_keys.contains(&pool_key);
+            let is_rec = is_pool_decentralization_recommended(pool);
+            let is_online = pool.status.eq_ignore_ascii_case("online");
+            let share = pool.stats.network_share_pct;
+            let score = pool.decentralization.score;
+            let score_col = if score >= 75 {
+                p.success
+            } else if score >= 50 {
+                p.warning
+            } else {
+                p.danger
+            };
+
+            compact_card(ui, p, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                // Row 1: Name + badges | Score + Save/Use action
+                toolbar_row(
+                    ui,
+                    24.0,
+                    200.0,
+                    |ui| {
+                        if !pool.id.is_empty() {
+                            let detail_url = explorer::pools_directory_pool_url(&pool.id);
+                            if explorer_link(
+                                ui,
+                                p,
+                                &pool.name,
+                                FontId::new(13.5, font_bold()),
+                                p.text_primary,
+                                &format!("View {} on pools.scruple.money\n{detail_url}", pool.name),
+                            )
+                            .clicked()
+                            {
+                                open_pool_web = Some(detail_url);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(&pool.name)
+                                    .font(FontId::new(13.5, font_bold()))
+                                    .color(p.text_primary),
+                            );
+                        }
+
+                        if is_selected {
+                            pill_badge(ui, p, "Selected", p.accent);
+                        } else if is_saved {
+                            pill_badge(ui, p, "Saved", p.info);
+                        }
+
+                        if is_rec {
+                            pill_badge(ui, p, "Recommended", p.success);
+                        } else if !is_online {
+                            pill_badge(ui, p, "Offline", p.danger);
+                        } else if share >= POOL_DIRECTORY_SHARE_WARNING_PCT {
+                            pill_badge(ui, p, "≥33% Share", p.danger);
+                        } else if share >= POOL_DIRECTORY_SHARE_CAUTION_PCT {
+                            pill_badge(ui, p, "≥25% Share", p.warning);
+                        } else if !pool.tls {
+                            pill_badge(ui, p, "No TLS", p.warning);
+                        } else if !pool.decentralization.synced {
+                            pill_badge(ui, p, "Lagging", p.warning);
+                        }
+
+                        if pool.privacy_mode == "private" {
+                            pill_badge(ui, p, "Private", p.info);
+                        }
+                        if pool.tls {
+                            pill_badge(ui, p, "TLS", p.success);
+                        }
+                    },
+                    |ui| {
+                        if is_selected {
+                            if small_pill_button(
+                                ui,
+                                p,
+                                "Control →",
+                                Some(Icon::Pool),
+                                Some(p.accent),
+                            )
+                            .clicked()
+                            {
+                                jump_control = true;
+                            }
+                        } else {
+                            ui.add_enabled_ui(!mining_busy, |ui| {
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    "Use Pool",
+                                    Some(Icon::Check),
+                                    Some(if is_rec { p.success } else { p.warning }),
+                                )
+                                .on_disabled_hover_text("Stop mining first to switch pools")
+                                .clicked()
+                                {
+                                    use_pool = Some(pool.clone());
+                                }
+                                if !is_saved
+                                    && small_pill_button(ui, p, "Save", Some(Icon::Plus), None)
+                                        .on_disabled_hover_text(
+                                            "Stop mining first to edit saved pools",
+                                        )
+                                        .clicked()
+                                {
+                                    save_pool = Some(pool.clone());
+                                }
+                            });
+                        }
+                        pill_badge(ui, p, &format!("Score {score}/100"), score_col);
+                    },
+                );
+
+                // Row 2: Live telemetry summary
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
+                    let reg = if pool.region_label.is_empty() {
+                        pool.regions.join(", ")
+                    } else {
+                        pool.region_label.clone()
+                    };
+                    let fee_pct = pool.fee_bps as f64 / 100.0;
+                    let share_col = if share >= POOL_DIRECTORY_SHARE_WARNING_PCT {
+                        p.danger
+                    } else if share >= POOL_DIRECTORY_SHARE_CAUTION_PCT {
+                        p.warning
+                    } else {
+                        p.success
+                    };
+                    ui.label(
+                        RichText::new(format!("Share: {share:.2}%"))
+                            .font(FontId::new(11.5, font_semibold()))
+                            .color(share_col),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Hashrate: {}",
+                            fmt_hashrate(pool.stats.hashrate_hps as f64)
+                        ))
+                        .font(FontId::new(11.5, FontFamily::Monospace))
+                        .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Fee: {fee_pct:.2}%"))
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(p.text_secondary),
+                    );
+                    if pool.min_payout_grains > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Min: {} {TICKER}",
+                                fmt_xsl(pool.min_payout_grains)
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(p.text_secondary),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{}m / {}w · {} · {reg}",
+                            pool.stats.miners, pool.stats.workers, pool.payout_scheme
+                        ))
+                        .font(FontId::new(11.5, FontFamily::Proportional))
+                        .color(p.text_muted),
+                    );
+                });
+
+                // Row 3: Decentralization reasons & cautions
+                if !pool.decentralization.reasons.is_empty()
+                    || !pool.decentralization.caution_reasons.is_empty()
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
+                        for c in &pool.decentralization.caution_reasons {
+                            ui.label(
+                                RichText::new(format!("! {c}"))
+                                    .font(FontId::new(11.0, font_semibold()))
+                                    .color(
+                                        if share >= POOL_DIRECTORY_SHARE_WARNING_PCT || !is_online {
+                                            p.danger
+                                        } else {
+                                            p.warning
+                                        },
+                                    ),
+                            );
+                        }
+                        for r in pool.decentralization.reasons.iter().take(4) {
+                            ui.label(
+                                RichText::new(format!("✓ {r}"))
+                                    .font(FontId::new(11.0, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                            );
+                        }
+                    });
+                }
+            });
+        }
+
+        if let Some(entry) = use_pool {
+            self.use_directory_pool(&entry, true);
+        }
+        if let Some(entry) = save_pool {
+            self.save_directory_pool(&entry);
+        }
+        if jump_control {
+            self.pool_sub_tab = PoolSubTab::OverviewAndWorkers;
+        }
+        if let Some(url) = open_pool_web {
+            self.open_pools_directory_url(&url);
+        }
     }
 
     fn render_my_pool_workers_card(
