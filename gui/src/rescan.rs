@@ -24,7 +24,7 @@ use scruple::chain::ChainState;
 use scruple::crypto::Hash32;
 use scruple::p2p::NodeContext;
 use scruple::types::{OutPoint, Utxo};
-use scruple::wallet::{HdRescanSeed, KeyRecord, MAX_WALLET_KEYS};
+use scruple::wallet::{HdGapScanner, HdRescanSeed, KeyRecord, MAX_WALLET_KEYS};
 
 use crate::wallet_store::ActiveWallet;
 
@@ -105,6 +105,8 @@ pub struct RescanWorker {
     status: Arc<Mutex<RescanStatus>>,
     completions: Arc<Mutex<VecDeque<RescanCompletion>>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    #[cfg(test)]
+    pass_attempts: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -118,6 +120,53 @@ impl RescanWorker {
         gap_limit: u32,
         initial_wallet_gen: u64,
     ) -> Self {
+        Self::spawn_inner(
+            ctx,
+            active_wallet,
+            wallet_dirty,
+            force_history_rescan,
+            shared_stop,
+            gap_limit,
+            initial_wallet_gen,
+            AUTO_RESCAN_ERROR_BACKOFF,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_backoff(
+        ctx: Arc<NodeContext>,
+        active_wallet: Arc<Mutex<Option<ActiveWallet>>>,
+        wallet_dirty: Arc<AtomicBool>,
+        force_history_rescan: Arc<AtomicBool>,
+        shared_stop: Arc<AtomicBool>,
+        gap_limit: u32,
+        initial_wallet_gen: u64,
+        error_backoff: Duration,
+    ) -> Self {
+        Self::spawn_inner(
+            ctx,
+            active_wallet,
+            wallet_dirty,
+            force_history_rescan,
+            shared_stop,
+            gap_limit,
+            initial_wallet_gen,
+            error_backoff,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner(
+        ctx: Arc<NodeContext>,
+        active_wallet: Arc<Mutex<Option<ActiveWallet>>>,
+        wallet_dirty: Arc<AtomicBool>,
+        force_history_rescan: Arc<AtomicBool>,
+        shared_stop: Arc<AtomicBool>,
+        gap_limit: u32,
+        initial_wallet_gen: u64,
+        error_backoff: Duration,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wallet_gen = Arc::new(AtomicU64::new(initial_wallet_gen));
         let manual_requested = Arc::new(AtomicBool::new(false));
@@ -125,6 +174,7 @@ impl RescanWorker {
         let status = Arc::new(Mutex::new(RescanStatus::default()));
         let completions = Arc::new(Mutex::new(VecDeque::new()));
         let repaint_ctx = Arc::new(Mutex::new(None));
+        let pass_attempts = Arc::new(AtomicUsize::new(0));
 
         let worker_stop = Arc::clone(&stop);
         let worker_shared_stop = Arc::clone(&shared_stop);
@@ -134,6 +184,7 @@ impl RescanWorker {
         let worker_status = Arc::clone(&status);
         let worker_completions = Arc::clone(&completions);
         let worker_repaint = Arc::clone(&repaint_ctx);
+        let worker_attempts = Arc::clone(&pass_attempts);
 
         let handle = thread::spawn(move || {
             worker_loop(
@@ -149,7 +200,9 @@ impl RescanWorker {
                 worker_status,
                 worker_completions,
                 worker_repaint,
+                worker_attempts,
                 gap_limit.max(1),
+                error_backoff,
             );
         });
 
@@ -161,8 +214,15 @@ impl RescanWorker {
             status,
             completions,
             repaint_ctx,
+            #[cfg(test)]
+            pass_attempts,
             handle: Some(handle),
         }
+    }
+
+    #[cfg(test)]
+    fn pass_attempts(&self) -> usize {
+        self.pass_attempts.load(Ordering::Acquire)
     }
 
     pub fn set_repaint_ctx(&self, ctx: egui::Context) {
@@ -267,6 +327,7 @@ enum PassOutcome {
     Failed {
         latest: Option<ChainProbe>,
         error: String,
+        pending_disk_save: bool,
     },
 }
 
@@ -419,6 +480,7 @@ fn run_rescan_pass(
     expected_gen: u64,
     trigger: RescanTrigger,
     gap_limit: u32,
+    prior_unsaved: bool,
     stop: &AtomicBool,
     shared_stop: &AtomicBool,
     status: &Mutex<RescanStatus>,
@@ -442,6 +504,7 @@ fn run_rescan_pass(
                 return PassOutcome::Failed {
                     latest: None,
                     error: "active wallet lock poisoned".into(),
+                    pending_disk_save: prior_unsaved,
                 }
             }
         };
@@ -458,6 +521,7 @@ fn run_rescan_pass(
                 return PassOutcome::Failed {
                     latest: None,
                     error: format!("failed to decode wallet HD seed: {e}"),
+                    pending_disk_save: prior_unsaved,
                 }
             }
         };
@@ -507,6 +571,7 @@ fn run_rescan_pass(
         expected_gen,
         trigger,
         gap_limit,
+        prior_unsaved,
         &cancelled,
         status,
         repaint_ctx,
@@ -533,6 +598,7 @@ fn run_rescan_pass_inner<F>(
     expected_gen: u64,
     trigger: RescanTrigger,
     gap_limit: u32,
+    prior_unsaved: bool,
     cancelled: &F,
     status: &Mutex<RescanStatus>,
     repaint_ctx: &Mutex<Option<egui::Context>>,
@@ -541,6 +607,8 @@ fn run_rescan_pass_inner<F>(
 where
     F: Fn() -> bool + Sync,
 {
+    let mut needs_disk_save = prior_unsaved;
+
     // Phase 2: Query existing keys once under a brief `ctx.chain` lock.
     let batch0 = match query_chain_batch(ctx, &input.existing_all_hashes) {
         Ok(b) => b,
@@ -548,6 +616,7 @@ where
             return PassOutcome::Failed {
                 latest: None,
                 error,
+                pending_disk_save: needs_disk_save,
             };
         }
     };
@@ -567,137 +636,45 @@ where
     let mut pending_merge: Vec<KeyRecord> = Vec::new();
     let mut total_derived: usize = 0;
     let mut total_merged: usize = 0;
-    let mut needs_disk_save = false;
     let derived_counter = AtomicUsize::new(0);
 
     if input.is_hd {
         if let Some(ref seed) = input.hd_seed {
-            let max_existing_even = input
-                .existing_by_idx
-                .keys()
-                .copied()
-                .filter(|i| i % 2 == 0)
-                .max();
-            let max_existing_odd = input
-                .existing_by_idx
-                .keys()
-                .copied()
-                .filter(|i| i % 2 == 1)
-                .max();
-
-            let mut cur_even: u32 = 0;
-            let mut cur_odd: u32 = 1;
-            let mut consecutive_unused_even: u32 = 0;
-            let mut consecutive_unused_odd: u32 = 0;
-
-            while let Some(&hash) = input.existing_by_idx.get(&cur_even) {
-                if used_hashes.contains(&hash) {
-                    consecutive_unused_even = 0;
-                    highest_used_even = Some(cur_even);
-                } else {
-                    consecutive_unused_even = consecutive_unused_even.saturating_add(1);
-                }
-                match cur_even.checked_add(2) {
-                    Some(n) => cur_even = n,
-                    None => {
+            let mut scanner =
+                match HdGapScanner::new(gap_limit, &input.existing_by_idx, &used_hashes) {
+                    Ok(s) => s,
+                    Err(e) => {
                         return PassOutcome::Failed {
                             latest: Some(latest),
-                            error: "HD derivation index overflow".into(),
+                            error: e.to_string(),
+                            pending_disk_save: needs_disk_save,
                         };
                     }
-                }
-            }
-            while let Some(&hash) = input.existing_by_idx.get(&cur_odd) {
-                if used_hashes.contains(&hash) {
-                    consecutive_unused_odd = 0;
-                    highest_used_odd = Some(cur_odd);
-                } else {
-                    consecutive_unused_odd = consecutive_unused_odd.saturating_add(1);
-                }
-                match cur_odd.checked_add(2) {
-                    Some(n) => cur_odd = n,
-                    None => {
-                        return PassOutcome::Failed {
-                            latest: Some(latest),
-                            error: "HD derivation index overflow".into(),
-                        };
-                    }
-                }
-            }
+                };
+            highest_used_even = scanner.highest_used_even();
+            highest_used_odd = scanner.highest_used_odd();
 
-            while consecutive_unused_even < gap_limit
-                || consecutive_unused_odd < gap_limit
-                || max_existing_even.is_some_and(|m| cur_even <= m)
-                || max_existing_odd.is_some_and(|m| cur_odd <= m)
-            {
+            while !scanner.is_done() {
                 if cancelled() {
                     return PassOutcome::Cancelled;
                 }
 
-                let need_even = if consecutive_unused_even < gap_limit {
-                    (gap_limit - consecutive_unused_even) as usize
-                } else if let Some(m) = max_existing_even {
-                    if cur_even <= m {
-                        ((m - cur_even) / 2 + 1) as usize
-                    } else {
-                        0
+                let batch = match scanner.next_batch(&input.existing_by_idx) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => break,
+                    Err(e) => {
+                        return PassOutcome::Failed {
+                            latest: Some(latest),
+                            error: e.to_string(),
+                            pending_disk_save: needs_disk_save,
+                        };
                     }
-                } else {
-                    0
                 };
-                let need_odd = if consecutive_unused_odd < gap_limit {
-                    (gap_limit - consecutive_unused_odd) as usize
-                } else if let Some(m) = max_existing_odd {
-                    if cur_odd <= m {
-                        ((m - cur_odd) / 2 + 1) as usize
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-
-                let mut even_indices: Vec<u32> = Vec::with_capacity(need_even.min(1024));
-                let mut odd_indices: Vec<u32> = Vec::with_capacity(need_odd.min(1024));
-                let mut missing_indices: Vec<u32> =
-                    Vec::with_capacity((need_even + need_odd).min(2048));
-
-                for _ in 0..need_even {
-                    even_indices.push(cur_even);
-                    if !input.existing_by_idx.contains_key(&cur_even) {
-                        missing_indices.push(cur_even);
-                    }
-                    match cur_even.checked_add(2) {
-                        Some(n) => cur_even = n,
-                        None => {
-                            return PassOutcome::Failed {
-                                latest: Some(latest),
-                                error: "HD derivation index overflow".into(),
-                            };
-                        }
-                    }
-                }
-
-                for _ in 0..need_odd {
-                    odd_indices.push(cur_odd);
-                    if !input.existing_by_idx.contains_key(&cur_odd) {
-                        missing_indices.push(cur_odd);
-                    }
-                    match cur_odd.checked_add(2) {
-                        Some(n) => cur_odd = n,
-                        None => {
-                            return PassOutcome::Failed {
-                                latest: Some(latest),
-                                error: "HD derivation index overflow".into(),
-                            };
-                        }
-                    }
-                }
 
                 if input
                     .existing_keys_len
                     .saturating_add(total_derived)
-                    .saturating_add(missing_indices.len())
+                    .saturating_add(batch.missing_indices.len())
                     > MAX_WALLET_KEYS
                 {
                     return PassOutcome::Failed {
@@ -705,13 +682,14 @@ where
                         error: format!(
                             "wallet key count would exceed safety limit ({MAX_WALLET_KEYS})"
                         ),
+                        pending_disk_save: needs_disk_save,
                     };
                 }
 
                 // Derive missing SQIsign keys in parallel with ZERO locks held.
                 let Some(derived_batch) = derive_indices_parallel(
                     seed,
-                    &missing_indices,
+                    &batch.missing_indices,
                     cancelled,
                     &derived_counter,
                     status,
@@ -728,6 +706,7 @@ where
                             return PassOutcome::Failed {
                                 latest: Some(latest),
                                 error: format!("derived key addr_hash failed: {e}"),
+                                pending_disk_save: needs_disk_save,
                             };
                         }
                     };
@@ -751,6 +730,7 @@ where
                             return PassOutcome::Failed {
                                 latest: Some(latest),
                                 error,
+                                pending_disk_save: needs_disk_save,
                             };
                         }
                     };
@@ -763,35 +743,14 @@ where
                     used_hashes.extend(batch_res.seen);
                 }
 
-                for idx in even_indices {
-                    if let Some(&hash) = input.existing_by_idx.get(&idx) {
-                        if used_hashes.contains(&hash) {
-                            consecutive_unused_even = 0;
-                            highest_used_even = Some(idx);
-                        } else {
-                            consecutive_unused_even = consecutive_unused_even.saturating_add(1);
-                        }
-                    }
-                }
-                for idx in odd_indices {
-                    if let Some(&hash) = input.existing_by_idx.get(&idx) {
-                        if used_hashes.contains(&hash) {
-                            consecutive_unused_odd = 0;
-                            highest_used_odd = Some(idx);
-                        } else {
-                            consecutive_unused_odd = consecutive_unused_odd.saturating_add(1);
-                        }
-                    }
-                }
+                scanner.apply_batch(&batch, &input.existing_by_idx, &used_hashes);
+                highest_used_even = scanner.highest_used_even();
+                highest_used_odd = scanner.highest_used_odd();
 
                 // If more batches remain and we already found live coins, progressively merge
                 // keys into memory so the user sees their balance climbing live during long
                 // catch-up rescans while deferring disk encryption/write to a single save at end.
-                let will_continue = consecutive_unused_even < gap_limit
-                    || consecutive_unused_odd < gap_limit
-                    || max_existing_even.is_some_and(|m| cur_even <= m)
-                    || max_existing_odd.is_some_and(|m| cur_odd <= m);
-                if will_continue && batch_found_utxos > 0 && !pending_merge.is_empty() {
+                if !scanner.is_done() && batch_found_utxos > 0 && !pending_merge.is_empty() {
                     let to_merge = std::mem::take(&mut pending_merge);
                     let mut guard = match active_wallet.lock() {
                         Ok(g) => g,
@@ -799,6 +758,7 @@ where
                             return PassOutcome::Failed {
                                 latest: Some(latest),
                                 error: "active wallet lock poisoned".into(),
+                                pending_disk_save: needs_disk_save,
                             };
                         }
                     };
@@ -827,6 +787,7 @@ where
                             return PassOutcome::Failed {
                                 latest: Some(latest),
                                 error: e.to_string(),
+                                pending_disk_save: needs_disk_save,
                             };
                         }
                     }
@@ -861,6 +822,7 @@ where
                 return PassOutcome::Failed {
                     latest: Some(latest),
                     error: "active wallet lock poisoned".into(),
+                    pending_disk_save: needs_disk_save,
                 };
             }
         };
@@ -882,11 +844,19 @@ where
             ) {
                 Ok(merge) => {
                     total_merged += merge.merged_keys;
-                    if merge.merged_keys > 0 || merge.indices_advanced || needs_disk_save {
+                    if merge.merged_keys > 0 || merge.indices_advanced {
+                        needs_disk_save = true;
+                        // Mark dirty BEFORE attempting disk persistence so the UI snapshot always
+                        // reflects in-memory discovered keys even if `save_locked()` fails and
+                        // must be retried on a subsequent pass.
+                        wallet_dirty.store(true, Ordering::Release);
+                    }
+                    if needs_disk_save {
                         if let Err(e) = aw.save_locked() {
                             return PassOutcome::Failed {
                                 latest: Some(latest),
                                 error: format!("save wallet after rescan failed: {e}"),
+                                pending_disk_save: true,
                             };
                         }
                     }
@@ -895,13 +865,14 @@ where
                     return PassOutcome::Failed {
                         latest: Some(latest),
                         error: e.to_string(),
+                        pending_disk_save: needs_disk_save,
                     };
                 }
             }
         }
     }
 
-    if total_merged > 0 || trigger == RescanTrigger::Manual {
+    if total_merged > 0 || prior_unsaved || trigger == RescanTrigger::Manual {
         wallet_dirty.store(true, Ordering::Release);
     }
     if trigger == RescanTrigger::Manual {
@@ -935,14 +906,18 @@ fn worker_loop(
     status: Arc<Mutex<RescanStatus>>,
     completions: Arc<Mutex<VecDeque<RescanCompletion>>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    pass_attempts: Arc<AtomicUsize>,
     gap_limit: u32,
+    error_backoff: Duration,
 ) {
     let mut tracked_wallet_gen: Option<u64> = None;
+    let mut watermarks_gen: Option<u64> = None;
     let mut last_scanned_tip: Option<Hash32> = None;
     let mut last_scanned_height: u64 = 0;
     let mut last_scanned_mempool_fp: u64 = 0;
     let mut last_scan_at: Option<Instant> = None;
     let mut last_error_at: Option<Instant> = None;
+    let mut pending_disk_save = false;
     let mut blocked_since: Option<Instant> = None;
 
     let should_stop = || stop.load(Ordering::Acquire) || shared_stop.load(Ordering::Acquire);
@@ -958,11 +933,13 @@ fn worker_loop(
 
         let Some(is_hd) = wallet_kind else {
             tracked_wallet_gen = None;
+            watermarks_gen = None;
             last_scanned_tip = None;
             last_scanned_height = 0;
             last_scanned_mempool_fp = 0;
             last_scan_at = None;
             last_error_at = None;
+            pending_disk_save = false;
             blocked_since = None;
             manual_requested.store(false, Ordering::Release);
             {
@@ -979,16 +956,19 @@ fn worker_loop(
             continue;
         };
 
-        // Reset per-wallet watermarks immediately when the wallet changed.
-        let wallet_changed = tracked_wallet_gen != Some(current_gen);
-        if wallet_changed {
+        // Reset per-wallet watermarks once when a new wallet generation is first observed
+        // (preserving `blocked_since` across repeated `WouldBlock` probes during IBD).
+        if watermarks_gen != Some(current_gen) {
+            watermarks_gen = Some(current_gen);
             last_scanned_tip = None;
             last_scanned_height = 0;
             last_scanned_mempool_fp = 0;
             last_scan_at = None;
             last_error_at = None;
+            pending_disk_save = false;
             blocked_since = None;
         }
+        let wallet_changed = tracked_wallet_gen != Some(current_gen);
 
         let manual_pending = manual_requested.load(Ordering::Acquire);
 
@@ -1030,7 +1010,7 @@ fn worker_loop(
 
         {
             let mut st = status.lock().unwrap();
-            st.waiting_for_sync = is_hd && (is_syncing || tip_unscanned);
+            st.waiting_for_sync = is_hd && (is_syncing || tip_unscanned || pending_disk_save);
         }
 
         let trigger = if manual_requested.swap(false, Ordering::AcqRel) {
@@ -1038,8 +1018,11 @@ fn worker_loop(
         } else if !is_hd {
             tracked_wallet_gen = Some(current_gen);
             None
-        } else if last_error_at.is_some_and(|t| t.elapsed() < AUTO_RESCAN_ERROR_BACKOFF) {
+        } else if last_error_at.is_some_and(|t| t.elapsed() < error_backoff) {
             None
+        } else if pending_disk_save {
+            // Retry persisting keys that were merged in memory after an earlier `save_locked` failure.
+            Some(RescanTrigger::Auto)
         } else if probe.height == 0 && probe.mempool_len == 0 {
             // Empty genesis chain with empty mempool: nothing can match yet; wait for first block/tx.
             tracked_wallet_gen = Some(current_gen);
@@ -1071,6 +1054,7 @@ fn worker_loop(
             continue;
         };
 
+        pass_attempts.fetch_add(1, Ordering::AcqRel);
         match run_rescan_pass(
             &ctx,
             &active_wallet,
@@ -1080,6 +1064,7 @@ fn worker_loop(
             current_gen,
             trigger,
             gap_limit,
+            pending_disk_save,
             &stop,
             &shared_stop,
             &status,
@@ -1105,6 +1090,7 @@ fn worker_loop(
                 last_scanned_mempool_fp = pass_start.mempool_fp;
                 last_scan_at = Some(Instant::now());
                 last_error_at = None;
+                pending_disk_save = false;
 
                 let still_syncing = latest.height < latest.header_height
                     || latest.height == 0
@@ -1137,7 +1123,15 @@ fn worker_loop(
                     continue;
                 }
             }
-            PassOutcome::Failed { latest, error } => {
+            PassOutcome::Failed {
+                latest,
+                error,
+                pending_disk_save: failed_unsaved,
+            } => {
+                // Mark `tracked_wallet_gen` on failure too so `wallet_changed` does not clear
+                // `last_error_at` and bypass `error_backoff` in a hot loop.
+                tracked_wallet_gen = Some(current_gen);
+                pending_disk_save |= failed_unsaved;
                 last_error_at = Some(Instant::now());
                 if trigger == RescanTrigger::Manual {
                     let mut q = completions.lock().unwrap();
@@ -1628,6 +1622,262 @@ mod tests {
             }),
             "mempool tx to index 12 must trigger lookahead top-up to index 16"
         );
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn failed_initial_rescan_respects_backoff_and_save_failure_retries_until_persisted() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (mut pc1, phrase) = Wallet::create_new();
+        let h0 = pc1.keys[0].addr_hash().unwrap();
+        let h2 = pc1.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let h4 = pc1.try_next_receive_address().unwrap().addr_hash().unwrap();
+        chain.mine_one_block(h0, &mut pow).unwrap();
+        chain.mine_one_block(h2, &mut pow).unwrap();
+        chain.mine_one_block(h4, &mut pow).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_save_retry_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Place a non-empty directory at `wallet_path` so `WalletFileLock::acquire(&wallet_path)`
+        // (which locks `<wallet_path>.lock`) succeeds while `save_locked()` fails atomically on
+        // rename across all platforms and user privileges.
+        let wallet_path = tmp.join("pc3_save_fail.json");
+        fs::create_dir_all(&wallet_path).unwrap();
+        fs::write(wallet_path.join("blocker"), b"block-rename").unwrap();
+
+        let pass = Zeroizing::new("retry-secret-pass".to_string());
+        let pc3_initial = Wallet::from_mnemonic(&phrase, 1).unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "pc3_save_fail".into(),
+            path: wallet_path.clone(),
+            encrypted: true,
+            passphrase: Some(pass.clone()),
+            wallet: pc3_initial,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let backoff = Duration::from_millis(600);
+        let mut worker = RescanWorker::spawn_with_backoff(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            2,
+            1,
+            backoff,
+        );
+
+        // 1) Initial auto-rescan discovers keys in memory, marks `wallet_dirty`, and fails on save.
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                worker.pass_attempts() >= 1
+                    && !worker.is_in_progress()
+                    && wallet_dirty.load(Ordering::Acquire)
+            }),
+            "initial failing rescan pass did not run and mark wallet_dirty"
+        );
+        assert_eq!(worker.pass_attempts(), 1);
+        assert_eq!(
+            worker.status().last_completed_height,
+            None,
+            "failed save must not mark pass completed"
+        );
+        assert!(
+            active_wallet
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .wallet
+                .address_hashes()
+                .unwrap()
+                .contains(&h4),
+            "discovered keys must already be present in memory"
+        );
+
+        // 2) Blocking #1 regression check: worker MUST obey backoff (no hot-looping!).
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            worker.pass_attempts(),
+            1,
+            "failed initial auto-rescan must respect error_backoff instead of hot-looping"
+        );
+
+        // Manual rescan failure must also respect backoff without triggering an immediate Auto retry.
+        worker.request_manual();
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                worker.pass_attempts() >= 2 && !worker.is_in_progress()
+            }),
+            "manual retry attempt did not run"
+        );
+        let manual_events = worker.drain_completions();
+        assert!(
+            manual_events
+                .iter()
+                .any(|e| e.trigger == RescanTrigger::Manual && e.error.is_some()),
+            "manual save failure must surface an error completion: {manual_events:?}"
+        );
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            worker.pass_attempts(),
+            2,
+            "failed manual rescan must not fall into an immediate auto retry"
+        );
+
+        // 3) Blocking #2 regression check: remove the blocker so disk becomes writable again.
+        //    Even though the chain tip has NOT changed and all keys are already merged in memory,
+        //    `pending_disk_save` MUST trigger a retry after backoff and persist the wallet cleanly.
+        fs::remove_dir_all(&wallet_path).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                worker.status().last_completed_height == Some(3) && !worker.is_in_progress()
+            }),
+            "worker did not retry and complete pending disk save: {:?}",
+            worker.status()
+        );
+
+        let reloaded = Wallet::load(&wallet_path, Some(pass.as_str()))
+            .expect("wallet must now exist and decrypt cleanly on disk");
+        let reloaded_hashes = reloaded.address_hashes().unwrap();
+        assert!(reloaded_hashes.contains(&h0));
+        assert!(reloaded_hashes.contains(&h2));
+        assert!(reloaded_hashes.contains(&h4));
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rescan_worker_discovers_coins_past_five_spent_addresses_with_gap_limit_three() {
+        let mut params = NetworkParams::for_network(Network::Devnet);
+        params.coinbase_maturity = 1;
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (mut orig, phrase) = Wallet::create_new();
+        let burn_addr = [0xEE; 32];
+
+        // Mine 5 consecutive receive addresses (even indices 0, 2, 4, 6, 8) and spend ALL 5 so
+        // none of them hold live UTXOs anymore (gap_limit = 3 would stop early without SEEN_ADDRS).
+        for idx in (0u32..=8).step_by(2) {
+            let rec = orig
+                .keys
+                .iter()
+                .find(|k| k.index == Some(idx))
+                .cloned()
+                .unwrap_or_else(|| orig.try_next_receive_address().unwrap());
+            chain
+                .mine_one_block(rec.addr_hash().unwrap(), &mut pow)
+                .unwrap();
+        }
+        chain.mine_one_block(burn_addr, &mut pow).unwrap();
+
+        let to_spend = chain.utxos_for_addresses(&orig.address_hashes().unwrap());
+        assert_eq!(to_spend.len(), 5);
+        let (tx, _) = orig
+            .build_and_sign_tx_coin_control(
+                &to_spend,
+                scruple::params::ADDR_VERSION_SQISIGN_L1,
+                burn_addr,
+                None,
+                scruple::params::MIN_RELAY_FEE_PER_BYTE,
+                None,
+                |_| false,
+            )
+            .unwrap();
+        chain.add_to_mempool(tx).unwrap();
+        chain.mine_one_block(burn_addr, &mut pow).unwrap();
+        assert!(chain
+            .utxos_for_addresses(&orig.address_hashes().unwrap())
+            .is_empty());
+
+        // Mine 2 more blocks to higher receive indices (10 and 12) beyond the 5-address spent gap.
+        let rec10 = orig.try_next_receive_address().unwrap();
+        assert_eq!(rec10.index, Some(10));
+        let rec12 = orig.try_next_receive_address().unwrap();
+        assert_eq!(rec12.index, Some(12));
+        chain
+            .mine_one_block(rec10.addr_hash().unwrap(), &mut pow)
+            .unwrap();
+        chain
+            .mine_one_block(rec12.addr_hash().unwrap(), &mut pow)
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_5_spent_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wallet_path = tmp.join("recovered.json");
+        let recovered = Wallet::from_mnemonic(&phrase, 3).unwrap();
+        recovered.save(&wallet_path).unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "recovered".into(),
+            path: wallet_path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet: recovered,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut worker = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            3,
+            1,
+        );
+
+        assert!(
+            wait_until(Duration::from_secs(30), || {
+                let st = worker.status();
+                st.last_completed_height == Some(9) && !st.in_progress
+            }),
+            "production RescanWorker did not discover coins past 5-address spent gap: {:?}",
+            worker.status()
+        );
+        let completions = worker.drain_completions();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].matched_utxos, 2);
+        assert_eq!(completions[0].total_balance, 2 * BLOCK_REWARD);
+        assert!(!completions[0].is_syncing());
 
         worker.shutdown();
         ctx.shutdown();

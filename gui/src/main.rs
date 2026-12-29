@@ -1163,6 +1163,9 @@ impl ScrupleApp {
                 None
             }
         };
+        // Bump generation again AFTER clearing `active_wallet` (matching `set_active_wallet`) so
+        // any worker pass that woke between the first bump and `guard.take()` cancels promptly.
+        self.rescan.notify_wallet_changed();
         self.multisig.reset_wizard_and_secrets();
         self.ecash.close_and_zeroize();
         self.view = WalletViewState::default();
