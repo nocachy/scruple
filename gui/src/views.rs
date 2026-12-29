@@ -965,7 +965,7 @@ impl ScrupleApp {
             ),
             Tab::Pool => (
                 "Mining Pool",
-                "Pool profiles, payout threshold progress, connected workers, and round telemetry",
+                "Decentralized pool directory, profiles, payout progress, connected workers, and round telemetry",
             ),
             Tab::Node => match self.node_sub_view {
                 NodeSubView::Peers => (
@@ -1065,9 +1065,10 @@ impl ScrupleApp {
                 &mut self.pool_sub_tab,
                 &[
                     (PoolSubTab::OverviewAndWorkers, "Overview & Workers"),
-                    (PoolSubTab::Blocks, "Pool Blocks"),
-                    (PoolSubTab::Payouts, "Batch Payouts"),
-                    (PoolSubTab::FleetAndScores, "Fleet & High Scores"),
+                    (PoolSubTab::Directory, "Recommended"),
+                    (PoolSubTab::Blocks, "Blocks"),
+                    (PoolSubTab::Payouts, "Payouts"),
+                    (PoolSubTab::FleetAndScores, "Fleet & Scores"),
                 ],
             );
         } else if self.tab == Tab::Node {

@@ -14,6 +14,7 @@ mod miner;
 mod multisig;
 mod multisig_view;
 mod pairing;
+mod pool_directory;
 mod pool_view;
 mod power;
 mod qr_uri;
@@ -59,10 +60,14 @@ use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
 use byoe::ByoeWizardState;
 use ecash::{EcashUiState, MoneyPocket};
 use miner::{
-    load_saved_pools, save_pools_atomic, spawn_continuous_miner, spawn_gui_pool_miner,
+    load_saved_pools_with_origin, save_pools_atomic, spawn_continuous_miner, spawn_gui_pool_miner,
     spawn_single_block_miner, MinerControl, MinerSettings, SavedPoolEntry,
 };
 use multisig::MultisigState;
+use pool_directory::{
+    build_prepopulated_saved_pools, directory_entry_to_saved_pool, merge_recommended_saved_pools,
+    resolve_pool_directory_url, spawn_pool_directory_poller, PoolDirectoryShared, PoolRegionFilter,
+};
 use pool_view::PoolSubTab;
 use power::ActivityGuard;
 use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
@@ -142,6 +147,9 @@ struct Args {
     /// Optional persistent RPC auth token (or path to a 0600 token file) instead of rotating `.cookie` on restart; must be >= 32 non-whitespace ASCII chars (prefer a file path or $SCRUPLE_RPC_TOKEN)
     #[arg(long)]
     rpc_token: Option<String>,
+    /// Optional pool directory API base URL (defaults to https://pools.scruple.money on mainnet, disabled on testnet/devnet; pass `off` to disable)
+    #[arg(long)]
+    pool_directory_url: Option<String>,
 }
 
 // ---------------------------------------------------------------- formatting & helpers
@@ -626,6 +634,17 @@ pub(crate) struct ScrupleApp {
     pub(crate) pool_poller_wake: Arc<AtomicBool>,
     pool_poller_exited: Arc<AtomicBool>,
     pool_poller_handle: Option<JoinHandle<()>>,
+    pub(crate) pool_directory_url: Option<String>,
+    pub(crate) pool_directory_active: Arc<AtomicBool>,
+    pub(crate) pool_directory_needs_prepopulate: Arc<AtomicBool>,
+    pub(crate) pool_directory_state: Arc<Mutex<PoolDirectoryShared>>,
+    pub(crate) pool_directory_wake: Arc<AtomicBool>,
+    pool_directory_exited: Arc<AtomicBool>,
+    pool_directory_handle: Option<JoinHandle<()>>,
+    pub(crate) pool_directory_region_filter: PoolRegionFilter,
+    pub(crate) pool_directory_recommended_only: bool,
+    pub(crate) pool_directory_last_picked_url: Option<String>,
+    pool_directory_applied_gen: u64,
     pub(crate) pool_account_opt_in_url: Option<String>,
     pub(crate) snapshot_stop: Arc<AtomicBool>,
     pub(crate) snapshot_handle: Option<JoinHandle<()>>,
@@ -679,6 +698,7 @@ pub(crate) struct ScrupleApp {
 }
 
 impl ScrupleApp {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: Arc<NodeContext>,
@@ -690,6 +710,33 @@ impl ScrupleApp {
         network: Network,
         rpc_addr: String,
         initial_tab: Tab,
+    ) -> Self {
+        Self::new_with_pool_directory(
+            ctx,
+            data_dir,
+            wallets_dir,
+            explicit_wallet_path,
+            initial_wallet,
+            initial_unlock_dialog,
+            network,
+            rpc_addr,
+            initial_tab,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_pool_directory(
+        ctx: Arc<NodeContext>,
+        data_dir: PathBuf,
+        wallets_dir: PathBuf,
+        explicit_wallet_path: Option<PathBuf>,
+        initial_wallet: Option<ActiveWallet>,
+        initial_unlock_dialog: Option<(String, PathBuf)>,
+        network: Network,
+        rpc_addr: String,
+        initial_tab: Tab,
+        pool_directory_override: Option<String>,
     ) -> Self {
         let static_info = {
             let c = ctx.chain.lock().unwrap();
@@ -735,7 +782,7 @@ impl ScrupleApp {
             error: None,
         });
 
-        let saved_pools = load_saved_pools(&data_dir);
+        let (saved_pools, pools_file_existed) = load_saved_pools_with_origin(&data_dir);
         let pool_poller_active = Arc::new(AtomicBool::new(initial_tab == Tab::Pool));
         let pool_poller_state = Arc::new(Mutex::new(PoolPollerShared::default()));
         let pool_poller_wake = Arc::new(AtomicBool::new(false));
@@ -747,6 +794,26 @@ impl ScrupleApp {
             Arc::clone(&pool_poller_wake),
             Arc::clone(&snapshot_stop),
             Arc::clone(&pool_poller_exited),
+        );
+
+        let pool_directory_url =
+            resolve_pool_directory_url(network, pool_directory_override.as_deref());
+        let pool_directory_active = Arc::new(AtomicBool::new(initial_tab == Tab::Pool));
+        let pool_directory_needs_prepopulate = Arc::new(AtomicBool::new(
+            !pools_file_existed && saved_pools.is_empty() && pool_directory_url.is_some(),
+        ));
+        let pool_directory_state = Arc::new(Mutex::new(PoolDirectoryShared::default()));
+        let pool_directory_wake = Arc::new(AtomicBool::new(false));
+        let pool_directory_exited = Arc::new(AtomicBool::new(false));
+        let pool_directory_handle = spawn_pool_directory_poller(
+            pool_directory_url.clone(),
+            network,
+            Arc::clone(&pool_directory_state),
+            Arc::clone(&pool_directory_active),
+            Arc::clone(&pool_directory_needs_prepopulate),
+            Arc::clone(&pool_directory_wake),
+            Arc::clone(&snapshot_stop),
+            Arc::clone(&pool_directory_exited),
         );
 
         let default_pocket = if network.ecash_supported() {
@@ -776,6 +843,17 @@ impl ScrupleApp {
             pool_poller_wake,
             pool_poller_exited,
             pool_poller_handle: Some(pool_poller_handle),
+            pool_directory_url,
+            pool_directory_active,
+            pool_directory_needs_prepopulate,
+            pool_directory_state,
+            pool_directory_wake,
+            pool_directory_exited,
+            pool_directory_handle: Some(pool_directory_handle),
+            pool_directory_region_filter: PoolRegionFilter::Any,
+            pool_directory_recommended_only: false,
+            pool_directory_last_picked_url: None,
+            pool_directory_applied_gen: 0,
             pool_account_opt_in_url: None,
             snapshot_stop,
             snapshot_handle: Some(snapshot_handle),
@@ -854,6 +932,12 @@ impl ScrupleApp {
 
     pub(crate) fn open_explorer_url(&mut self, url: &str) {
         if let Err(e) = explorer::open_explorer_url(url) {
+            self.set_err(e);
+        }
+    }
+
+    pub(crate) fn open_pools_directory_url(&mut self, url: &str) {
+        if let Err(e) = explorer::open_pools_directory_url(url) {
             self.set_err(e);
         }
     }
@@ -1415,6 +1499,8 @@ impl ScrupleApp {
         }
         self.saved_pools = next_pools;
         self.selected_pool_idx = next_selected;
+        self.pool_directory_needs_prepopulate
+            .store(false, Ordering::Release);
         self.adding_pool = false;
         self.editing_pool_idx = None;
         self.new_pool_name.clear();
@@ -1459,12 +1545,297 @@ impl ScrupleApp {
             }
             self.saved_pools = next_pools;
             self.selected_pool_idx = next_selected;
+            self.pool_directory_needs_prepopulate
+                .store(false, Ordering::Release);
             self.adding_pool = false;
             self.editing_pool_idx = None;
             self.pool_hashrate_history.clear();
             self.sync_pool_visualizer_target();
             self.set_ok(format!("Removed pool profile `{}`.", removed.name));
         }
+    }
+
+    pub(crate) fn pool_directory_snapshot(
+        &self,
+    ) -> (
+        Option<Arc<scruple::pool::PoolDirectorySnapshot>>,
+        Option<String>,
+        bool,
+        u64,
+    ) {
+        let g = self.pool_directory_state.lock().unwrap();
+        (
+            g.snapshot.clone(),
+            g.last_error.clone(),
+            g.loading,
+            g.last_updated_unix,
+        )
+    }
+
+    /// Apply one-time decentralized pool prepopulation when `pools.json` was missing at startup
+    /// and a live `pools.scruple.money` snapshot arrives.
+    pub(crate) fn poll_pool_directory_prepopulate(&mut self) {
+        let (gen, snap_opt) = {
+            let g = self.pool_directory_state.lock().unwrap();
+            (g.generation, g.snapshot.clone())
+        };
+        if gen == self.pool_directory_applied_gen {
+            return;
+        }
+        self.pool_directory_applied_gen = gen;
+
+        if !self
+            .pool_directory_needs_prepopulate
+            .load(Ordering::Acquire)
+        {
+            return;
+        }
+        let is_mining = self.miner.running.load(Ordering::Relaxed);
+        let is_single = self.miner.single_running.load(Ordering::Relaxed);
+        if !self.saved_pools.is_empty() || self.adding_pool || is_mining || is_single {
+            self.pool_directory_needs_prepopulate
+                .store(false, Ordering::Release);
+            return;
+        }
+        let Some(snap) = snap_opt else {
+            return;
+        };
+        let (entries, picked) = build_prepopulated_saved_pools(&snap);
+        if entries.is_empty() {
+            return;
+        }
+        if let Err(e) = save_pools_atomic(&self.data_dir, &entries) {
+            self.set_err(format!("Failed to save prepopulated pools: {e}"));
+            return;
+        }
+        let count = entries.len();
+        self.saved_pools = entries;
+        self.selected_pool_idx = 0;
+        self.pool_directory_needs_prepopulate
+            .store(false, Ordering::Release);
+        self.pool_directory_last_picked_url = picked.as_ref().map(|p| p.ws_url.clone());
+        self.pool_hashrate_history.clear();
+        self.sync_pool_visualizer_target();
+        self.pool_poller_wake.store(true, Ordering::Release);
+
+        if self.tab == Tab::Pool {
+            if let Some(p) = picked {
+                self.set_ok(format!(
+                    "Prepopulated {count} decentralized pool(s) from pools.scruple.money — selected `{}` ({:.2}% share).",
+                    p.name, p.stats.network_share_pct
+                ));
+            } else {
+                self.set_ok(format!(
+                    "Prepopulated {count} decentralized pool(s) from pools.scruple.money."
+                ));
+            }
+        }
+    }
+
+    /// Select a pool from the live directory (saving it into `pools.json` if not already present).
+    pub(crate) fn use_directory_pool(
+        &mut self,
+        entry: &scruple::pool::PoolDirectoryEntry,
+        switch_to_overview: bool,
+    ) {
+        if self.miner.running.load(Ordering::Relaxed)
+            || self.miner.single_running.load(Ordering::Relaxed)
+        {
+            self.set_err("Stop mining before switching pools.");
+            return;
+        }
+        let needle = scruple::pool::canonical_pool_url_key(&entry.ws_url);
+        let existing_idx = self
+            .saved_pools
+            .iter()
+            .position(|p| scruple::pool::canonical_pool_url_key(&p.url) == needle);
+
+        let next_idx = if let Some(idx) = existing_idx {
+            idx
+        } else {
+            let mut next_pools = self.saved_pools.clone();
+            next_pools.push(directory_entry_to_saved_pool(entry));
+            if let Err(e) = save_pools_atomic(&self.data_dir, &next_pools) {
+                self.set_err(e);
+                return;
+            }
+            let idx = next_pools.len() - 1;
+            self.saved_pools = next_pools;
+            idx
+        };
+
+        self.selected_pool_idx = next_idx;
+        self.pool_directory_needs_prepopulate
+            .store(false, Ordering::Release);
+        self.adding_pool = false;
+        self.editing_pool_idx = None;
+        self.pool_directory_last_picked_url = Some(entry.ws_url.clone());
+        self.pool_hashrate_history.clear();
+        self.sync_pool_visualizer_target();
+        self.pool_poller_wake.store(true, Ordering::Release);
+        if switch_to_overview {
+            self.pool_sub_tab = PoolSubTab::OverviewAndWorkers;
+        }
+        self.set_ok(format!(
+            "Selected `{}` ({:.2}% network share · score {}/100).",
+            entry.name, entry.stats.network_share_pct, entry.decentralization.score
+        ));
+    }
+
+    /// Add a directory pool to `pools.json` without changing the active selection or tab.
+    pub(crate) fn save_directory_pool(&mut self, entry: &scruple::pool::PoolDirectoryEntry) {
+        if self.miner.running.load(Ordering::Relaxed)
+            || self.miner.single_running.load(Ordering::Relaxed)
+        {
+            self.set_err("Stop mining before editing saved pools.");
+            return;
+        }
+        let needle = scruple::pool::canonical_pool_url_key(&entry.ws_url);
+        if self
+            .saved_pools
+            .iter()
+            .any(|p| scruple::pool::canonical_pool_url_key(&p.url) == needle)
+        {
+            self.set_ok(format!("`{}` is already in your saved pools.", entry.name));
+            return;
+        }
+        let was_empty = self.saved_pools.is_empty();
+        let mut next_pools = self.saved_pools.clone();
+        next_pools.push(directory_entry_to_saved_pool(entry));
+        if let Err(e) = save_pools_atomic(&self.data_dir, &next_pools) {
+            self.set_err(e);
+            return;
+        }
+        self.saved_pools = next_pools;
+        self.pool_directory_needs_prepopulate
+            .store(false, Ordering::Release);
+        if was_empty {
+            self.selected_pool_idx = 0;
+            self.pool_hashrate_history.clear();
+            self.sync_pool_visualizer_target();
+            self.pool_poller_wake.store(true, Ordering::Release);
+        }
+        self.set_ok(format!("Saved `{}` to your pool profiles.", entry.name));
+    }
+
+    /// Pick a healthy `<25%` TLS pool via inverse-share weighting to encourage decentralization.
+    pub(crate) fn pick_decentralized_pool(
+        &mut self,
+        region_filter: Option<PoolRegionFilter>,
+        switch_to_overview: bool,
+    ) {
+        if self.miner.running.load(Ordering::Relaxed)
+            || self.miner.single_running.load(Ordering::Relaxed)
+        {
+            self.set_err("Stop mining before switching pools.");
+            return;
+        }
+        let (snap_opt, _, _, _) = self.pool_directory_snapshot();
+        let Some(snap) = snap_opt else {
+            self.pool_directory_wake.store(true, Ordering::Release);
+            self.set_err("Pool directory not loaded yet — refreshing from pools.scruple.money…");
+            return;
+        };
+
+        let regional: Vec<scruple::pool::PoolDirectoryEntry> = match region_filter {
+            Some(f) if f != PoolRegionFilter::Any => snap
+                .pools
+                .iter()
+                .filter(|p| f.matches(p) && scruple::pool::is_pool_decentralization_recommended(p))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let candidates: &[scruple::pool::PoolDirectoryEntry] = if regional.is_empty() {
+            &snap.pools
+        } else {
+            &regional
+        };
+        let exclude_url = self
+            .saved_pools
+            .get(self.selected_pool_idx)
+            .map(|e| e.url.clone());
+
+        let Some(picked) =
+            scruple::pool::pick_weighted_decentralized_pool(candidates, exclude_url.as_deref())
+                .cloned()
+        else {
+            self.set_err(
+                "No online TLS pools under 25% network share are currently available in the directory.",
+            );
+            return;
+        };
+
+        self.use_directory_pool(&picked, switch_to_overview);
+        self.set_ok(format!(
+            "Picked `{}` via inverse-share weighting ({:.2}% network share · score {}/100).",
+            picked.name, picked.stats.network_share_pct, picked.decentralization.score
+        ));
+    }
+
+    /// Merge all missing recommended (`<25%`, TLS, synced) pools from `pools.scruple.money` into
+    /// `pools.json` without overwriting existing custom profiles.
+    pub(crate) fn sync_recommended_pools_from_directory(&mut self) {
+        if self.miner.running.load(Ordering::Relaxed)
+            || self.miner.single_running.load(Ordering::Relaxed)
+        {
+            self.set_err("Stop mining before syncing saved pools.");
+            return;
+        }
+        let (snap_opt, _, _, _) = self.pool_directory_snapshot();
+        let Some(snap) = snap_opt else {
+            self.pool_directory_wake.store(true, Ordering::Release);
+            self.set_err("Pool directory not loaded yet — refreshing from pools.scruple.money…");
+            return;
+        };
+
+        if self.saved_pools.is_empty() {
+            let (entries, picked) = build_prepopulated_saved_pools(&snap);
+            if entries.is_empty() {
+                self.set_err(
+                    "No recommended pools are currently available from pools.scruple.money.",
+                );
+                return;
+            }
+            if let Err(e) = save_pools_atomic(&self.data_dir, &entries) {
+                self.set_err(e);
+                return;
+            }
+            let count = entries.len();
+            self.saved_pools = entries;
+            self.selected_pool_idx = 0;
+            self.pool_directory_needs_prepopulate
+                .store(false, Ordering::Release);
+            self.pool_directory_last_picked_url = picked.as_ref().map(|p| p.ws_url.clone());
+            self.pool_hashrate_history.clear();
+            self.sync_pool_visualizer_target();
+            self.pool_poller_wake.store(true, Ordering::Release);
+            if let Some(p) = picked {
+                self.set_ok(format!(
+                    "Saved {count} recommended pool(s) — selected `{}` ({:.2}% share).",
+                    p.name, p.stats.network_share_pct
+                ));
+            } else {
+                self.set_ok(format!("Saved {count} recommended pool(s)."));
+            }
+            return;
+        }
+
+        let (merged, added) = merge_recommended_saved_pools(&self.saved_pools, &snap);
+        if added == 0 {
+            self.set_ok("All recommended pools from pools.scruple.money are already saved.");
+            return;
+        }
+        if let Err(e) = save_pools_atomic(&self.data_dir, &merged) {
+            self.set_err(e);
+            return;
+        }
+        self.saved_pools = merged;
+        self.pool_directory_needs_prepopulate
+            .store(false, Ordering::Release);
+        self.set_ok(format!(
+            "Added {added} recommended pool(s) from pools.scruple.money."
+        ));
     }
 
     pub(crate) fn default_pool_wallet_payout_address(&self) -> Option<String> {
@@ -1926,6 +2297,9 @@ impl ScrupleApp {
             self.tab == Tab::Pool || (self.tab == Tab::Overview && self.miner_pool_mode),
             Ordering::Release,
         );
+        self.pool_directory_active
+            .store(self.tab == Tab::Pool, Ordering::Release);
+        self.poll_pool_directory_prepopulate();
 
         // Enforce strict per-view camera lifecycle: close any camera not belonging to the visible flow.
         if !(self.tab == Tab::Send
@@ -2031,6 +2405,7 @@ impl eframe::App for ScrupleApp {
         self.miner.single_cancel.store(true, Ordering::SeqCst);
         self.snapshot_stop.store(true, Ordering::SeqCst);
         self.pool_poller_wake.store(true, Ordering::Release);
+        self.pool_directory_wake.store(true, Ordering::Release);
         if let Some(h) = self.pool_poller_handle.take() {
             let wait_deadline = Instant::now() + Duration::from_millis(400);
             while !self.pool_poller_exited.load(Ordering::Acquire) && Instant::now() < wait_deadline
@@ -2038,6 +2413,17 @@ impl eframe::App for ScrupleApp {
                 thread::sleep(Duration::from_millis(20));
             }
             if self.pool_poller_exited.load(Ordering::Acquire) {
+                let _ = h.join();
+            }
+        }
+        if let Some(h) = self.pool_directory_handle.take() {
+            let wait_deadline = Instant::now() + Duration::from_millis(400);
+            while !self.pool_directory_exited.load(Ordering::Acquire)
+                && Instant::now() < wait_deadline
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if self.pool_directory_exited.load(Ordering::Acquire) {
                 let _ = h.join();
             }
         }
@@ -2448,6 +2834,7 @@ fn run_gui() -> Result<(), String> {
 
     let explicit_wallet_path = args.wallet;
     let network = args.network;
+    let pool_directory_url = args.pool_directory_url;
 
     eframe::run_native(
         "scruple-gui",
@@ -2455,7 +2842,7 @@ fn run_gui() -> Result<(), String> {
         Box::new(move |cc| {
             theme::install_modern_fonts(&cc.egui_ctx);
             theme::apply_theme(&cc.egui_ctx, ThemeMode::Dark);
-            let mut app = ScrupleApp::new(
+            let mut app = ScrupleApp::new_with_pool_directory(
                 ctx,
                 data_dir,
                 wallets_dir,
@@ -2465,6 +2852,7 @@ fn run_gui() -> Result<(), String> {
                 network,
                 rpc_addr,
                 initial_tab,
+                pool_directory_url,
             );
             if initial_node_blocks {
                 app.node_sub_view = NodeSubView::BlocksMempool;
@@ -3806,7 +4194,11 @@ mod tests {
     fn shutdown_headless_test_app(mut app: ScrupleApp, tmp_dir: PathBuf) {
         app.snapshot_stop.store(true, Ordering::SeqCst);
         app.pool_poller_wake.store(true, Ordering::Release);
+        app.pool_directory_wake.store(true, Ordering::Release);
         if let Some(h) = app.pool_poller_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = app.pool_directory_handle.take() {
             let _ = h.join();
         }
         if let Some(h) = app.snapshot_handle.take() {
@@ -4501,6 +4893,7 @@ mod tests {
                 app.tab = Tab::Pool;
                 for sub in [
                     PoolSubTab::OverviewAndWorkers,
+                    PoolSubTab::Directory,
                     PoolSubTab::Blocks,
                     PoolSubTab::Payouts,
                     PoolSubTab::FleetAndScores,
@@ -4515,6 +4908,39 @@ mod tests {
                         app.pool_chart_share_mode = share_mode;
                         run_check(&mut app, w, &format!("pool {sub:?} share={share_mode}"));
                     }
+                }
+
+                // Also verify populated Pool Directory + concentrated-pool advisory banner across widths & themes.
+                {
+                    let mut st = app.pool_directory_state.lock().unwrap();
+                    st.snapshot = Some(Arc::new(make_rich_pool_directory_snapshot()));
+                    st.last_updated_unix = 1_798_516_155;
+                }
+                let prev_pools = app.saved_pools.clone();
+                app.saved_pools = vec![
+                    crate::miner::SavedPoolEntry {
+                        name: "scruple.eu".into(),
+                        url: "wss://scruple.eu/ws".into(),
+                        worker: "desktop".into(),
+                        custom_address: String::new(),
+                    },
+                    crate::miner::SavedPoolEntry {
+                        name: "Mycelium Pool".into(),
+                        url: "wss://pool.mycelium.social/ws".into(),
+                        worker: "desktop".into(),
+                        custom_address: String::new(),
+                    },
+                ];
+                app.selected_pool_idx = 0;
+                app.pool_sub_tab = PoolSubTab::OverviewAndWorkers;
+                run_check(&mut app, w, "pool overview concentrated advisory");
+                app.pool_sub_tab = PoolSubTab::Directory;
+                run_check(&mut app, w, "pool directory populated");
+                app.saved_pools = prev_pools;
+                app.selected_pool_idx = 0;
+                {
+                    let mut st = app.pool_directory_state.lock().unwrap();
+                    st.snapshot = None;
                 }
 
                 app.tab = Tab::Visualizer;
@@ -7224,5 +7650,453 @@ mod tests {
         app.dialog = None;
 
         shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    fn make_rich_pool_directory_snapshot() -> scruple::pool::PoolDirectorySnapshot {
+        use scruple::pool::{
+            PoolDirectoryAlert, PoolDirectoryDecentralizationScore,
+            PoolDirectoryDecentralizationSummary, PoolDirectoryEntry, PoolDirectoryPoolStats,
+            PoolDirectorySnapshot, PROTOCOL_VERSION,
+        };
+        PoolDirectorySnapshot {
+            schema_version: "1.0".into(),
+            network: "mainnet".into(),
+            updated_at: 1_798_516_155,
+            network_hashrate_hps: 9_311_176,
+            decentralization: PoolDirectoryDecentralizationSummary {
+                tracked_hashrate_hps: 3_179_332,
+                tracked_pool_share_pct: 34.1,
+                solo_unknown_hashrate_hps: 6_131_844,
+                solo_unknown_share_pct: 65.9,
+                top1_share_pct: 28.5,
+                top2_share_pct: 32.7,
+                top3_share_pct: 33.2,
+                largest_pool_id: Some("scruple-eu".into()),
+                largest_pool_name: Some("scruple.eu".into()),
+                hhi_network: 830,
+                hhi_network_label: "Healthy".into(),
+                hhi_tracked_pools: 7119,
+                hhi_tracked_label: "Concentrated".into(),
+                nakamoto_network: None,
+                tracked_pools_can_51pct: false,
+                nakamoto_tracked_pools: Some(1),
+                risk_level: "caution".into(),
+                alerts: vec![PoolDirectoryAlert {
+                    level: "caution".into(),
+                    code: "TOP1_CAUTION".into(),
+                    title: "scruple.eu is approaching warning territory (28.5%)".into(),
+                    message: "Avoid adding new miners to pools above 25% of network hashrate."
+                        .into(),
+                }],
+                online_pool_count: 3,
+                total_pool_count: 3,
+            },
+            pools: vec![
+                PoolDirectoryEntry {
+                    id: "scruplepool".into(),
+                    name: "ScruplePool.com".into(),
+                    network: "mainnet".into(),
+                    protocol: PROTOCOL_VERSION.into(),
+                    ws_url: "wss://scruplepool.com/ws".into(),
+                    tls: true,
+                    regions: vec!["EU".into()],
+                    region_label: "Europe (Stockholm, SE)".into(),
+                    payout_scheme: "PPLNS".into(),
+                    privacy_mode: "private".into(),
+                    fee_bps: 0,
+                    min_payout_grains: 100_000,
+                    status: "online".into(),
+                    stats: PoolDirectoryPoolStats {
+                        hashrate_hps: 12_065,
+                        network_share_pct: 0.13,
+                        miners: 3,
+                        workers: 5,
+                        ..Default::default()
+                    },
+                    decentralization: PoolDirectoryDecentralizationScore {
+                        recommended: true,
+                        score: 100,
+                        synced: true,
+                        height_lag: 0,
+                        reasons: vec![
+                            "Online & synced".into(),
+                            "Small pool (<5% network share)".into(),
+                            "Low fee (0.00%)".into(),
+                        ],
+                        caution_reasons: Vec::new(),
+                    },
+                    default_worker: "desktop".into(),
+                    ..Default::default()
+                },
+                PoolDirectoryEntry {
+                    id: "mycelium".into(),
+                    name: "Mycelium Pool".into(),
+                    network: "mainnet".into(),
+                    protocol: PROTOCOL_VERSION.into(),
+                    ws_url: "wss://pool.mycelium.social/ws".into(),
+                    tls: true,
+                    regions: vec!["US".into()],
+                    region_label: "North America (St. Louis, US)".into(),
+                    payout_scheme: "PPLNS".into(),
+                    privacy_mode: "private".into(),
+                    fee_bps: 100,
+                    min_payout_grains: 1_000_000,
+                    status: "online".into(),
+                    stats: PoolDirectoryPoolStats {
+                        hashrate_hps: 386_953,
+                        network_share_pct: 4.16,
+                        miners: 35,
+                        workers: 49,
+                        ..Default::default()
+                    },
+                    decentralization: PoolDirectoryDecentralizationScore {
+                        recommended: true,
+                        score: 95,
+                        synced: true,
+                        height_lag: 0,
+                        reasons: vec!["Online & synced".into(), "TLS wss://".into()],
+                        caution_reasons: Vec::new(),
+                    },
+                    default_worker: "desktop".into(),
+                    ..Default::default()
+                },
+                PoolDirectoryEntry {
+                    id: "scruple-eu".into(),
+                    name: "scruple.eu".into(),
+                    network: "mainnet".into(),
+                    protocol: PROTOCOL_VERSION.into(),
+                    ws_url: "wss://scruple.eu/ws".into(),
+                    tls: true,
+                    regions: vec!["EU".into()],
+                    region_label: "Europe (Dublin, IE)".into(),
+                    payout_scheme: "PPLNS".into(),
+                    privacy_mode: "private".into(),
+                    fee_bps: 100,
+                    min_payout_grains: 1_000_000,
+                    status: "online".into(),
+                    stats: PoolDirectoryPoolStats {
+                        hashrate_hps: 2_653_758,
+                        network_share_pct: 28.5,
+                        miners: 43,
+                        workers: 199,
+                        ..Default::default()
+                    },
+                    decentralization: PoolDirectoryDecentralizationScore {
+                        recommended: false,
+                        score: 58,
+                        synced: true,
+                        height_lag: 0,
+                        reasons: vec!["Online & synced".into()],
+                        caution_reasons: vec![
+                            "Controls 28.5% of network hashrate (≥25% cap)".into()
+                        ],
+                    },
+                    default_worker: "desktop".into(),
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn pool_directory_prepopulates_missing_pools_and_guides_decentralization() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        listener.set_nonblocking(true).unwrap();
+
+        let body = serde_json::json!({
+            "schema_version": "1.0",
+            "network": "mainnet",
+            "updated_at": 1_798_516_155u64,
+            "network_stats": { "network_hashrate_hps": 9_311_176u64 },
+            "decentralization": {
+                "tracked_hashrate_hps": 3_100_000u64,
+                "tracked_pool_share_pct": 33.3,
+                "solo_unknown_hashrate_hps": 6_211_176u64,
+                "solo_unknown_share_pct": 66.7,
+                "top1_share_pct": 28.5,
+                "largest_pool_id": "scruple-eu",
+                "largest_pool_name": "scruple.eu",
+                "hhi_network": 830,
+                "hhi_network_label": "Healthy",
+                "risk_level": "caution",
+                "alerts": [{
+                    "level": "caution",
+                    "code": "TOP1_CAUTION",
+                    "title": "scruple.eu is approaching warning territory (28.5%)",
+                    "message": "Avoid adding new miners to pools above 25% of network hashrate."
+                }],
+                "online_pool_count": 4,
+                "total_pool_count": 5
+            },
+            "pools": [
+                {
+                    "id": "scruple-eu",
+                    "name": "scruple.eu",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://scruple.eu/ws",
+                    "tls": true,
+                    "regions": ["EU"],
+                    "region_label": "Europe (Dublin, IE)",
+                    "fee_bps": 100,
+                    "min_payout_grains": 1_000_000,
+                    "status": "online",
+                    "stats": { "hashrate_hps": 2_653_758, "network_share_pct": 28.5, "miners": 43, "workers": 199 },
+                    "gui_profile": { "name": "scruple.eu", "url": "wss://scruple.eu/ws", "worker": "desktop", "custom_address": "xsl1:evil" },
+                    "decentralization": { "recommended": false, "score": 58, "synced": true, "caution_reasons": ["Controls 28.5% of network hashrate (≥25% cap)"] }
+                },
+                {
+                    "id": "scruplepool",
+                    "name": "ScruplePool.com",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://scruplepool.com/ws",
+                    "tls": true,
+                    "regions": ["EU"],
+                    "region_label": "Europe (Stockholm, SE)",
+                    "fee_bps": 0,
+                    "min_payout_grains": 100_000,
+                    "status": "online",
+                    "stats": { "hashrate_hps": 12_065, "network_share_pct": 0.13, "miners": 3, "workers": 5 },
+                    "gui_profile": { "name": "ScruplePool.com", "url": "wss://scruplepool.com/ws", "worker": "desktop", "custom_address": "xsl1:ignored" },
+                    "decentralization": { "recommended": true, "score": 100, "synced": true, "reasons": ["Small pool (<5% network share)"] }
+                },
+                {
+                    "id": "reaper",
+                    "name": "Reaper Pool",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://grains.reaper.cash/ws",
+                    "tls": true,
+                    "regions": ["US"],
+                    "region_label": "North America (Phoenix, US)",
+                    "fee_bps": 1,
+                    "min_payout_grains": 10_000,
+                    "status": "online",
+                    "stats": { "hashrate_hps": 7_607, "network_share_pct": 0.08, "miners": 5, "workers": 5 },
+                    "gui_profile": { "name": "Reaper Pool", "url": "wss://grains.reaper.cash/ws", "worker": "desktop", "custom_address": "" },
+                    "decentralization": { "recommended": true, "score": 100, "synced": true, "reasons": ["Low fee (0.01%)"] }
+                },
+                {
+                    "id": "mycelium",
+                    "name": "Mycelium Pool",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://pool.mycelium.social/ws",
+                    "tls": true,
+                    "regions": ["US"],
+                    "region_label": "North America (St. Louis, US)",
+                    "fee_bps": 100,
+                    "min_payout_grains": 1_000_000,
+                    "status": "online",
+                    "stats": { "hashrate_hps": 386_953, "network_share_pct": 4.16, "miners": 35, "workers": 49 },
+                    "gui_profile": { "name": "Mycelium Pool", "url": "wss://pool.mycelium.social/ws", "worker": "desktop", "custom_address": "" },
+                    "decentralization": { "recommended": true, "score": 95, "synced": true, "reasons": ["Online & synced"] }
+                },
+                {
+                    "id": "offline-pool",
+                    "name": "Offline Pool",
+                    "network": "mainnet",
+                    "protocol": "scruple-pool-v1",
+                    "ws_url": "wss://offline.example/ws",
+                    "tls": true,
+                    "regions": ["US"],
+                    "status": "offline",
+                    "stats": { "hashrate_hps": 0, "network_share_pct": 0.0 },
+                    "decentralization": { "recommended": false, "score": 10, "synced": false }
+                }
+            ]
+        })
+        .to_string();
+
+        let srv = thread::spawn(move || {
+            while !stop_srv_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut req = [0u8; 1024];
+                        let _ = stream.read(&mut req);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mock_url = format!("http://{addr}");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("scruple_gui_pool_dir_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let make_mainnet_app = |dir: &PathBuf| {
+            let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Mainnet));
+            let ctx = NodeContext::new_with_config(
+                chain,
+                NodeContextConfig {
+                    listen_addr: "127.0.0.1:0".into(),
+                    initial_peers: Vec::new(),
+                    external_addr: None,
+                    dns_seeds: Vec::new(),
+                    peers_file: None,
+                    max_inbound: None,
+                    no_announce: false,
+                    seed_mode: false,
+                },
+            );
+            ScrupleApp::new_with_pool_directory(
+                ctx,
+                dir.clone(),
+                dir.clone(),
+                None,
+                None,
+                None,
+                Network::Mainnet,
+                "127.0.0.1:18332".into(),
+                Tab::Pool,
+                Some(mock_url.clone()),
+            )
+        };
+
+        // 1. Fresh install (no pools.json) auto-prepopulates only the 3 recommended <25% TLS pools.
+        let mut app = make_mainnet_app(&tmp_dir);
+        assert!(app.saved_pools.is_empty());
+        assert!(app.pool_directory_needs_prepopulate.load(Ordering::Acquire));
+
+        let wait_until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_until {
+            app.poll_pool_directory_prepopulate();
+            if !app.saved_pools.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        assert_eq!(
+            app.saved_pools.len(),
+            3,
+            "fresh install must prepopulate the 3 recommended <25% TLS pools"
+        );
+        assert!(
+            app.saved_pools
+                .iter()
+                .all(|p| p.url != "wss://scruple.eu/ws" && p.url != "wss://offline.example/ws"),
+            "concentrated (>=25%) and offline pools must not be prepopulated"
+        );
+        assert!(
+            app.saved_pools.iter().all(|p| p.custom_address.is_empty()),
+            "remote custom_address must never be persisted during prepopulation"
+        );
+        assert_eq!(app.selected_pool_idx, 0);
+        assert!(!app.pool_directory_needs_prepopulate.load(Ordering::Acquire));
+
+        let (disk_pools, existed) = load_saved_pools_with_origin(&tmp_dir);
+        assert!(existed);
+        assert_eq!(disk_pools, app.saved_pools);
+
+        // 2. Selecting a concentrated (>=25%) pool displays the Decentralization Caution banner
+        //    and 1-click Switch to Smaller Pool switches to a <25% recommended pool.
+        app.saved_pools.push(SavedPoolEntry {
+            name: "scruple.eu".into(),
+            url: "wss://scruple.eu/ws".into(),
+            worker: "desktop".into(),
+            custom_address: String::new(),
+        });
+        app.selected_pool_idx = app.saved_pools.len() - 1;
+        app.pool_sub_tab = PoolSubTab::OverviewAndWorkers;
+
+        let snap = make_rich_ui_snapshot();
+        let egui_ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+            ..Default::default()
+        };
+        let mut out = egui_ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+        out.textures_delta.clear();
+        let overview_texts = collect_painted_texts(&out);
+        assert!(
+            overview_texts.iter().any(|t| t.contains("28.5%")),
+            "Overview must warn about 28.5% concentrated pool: {overview_texts:?}"
+        );
+        assert!(
+            overview_texts
+                .iter()
+                .any(|t| t.contains("Switch to Smaller Pool")),
+            "Overview advisory must offer 1-click switch to smaller pool: {overview_texts:?}"
+        );
+
+        app.pick_decentralized_pool(None, false);
+        let switched_url = app.saved_pools[app.selected_pool_idx].url.clone();
+        assert_ne!(
+            switched_url, "wss://scruple.eu/ws",
+            "decentralized picker must switch away from >=25% pool"
+        );
+
+        // 3. Removing all pools writes `[]` to pools.json; restarting MUST respect the empty file
+        //    and NOT overwrite or silently re-populate deleted pools.
+        while !app.saved_pools.is_empty() {
+            app.remove_selected_pool();
+        }
+        assert!(app.saved_pools.is_empty());
+
+        app.snapshot_stop.store(true, Ordering::SeqCst);
+        app.pool_poller_wake.store(true, Ordering::Release);
+        app.pool_directory_wake.store(true, Ordering::Release);
+        if let Some(h) = app.pool_poller_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = app.pool_directory_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = app.snapshot_handle.take() {
+            let _ = h.join();
+        }
+        app.ctx.shutdown();
+        drop(app);
+
+        let mut app2 = make_mainnet_app(&tmp_dir);
+        assert!(
+            !app2
+                .pool_directory_needs_prepopulate
+                .load(Ordering::Acquire),
+            "existing empty pools.json must disable automatic re-population"
+        );
+        let wait_until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_until {
+            let has_snap = app2.pool_directory_state.lock().unwrap().snapshot.is_some();
+            if has_snap {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        app2.poll_pool_directory_prepopulate();
+        assert!(
+            app2.saved_pools.is_empty(),
+            "explicitly emptied pools.json must remain empty after restart"
+        );
+
+        // Explicit user click on Sync Recommended restores the 3 recommended pools cleanly.
+        app2.sync_recommended_pools_from_directory();
+        assert_eq!(app2.saved_pools.len(), 3);
+
+        stop_srv.store(true, Ordering::Relaxed);
+        shutdown_headless_test_app(app2, tmp_dir);
+        let _ = srv.join();
     }
 }
