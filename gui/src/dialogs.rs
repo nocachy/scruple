@@ -1112,13 +1112,7 @@ impl ScrupleApp {
                                 ),
                             };
                             match imported {
-                                Ok((mut wallet, path, lock)) => {
-                                    let scan_summary = wallet_store::rescan_wallet_local(
-                                        &self.ctx,
-                                        &mut wallet,
-                                        DEFAULT_GAP_LIMIT,
-                                    );
-                                    let _ = wallet_store::save_wallet(&wallet, &path, pass);
+                                Ok((wallet, path, lock)) => {
                                     let final_name = wallet_store::wallet_name_from_path(&path);
                                     let saved_pass = if pass.is_some() {
                                         Some(Zeroizing::new(passphrase.clone()))
@@ -1133,19 +1127,12 @@ impl ScrupleApp {
                                         wallet,
                                         _lock: lock,
                                     });
+                                    self.rescan.request_manual();
                                     self.refresh_wallet_list();
                                     self.tab = Tab::Overview;
-                                    match scan_summary {
-                                        Ok(outcome) => self.set_ok(format!(
-                                            "Recovered '{final_name}' ({} UTXOs, {}){}.",
-                                            outcome.summary.matched_utxos,
-                                            fmt_xsl_sym(outcome.summary.total_balance),
-                                            outcome.sync_suffix()
-                                        )),
-                                        Err(_) => self.set_ok(format!(
-                                            "Recovered wallet '{final_name}' (node busy validating; click Rescan in a moment)."
-                                        )),
-                                    }
+                                    self.set_ok(format!(
+                                        "Recovered '{final_name}' — scanning blockchain in the background…"
+                                    ));
                                     close = true;
                                 }
                                 Err(e) => *error = Some(e),
@@ -1364,6 +1351,9 @@ impl ScrupleApp {
                                     .into(),
                             );
                         } else {
+                            // Cancel any in-flight background rescan before atomic rekey so
+                            // `save_locked()` can never overlap with the rekey journal/staging.
+                            self.rescan.notify_wallet_changed();
                             let pass_z = Zeroizing::new(passphrase.clone());
                             let res = {
                                 let mut guard = self.active_wallet.lock().unwrap();
@@ -1372,6 +1362,7 @@ impl ScrupleApp {
                                     None => Err("Open a wallet first.".into()),
                                 }
                             };
+                            self.rescan.notify_wallet_changed();
                             // Always reopen eCash session using the active wallet's current passphrase.
                             self.reopen_ecash_for_active_wallet(None);
                             match res {

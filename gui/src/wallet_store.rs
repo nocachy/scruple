@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
 use scruple::crypto::{parse_address, Hash32};
-use scruple::p2p::NodeContext;
-use scruple::wallet::{KeyRecord, RescanSummary, Wallet, WalletFileLock};
+use scruple::wallet::{KeyRecord, Wallet, WalletFileLock};
 
 #[derive(Debug, Clone)]
 pub struct WalletFileInfo {
@@ -284,65 +283,6 @@ pub fn delete_wallet_files(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Outcome of a local embedded-node HD wallet rescan, including sync heights so the UI can warn
-/// when a rescan ran before Initial Block Download completed.
-pub struct LocalRescanOutcome {
-    pub summary: RescanSummary,
-    pub synced_height: u64,
-    pub header_height: u64,
-}
-
-impl LocalRescanOutcome {
-    pub fn is_syncing(&self) -> bool {
-        self.synced_height < self.header_height
-    }
-
-    pub fn sync_suffix(&self) -> String {
-        if self.is_syncing() {
-            format!(
-                " (node syncing {}/{} — rescan again once synced)",
-                self.synced_height, self.header_height
-            )
-        } else if self.synced_height == 0 {
-            " (node at height #0 — rescan once peers sync)".into()
-        } else {
-            String::new()
-        }
-    }
-}
-
-/// Rescan the embedded node's active UTXO set and persistent ever-seen address index
-/// (`SEEN_ADDRS_TABLE`) to discover all used receive & change HD keys — including coins beyond
-/// 20+ consecutive spent historical addresses — without blocking the egui UI thread if the node
-/// is busy validating blocks.
-pub fn rescan_wallet_local(
-    ctx: &NodeContext,
-    wallet: &mut Wallet,
-    gap_limit: u32,
-) -> Result<LocalRescanOutcome, String> {
-    let chain = ctx.chain.try_lock().map_err(|_| {
-        "Node is busy validating blocks; try rescanning again in a moment.".to_string()
-    })?;
-    let synced_height = chain.height();
-    let header_height = chain.header_height();
-    let summary = wallet
-        .try_rescan_with_seen_query(
-            gap_limit,
-            |hashes: &[Hash32]| chain.try_utxos_for_addresses(hashes),
-            |hashes: &[Hash32]| {
-                chain
-                    .try_seen_addresses(hashes)
-                    .map(|v| v.into_iter().collect())
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(LocalRescanOutcome {
-        summary,
-        synced_height,
-        header_height,
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Per-block rotating mining payout address logic
 // ---------------------------------------------------------------------------
@@ -571,80 +511,6 @@ mod tests {
         drop(lock2);
         let _ = delete_wallet_files(&path);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rescan_wallet_local_discovers_coins_past_spent_gap_limit() {
-        use scruple::chain::ChainState;
-        use scruple::params::{Network, NetworkParams, BLOCK_REWARD, MIN_RELAY_FEE_PER_BYTE};
-        use scruple::pow::RandomXEngine;
-
-        let mut params = NetworkParams::for_network(Network::Devnet);
-        params.coinbase_maturity = 1;
-        let mut chain = ChainState::new_in_memory(params);
-        let mut pow = RandomXEngine::new();
-
-        let (mut orig, phrase) = Wallet::create_new();
-        let burn_addr = [0xEE; 32];
-
-        // Mine 5 consecutive receive addresses (even indices 0, 2, 4, 6, 8) and spend ALL 5 so
-        // none of them hold live UTXOs anymore (gap_limit = 3 would stop early without seen_addrs).
-        for idx in (0u32..=8).step_by(2) {
-            let rec = orig
-                .keys
-                .iter()
-                .find(|k| k.index == Some(idx))
-                .cloned()
-                .unwrap_or_else(|| orig.try_next_receive_address().unwrap());
-            let h = rec.addr_hash().unwrap();
-            chain.mine_one_block(h, &mut pow).unwrap();
-        }
-        // Mature the 5th coinbase too.
-        chain.mine_one_block(burn_addr, &mut pow).unwrap();
-
-        let to_spend = chain.utxos_for_addresses(&orig.address_hashes().unwrap());
-        assert_eq!(to_spend.len(), 5);
-        let (tx, _) = orig
-            .build_and_sign_tx_coin_control(
-                &to_spend,
-                scruple::params::ADDR_VERSION_SQISIGN_L1,
-                burn_addr,
-                None,
-                MIN_RELAY_FEE_PER_BYTE,
-                None,
-                |_| false,
-            )
-            .unwrap();
-        chain.add_to_mempool(tx).unwrap();
-        chain.mine_one_block(burn_addr, &mut pow).unwrap();
-        assert!(
-            chain
-                .utxos_for_addresses(&orig.address_hashes().unwrap())
-                .is_empty(),
-            "all 5 historical receive addresses must now be fully spent"
-        );
-
-        // Now mine 2 more blocks to higher receive indices (10 and 12) beyond the 5-address spent gap.
-        let rec10 = orig.try_next_receive_address().unwrap();
-        assert_eq!(rec10.index, Some(10));
-        let rec12 = orig.try_next_receive_address().unwrap();
-        assert_eq!(rec12.index, Some(12));
-        chain
-            .mine_one_block(rec10.addr_hash().unwrap(), &mut pow)
-            .unwrap();
-        chain
-            .mine_one_block(rec12.addr_hash().unwrap(), &mut pow)
-            .unwrap();
-
-        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
-
-        // Fresh seed import with gap_limit = 3 (< 5 spent addresses): MUST still discover both coins
-        // at indices 10 and 12 via `SEEN_ADDRS_TABLE`.
-        let mut recovered = Wallet::from_mnemonic(&phrase, 3).unwrap();
-        let outcome = rescan_wallet_local(&ctx, &mut recovered, 3).unwrap();
-        assert_eq!(outcome.summary.matched_utxos, 2);
-        assert_eq!(outcome.summary.total_balance, 2 * BLOCK_REWARD);
-        assert!(!outcome.is_syncing());
     }
 
     #[test]

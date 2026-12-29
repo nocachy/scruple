@@ -514,8 +514,23 @@ impl ScrupleApp {
                             });
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                if small_pill_button(ui, p, "Rescan", Some(Icon::Refresh), None)
-                                    .clicked()
+                                let rescan_st = self.rescan.status();
+                                let rescan_lbl = if rescan_st.in_progress {
+                                    "Rescanning…"
+                                } else {
+                                    "Rescan"
+                                };
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    rescan_lbl,
+                                    Some(Icon::Refresh),
+                                    rescan_st.in_progress.then_some(p.warning),
+                                )
+                                .on_hover_text(
+                                    "Rescan blockchain for HD receive & change addresses (also runs automatically in the background)",
+                                )
+                                .clicked()
                                 {
                                     self.rescan_active_wallet();
                                 }
@@ -1011,12 +1026,30 @@ impl ScrupleApp {
                 });
             },
             |ui| {
+                let rescan_st = self.rescan.status();
+                if rescan_st.in_progress {
+                    let lbl = if rescan_st.derived_so_far > 0 {
+                        format!("Rescanning (+{})…", rescan_st.derived_so_far)
+                    } else {
+                        "Rescanning…".into()
+                    };
+                    status_pill(ui, p, &lbl, p.info, true);
+                }
+
                 if init_dataset {
                     status_pill(ui, p, "Init 2 GB Dataset…", p.warning, true);
                 } else if is_mining {
                     status_pill(ui, p, &format!("Mining · {hps} H/s"), p.success, true);
                 } else if is_single {
                     status_pill(ui, p, "Mining 1 Block…", p.success, true);
+                } else if snap.header_height > snap.height {
+                    status_pill(
+                        ui,
+                        p,
+                        &format!("Syncing {}/{}", snap.height, snap.header_height),
+                        p.warning,
+                        true,
+                    );
                 } else if snap.chain_busy {
                     status_pill(ui, p, "Validating…", p.warning, true);
                 } else {
@@ -1385,6 +1418,7 @@ impl ScrupleApp {
                     };
 
                     let render_saving_pocket = |app: &mut Self, ui: &mut Ui| {
+                        let rescan_st = app.rescan.status();
                         card(ui, p, |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
                             ui.horizontal(|ui| {
@@ -1407,6 +1441,27 @@ impl ScrupleApp {
                                         "Slower (waits for block confirmations), higher network fees, and recorded on the public blockchain. Best for larger amounts and long-term storage.",
                                     );
                                 });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let rescan_lbl = if rescan_st.in_progress {
+                                        "Rescanning…"
+                                    } else {
+                                        "Rescan"
+                                    };
+                                    if small_pill_button(
+                                        ui,
+                                        p,
+                                        rescan_lbl,
+                                        Some(Icon::Refresh),
+                                        rescan_st.in_progress.then_some(p.info),
+                                    )
+                                    .on_hover_text(
+                                        "Rescan blockchain for HD addresses used on other devices (also runs automatically in the background on startup and as blocks sync)",
+                                    )
+                                    .clicked()
+                                    {
+                                        app.rescan_active_wallet();
+                                    }
+                                });
                             });
                             ui.label(
                                 RichText::new("On-chain vault")
@@ -1421,8 +1476,28 @@ impl ScrupleApp {
                                     .color(p.text_primary),
                             );
 
-                            // Subtle pending / immature line ONLY if non-zero
+                            // Subtle pending / immature / scanning status line ONLY if active
                             let mut saving_notes = Vec::new();
+                            let mut note_col = p.text_secondary;
+                            if rescan_st.in_progress {
+                                note_col = p.info;
+                                if rescan_st.derived_so_far > 0 {
+                                    saving_notes.push(format!(
+                                        "Scanning wallet (+{} keys)…",
+                                        rescan_st.derived_so_far
+                                    ));
+                                } else {
+                                    saving_notes.push("Scanning wallet…".into());
+                                }
+                            } else if snap.header_height > snap.height {
+                                note_col = p.warning;
+                                saving_notes.push(format!(
+                                    "Node syncing {}/{} — auto-rescans when caught up",
+                                    snap.height, snap.header_height
+                                ));
+                            } else if snap.history_scanning {
+                                saving_notes.push("Syncing history…".into());
+                            }
                             if snap.unconfirmed_in_grains > 0 {
                                 saving_notes.push(format!(
                                     "+{} confirming",
@@ -1451,7 +1526,7 @@ impl ScrupleApp {
                                 ui.label(
                                     RichText::new(saving_notes.join(" · "))
                                         .font(FontId::new(12.0, FontFamily::Proportional))
-                                        .color(p.text_secondary),
+                                        .color(note_col),
                                 );
                             } else {
                                 ui.add_space(16.0);
@@ -2127,8 +2202,27 @@ impl ScrupleApp {
                 ],
             );
             pill_badge(ui, p, &format!("{} txs", merged.len()), p.text_secondary);
-            if snap.history_scanning {
+            let rescan_st = self.rescan.status();
+            if rescan_st.in_progress {
+                status_pill(ui, p, "Rescanning wallet…", p.info, true);
+            } else if snap.history_scanning {
                 status_pill(ui, p, "Syncing history…", p.warning, true);
+            }
+            if small_pill_button(
+                ui,
+                p,
+                if rescan_st.in_progress {
+                    "Rescanning…"
+                } else {
+                    "Rescan"
+                },
+                Some(Icon::Refresh),
+                rescan_st.in_progress.then_some(p.info),
+            )
+            .on_hover_text("Rescan HD addresses, UTXOs, and full confirmed history")
+            .clicked()
+            {
+                self.rescan_active_wallet();
             }
         });
 
@@ -2490,10 +2584,12 @@ impl ScrupleApp {
         }
 
         let mut derive_requested = false;
+        let mut rescan_requested = false;
+        let rescan_st = self.rescan.status();
         toolbar_row(
             ui,
             32.0,
-            185.0,
+            290.0,
             |ui| {
                 search_input(
                     ui,
@@ -2524,6 +2620,26 @@ impl ScrupleApp {
                 if action_button(
                     ui,
                     p,
+                    if rescan_st.in_progress {
+                        "Rescanning…"
+                    } else {
+                        "Rescan"
+                    },
+                    Some(Icon::Refresh),
+                    ButtonTone::Secondary,
+                    true,
+                    false,
+                )
+                .on_hover_text(
+                    "Rescan blockchain for HD addresses used on other devices (also runs automatically in the background)",
+                )
+                .clicked()
+                {
+                    rescan_requested = true;
+                }
+                if action_button(
+                    ui,
+                    p,
                     "Next Receive Address",
                     Some(Icon::Plus),
                     ButtonTone::Primary,
@@ -2536,6 +2652,9 @@ impl ScrupleApp {
                 }
             },
         );
+        if rescan_requested {
+            self.rescan_active_wallet();
+        }
 
         ui.add_space(12.0);
 
@@ -2925,10 +3044,12 @@ impl ScrupleApp {
         let selected_count = self.view.selected_coins.len();
 
         let mut jump_to_send = false;
+        let mut rescan_requested = false;
+        let rescan_st = self.rescan.status();
         toolbar_row(
             ui,
             32.0,
-            155.0,
+            265.0,
             |ui| {
                 if action_button(
                     ui,
@@ -2996,6 +3117,26 @@ impl ScrupleApp {
                 if action_button(
                     ui,
                     p,
+                    if rescan_st.in_progress {
+                        "Rescanning…"
+                    } else {
+                        "Rescan"
+                    },
+                    Some(Icon::Refresh),
+                    ButtonTone::Secondary,
+                    true,
+                    false,
+                )
+                .on_hover_text(
+                    "Rescan blockchain for coins & HD addresses used on other devices (also runs automatically in the background)",
+                )
+                .clicked()
+                {
+                    rescan_requested = true;
+                }
+                if action_button(
+                    ui,
+                    p,
                     "Send Selected",
                     Some(Icon::Send),
                     ButtonTone::Primary,
@@ -3010,6 +3151,9 @@ impl ScrupleApp {
                 }
             },
         );
+        if rescan_requested {
+            self.rescan_active_wallet();
+        }
 
         ui.add_space(12.0);
 
@@ -3025,11 +3169,29 @@ impl ScrupleApp {
                     );
                     ui.label(
                         RichText::new(
-                            "Receive funds or solo mine a block to create spendable UTXOs.",
+                            "Receive funds, solo mine a block, or rescan if this seed was used on another PC.",
                         )
                         .font(FontId::new(12.5, FontFamily::Proportional))
                         .color(p.text_muted),
                     );
+                    ui.add_space(10.0);
+                    if action_button(
+                        ui,
+                        p,
+                        if rescan_st.in_progress {
+                            "Rescanning…"
+                        } else {
+                            "Rescan Blockchain"
+                        },
+                        Some(Icon::Refresh),
+                        ButtonTone::Secondary,
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.rescan_active_wallet();
+                    }
                     ui.add_space(22.0);
                 });
             });
@@ -6287,6 +6449,25 @@ impl ScrupleApp {
                             if has_pending { p.info } else { p.text_muted },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let rescan_st = self.rescan.status();
+                            if small_pill_button(
+                                ui,
+                                p,
+                                if rescan_st.in_progress {
+                                    "Rescanning…"
+                                } else {
+                                    "Rescan Wallet"
+                                },
+                                Some(Icon::Refresh),
+                                rescan_st.in_progress.then_some(p.info),
+                            )
+                            .on_hover_text(
+                                "Rescan HD receive & change addresses and confirmed block history",
+                            )
+                            .clicked()
+                            {
+                                self.rescan_active_wallet();
+                            }
                             if small_pill_button(
                                 ui,
                                 p,

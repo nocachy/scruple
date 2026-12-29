@@ -801,11 +801,13 @@ impl HistoryScanState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_snapshot_worker(
     ctx: Arc<NodeContext>,
     active_wallet: Arc<Mutex<Option<ActiveWallet>>>,
     snapshot: Arc<Mutex<UiSnapshot>>,
     wallet_dirty: Arc<AtomicBool>,
+    force_history_rescan: Arc<AtomicBool>,
     block_analytics_active: Arc<AtomicBool>,
     utxo_analytics_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -953,6 +955,7 @@ pub fn spawn_snapshot_worker(
                     }
 
                     let dirty = wallet_dirty.swap(false, Ordering::AcqRel);
+                    let force_hist = force_history_rescan.swap(false, Ordering::AcqRel);
                     match wallet_query {
                         Some((w_path, addrs, pending_spent, frozen_outpoints)) => {
                             let mut sorted_addrs = addrs.clone();
@@ -965,7 +968,7 @@ pub fn spawn_snapshot_worker(
                             let mempool_changed = last_wallet_mempool_key != Some(mempool_key);
 
                             let mut history_updated = false;
-                            if addrs_changed {
+                            if addrs_changed || force_hist {
                                 history_state.wallet_path = Some(w_path.clone());
                                 history_state.addrs_key = sorted_addrs;
                                 history_state.reset_chain_scan();
@@ -974,6 +977,7 @@ pub fn spawn_snapshot_worker(
                             }
 
                             let mempool_needs_refresh = dirty
+                                || force_hist
                                 || addrs_changed
                                 || history_state.last_mempool_key != Some(mempool_key);
                             if mempool_needs_refresh {
@@ -996,7 +1000,13 @@ pub fn spawn_snapshot_worker(
                                 history_updated = true;
                             }
 
-                            if dirty || tip_changed || path_changed || mempool_changed {
+                            if dirty
+                                || force_hist
+                                || addrs_changed
+                                || tip_changed
+                                || path_changed
+                                || mempool_changed
+                            {
                                 let owned = if addrs.is_empty() {
                                     Vec::new()
                                 } else {
@@ -1311,6 +1321,7 @@ pub fn spawn_snapshot_worker(
                 for _ in 0..5 {
                     if stop.load(Ordering::Relaxed)
                         || wallet_dirty.load(Ordering::Acquire)
+                        || force_history_rescan.load(Ordering::Acquire)
                         || (!block_vis_open_start && block_analytics_active.load(Ordering::Acquire))
                         || (!utxo_vis_open_start && utxo_analytics_active.load(Ordering::Acquire))
                     {
