@@ -429,6 +429,9 @@ pub(crate) struct WalletViewState {
     pub(crate) addr_filter: AddrFilter,
     pub(crate) recv_show_change: bool,
     pub(crate) recv_request_amount: String,
+    /// Receive address explicitly chosen via "Derive Fresh Address" on the Receive screen;
+    /// displayed in the hero card until it becomes used or the wallet changes.
+    pub(crate) recv_explicit_address: Option<String>,
     pub(crate) hist_query: String,
     pub(crate) hist_dir: usize,
     pub(crate) selected_txid: Option<String>,
@@ -455,6 +458,7 @@ impl Default for WalletViewState {
             addr_filter: AddrFilter::All,
             recv_show_change: false,
             recv_request_amount: String::new(),
+            recv_explicit_address: None,
             hist_query: String::new(),
             hist_dir: 0,
             selected_txid: None,
@@ -1343,6 +1347,7 @@ impl ScrupleApp {
     }
 
     pub(crate) fn derive_next_receive(&mut self, known_used: &HashSet<Hash32>) {
+        let current_explicit = self.view.recv_explicit_address.clone();
         let res = {
             let mut guard = self.active_wallet.lock().unwrap();
             match guard.as_mut() {
@@ -1353,17 +1358,84 @@ impl ScrupleApp {
                             .into_iter()
                             .flat_map(|tx| tx.outputs.into_iter().map(|o| o.addr_hash))
                             .collect();
-                        let derived = aw
-                            .wallet
-                            .try_next_unused_receive_address(|hash: &Hash32| {
-                                known_used.contains(hash)
-                                    || mp_hashes.contains(hash)
-                                    || !chain.utxos_for_addresses(&[*hash]).is_empty()
-                                    || !chain.seen_addresses(&[*hash]).is_empty()
+                        let is_used = |hash: &Hash32| {
+                            known_used.contains(hash)
+                                || mp_hashes.contains(hash)
+                                || !chain.utxos_for_addresses(&[*hash]).is_empty()
+                                || !chain.seen_addresses(&[*hash]).is_empty()
+                        };
+                        let derived = if aw.wallet.is_hd() {
+                            // Step 1 address past the currently displayed unused receive address
+                            // (or `highest_used + 2` if none is unused yet), so we never skip
+                            // unused earlier addresses or jump to a stale `next_receive_index`.
+                            let mut recv_keys: Vec<(u32, Hash32, &str)> = aw
+                                .wallet
+                                .keys
+                                .iter()
+                                .filter_map(|k| {
+                                    if k.is_change() {
+                                        return None;
+                                    }
+                                    Some((k.index?, k.addr_hash_or_zero(), k.address.as_str()))
+                                })
+                                .collect();
+                            recv_keys.sort_by_key(|(idx, _, _)| *idx);
+
+                            let mut highest_used_even: Option<u32> = None;
+                            let mut used_indices: HashSet<u32> = HashSet::new();
+                            for &(idx, ref hash, _) in &recv_keys {
+                                if is_used(hash) {
+                                    used_indices.insert(idx);
+                                    highest_used_even =
+                                        Some(highest_used_even.map_or(idx, |prev| prev.max(idx)));
+                                }
+                            }
+
+                            let explicit_unused_idx =
+                                current_explicit.as_deref().and_then(|exp| {
+                                    recv_keys
+                                        .iter()
+                                        .find(|(idx, _, addr)| {
+                                            *addr == exp && !used_indices.contains(idx)
+                                        })
+                                        .map(|(idx, _, _)| *idx)
+                                });
+                            let default_unused_idx = recv_keys
+                                .iter()
+                                .find(|(idx, _, _)| {
+                                    !used_indices.contains(idx)
+                                        && highest_used_even.is_none_or(|hi| *idx > hi)
+                                })
+                                .map(|(idx, _, _)| *idx);
+
+                            let anchor_even = explicit_unused_idx
+                                .or(default_unused_idx)
+                                .or(highest_used_even);
+                            let start_even = match anchor_even {
+                                Some(a) => a
+                                    .checked_add(2)
+                                    .ok_or_else(|| "HD derivation index overflow".to_string()),
+                                None => Ok(0),
+                            };
+                            start_even.and_then(|start| {
+                                aw.wallet
+                                    .try_next_unused_receive_address_from(start, is_used)
+                                    .map_err(|e| e.to_string())
                             })
-                            .map_err(|e| e.to_string());
+                        } else {
+                            aw.wallet
+                                .try_next_unused_receive_address(is_used)
+                                .map(|rec| (rec, true))
+                                .map_err(|e| e.to_string())
+                        };
                         drop(chain);
-                        derived.and_then(|rec| aw.save_locked().map(|()| rec))
+                        derived.and_then(|(rec, mutated)| {
+                            if mutated {
+                                aw.save_locked().map(|()| (rec, mutated))
+                            } else {
+                                Ok((rec, mutated))
+                            }
+                        })
                     }
                     Err(_) => Err(
                         "Node is busy validating blocks; try deriving a new address again in a moment."
@@ -1374,11 +1446,22 @@ impl ScrupleApp {
             }
         };
         match res {
-            Ok(rec) => {
-                self.mark_wallet_dirty();
+            Ok((rec, mutated)) => {
+                self.view.recv_explicit_address = Some(rec.address.clone());
+                if self.tab == Tab::Addresses {
+                    self.view.selected_address = Some(rec.address.clone());
+                }
+                if mutated {
+                    self.mark_wallet_dirty();
+                }
                 let address = self.receive_address_display(&rec.address);
+                let verb = if mutated {
+                    "Derived"
+                } else {
+                    "Selected next unused"
+                };
                 self.set_ok(format!(
-                    "Derived receive address #{} ({})",
+                    "{verb} receive address #{} ({})",
                     rec.index.unwrap_or(0),
                     short(&address, 10)
                 ));
@@ -2196,6 +2279,46 @@ impl ScrupleApp {
         let lbl = lookup_address_label(&aw.wallet.labels, self.network, &picked.address)
             .map(ToOwned::to_owned);
         Some((picked.index, display_addr, lbl))
+    }
+
+    /// Receive hero address selector: honors an address explicitly derived via "Derive Fresh
+    /// Address" while it remains unused, automatically falling back to the lowest unused receive
+    /// address above `highest_used` once used (or by default).
+    pub(crate) fn receive_hero_preview(
+        &mut self,
+        snap: &UiSnapshot,
+    ) -> Option<(Option<u32>, String, Option<String>)> {
+        if let Some(ref explicit_addr) = self.view.recv_explicit_address {
+            let mut still_unused_match: Option<(Option<u32>, String, Option<String>)> = None;
+            let mut clear_explicit = true;
+            {
+                let guard = self.active_wallet.lock().unwrap();
+                if let Some(aw) = guard.as_ref() {
+                    if let Some(k) = aw
+                        .wallet
+                        .keys
+                        .iter()
+                        .find(|k| !k.is_change() && k.address == *explicit_addr)
+                    {
+                        if !snap.used_addr_hashes.contains(&k.addr_hash_or_zero()) {
+                            let display_addr = self.receive_key_display(k);
+                            let lbl =
+                                lookup_address_label(&aw.wallet.labels, self.network, &k.address)
+                                    .map(ToOwned::to_owned);
+                            still_unused_match = Some((k.index, display_addr, lbl));
+                            clear_explicit = false;
+                        }
+                    }
+                }
+            }
+            if clear_explicit {
+                self.view.recv_explicit_address = None;
+            }
+            if let Some(found) = still_unused_match {
+                return Some(found);
+            }
+        }
+        self.next_unused_receive_preview(snap)
     }
 
     pub(crate) fn inline_label_cell(
@@ -8226,6 +8349,125 @@ mod tests {
         assert!(
             act_texts.iter().any(|t| t == "Rescan"),
             "Saving Activity toolbar must display Rescan button: {act_texts:?}"
+        );
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn receive_tab_shows_single_next_unused_and_derive_steps_cleanly_without_jumping() {
+        let (mut app, tmp_dir) = make_headless_test_app("recv_step_clean", Tab::Receive);
+        app.ecash.receive_pocket = MoneyPocket::Saving;
+
+        // Simulate a legacy recovered wallet with #0 used and #2..#38 unused (`next_receive_index = 40`).
+        let (hash0, hash4, addr2, addr4, addr6) = {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            for _ in 1..20 {
+                aw.wallet.try_next_receive_address().unwrap();
+            }
+            assert_eq!(aw.wallet.next_receive_index, 40);
+            let h0 = aw.wallet.keys[0].addr_hash().unwrap();
+            let k2 = aw.wallet.keys.iter().find(|k| k.index == Some(2)).unwrap();
+            let k4 = aw.wallet.keys.iter().find(|k| k.index == Some(4)).unwrap();
+            let k6 = aw.wallet.keys.iter().find(|k| k.index == Some(6)).unwrap();
+            (
+                h0,
+                k4.addr_hash().unwrap(),
+                app.receive_key_display(k2),
+                app.receive_key_display(k4),
+                app.receive_key_display(k6),
+            )
+        };
+
+        let mut snap = UiSnapshot::default();
+        snap.used_addr_hashes.insert(hash0);
+
+        let egui_ctx = egui::Context::default();
+        let render_receive = |app: &mut ScrupleApp, snap: &UiSnapshot| -> Vec<String> {
+            app.tab = Tab::Receive;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = egui_ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, snap));
+            out.textures_delta.clear();
+            collect_painted_texts(&out)
+        };
+
+        // 1) Default hero shows #2 (1 above #0), and Recent Addresses does NOT dump #38..#10!
+        let p0 = app.receive_hero_preview(&snap).unwrap();
+        assert_eq!(p0.0, Some(2));
+        assert_eq!(p0.1, addr2);
+        let recv_texts = render_receive(&mut app, &snap);
+        assert!(
+            recv_texts.iter().any(|t| t == "#2"),
+            "Receive tab must show #2: {recv_texts:?}"
+        );
+        assert!(
+            !recv_texts.iter().any(|t| t == "#38" || t == "#20" || t == "#4"),
+            "Receive tab must NOT show unrequested future unused addresses (#4..#38): {recv_texts:?}"
+        );
+
+        // 2) Explicitly clicking Derive Fresh Address steps #2 -> #4 (NOT jumping to #40!)
+        //    and immediately updates the Receive hero card to #4!
+        app.derive_next_receive(&snap.used_addr_hashes);
+        let p1 = app.receive_hero_preview(&snap).unwrap();
+        assert_eq!(p1.0, Some(4));
+        assert_eq!(p1.1, addr4);
+        assert_eq!(
+            app.active_wallet
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .wallet
+                .keys
+                .len(),
+            20,
+            "stepping into existing #4 must not derive #40"
+        );
+
+        // 3) Once #4 is used on-chain, the explicit override clears and hero advances to #6!
+        snap.used_addr_hashes.insert(hash4);
+        let p2 = app.receive_hero_preview(&snap).unwrap();
+        assert_eq!(p2.0, Some(6));
+        assert_eq!(p2.1, addr6);
+        assert!(app.view.recv_explicit_address.is_none());
+
+        // 4) On a clean minimal wallet (`[#0 (used), #2 (unused)]`, `next_receive_index = 2`),
+        //    clicking Derive Fresh Address ONCE derives #4 (not #2 again!) and updates hero to #4.
+        {
+            let mut guard = app.active_wallet.lock().unwrap();
+            let aw = guard.as_mut().unwrap();
+            aw.wallet
+                .keys
+                .retain(|k| matches!(k.index, Some(0) | Some(2)));
+            aw.wallet.next_receive_index = 2;
+        }
+        snap.used_addr_hashes.clear();
+        snap.used_addr_hashes.insert(hash0);
+
+        assert_eq!(app.receive_hero_preview(&snap).unwrap().0, Some(2));
+        app.derive_next_receive(&snap.used_addr_hashes);
+        let p_clean = app.receive_hero_preview(&snap).unwrap();
+        assert_eq!(p_clean.0, Some(4));
+        assert_eq!(p_clean.1, addr4);
+        assert_eq!(
+            app.active_wallet
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .wallet
+                .keys
+                .iter()
+                .map(|k| k.index)
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(2), Some(4)]
         );
 
         shutdown_headless_test_app(app, tmp_dir);

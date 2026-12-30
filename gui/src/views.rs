@@ -4449,7 +4449,8 @@ impl ScrupleApp {
             );
             return;
         }
-        let preview = self.next_unused_receive_preview(snap);
+        let preview = self.receive_hero_preview(snap);
+        let hero_even_idx = preview.as_ref().and_then(|(idx, _, _)| *idx);
         let mut derive = false;
         let mut copied: Option<(String, String)> = None;
         let mut qr_modal: Option<(String, Option<String>, Option<u64>)> = None;
@@ -4459,7 +4460,13 @@ impl ScrupleApp {
             let guard = self.active_wallet.lock().unwrap();
             guard
                 .as_ref()
-                .map(|aw| (aw.wallet.keys.clone(), aw.wallet.labels.clone()))
+                .map(|aw| {
+                    (
+                        aw.wallet.keys.clone(),
+                        aw.wallet.labels.clone(),
+                        aw.wallet.next_change_index,
+                    )
+                })
                 .unwrap_or_default()
         };
         let mut addr_stats: HashMap<Hash32, (u64, usize)> = HashMap::new();
@@ -4832,7 +4839,35 @@ impl ScrupleApp {
                             for k in keys_and_labels
                                 .0
                                 .iter()
-                                .filter(|k| self.view.recv_show_change || !k.is_change())
+                                .filter(|k| {
+                                    let is_chg = k.is_change();
+                                    if is_chg && !self.view.recv_show_change {
+                                        return false;
+                                    }
+                                    let h = k.addr_hash_or_zero();
+                                    let has_bal =
+                                        addr_stats.get(&h).is_some_and(|(bal, _)| *bal > 0);
+                                    let is_used = has_bal || snap.used_addr_hashes.contains(&h);
+                                    if is_used {
+                                        return true;
+                                    }
+                                    if lookup_address_label(
+                                        &keys_and_labels.1,
+                                        self.network,
+                                        &k.address,
+                                    )
+                                    .is_some()
+                                    {
+                                        return true;
+                                    }
+                                    match k.index {
+                                        None => true,
+                                        Some(i) if !is_chg => {
+                                            hero_even_idx.is_none_or(|hero| i <= hero)
+                                        }
+                                        Some(i) => i < keys_and_labels.2,
+                                    }
+                                })
                                 .rev()
                                 .take(15)
                             {

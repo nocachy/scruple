@@ -9,7 +9,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 use scruple::crypto::Hash32;
 use scruple::params::{ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR, TICKER};
-use scruple::wallet::DEFAULT_GAP_LIMIT;
 
 use crate::byoe::{ByoeWizardState, EntropySource, TARGET_ENTROPY_BITS};
 use crate::explorer;
@@ -1096,19 +1095,22 @@ impl ScrupleApp {
                             } else {
                                 Some(passphrase.as_str())
                             };
+                            // Pre-derive only index #0 synchronously so recovery does not burn
+                            // 20 unused addresses or jump `next_receive_index` to 40; the
+                            // background `RescanWorker` scans the full gap limit in memory.
                             let imported = match target_path.as_deref() {
                                 Some(path) => wallet_store::import_wallet_at_path_locked(
                                     path,
                                     mnemonic,
                                     pass,
-                                    DEFAULT_GAP_LIMIT,
+                                    1,
                                 ),
                                 None => wallet_store::import_wallet_locked(
                                     &self.wallets_dir,
                                     name,
                                     mnemonic,
                                     pass,
-                                    DEFAULT_GAP_LIMIT,
+                                    1,
                                 ),
                             };
                             match imported {

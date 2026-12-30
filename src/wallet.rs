@@ -2120,6 +2120,97 @@ impl Wallet {
         )))
     }
 
+    /// Find or derive the lowest unused even HD receive address at or above `start_index`
+    /// (must be even), skipping any address for which `is_used(&addr_hash)` returns `true`
+    /// (capped at [`MAX_UNUSED_SKIP`] skipped addresses).
+    ///
+    /// Returns `(key_record, mutated)` where `mutated` is `true` if a new key was added to
+    /// `self.keys` or `self.next_receive_index` advanced (so the caller should persist to disk).
+    ///
+    /// - Unlike [`Self::try_next_unused_receive_address`], this starts scanning at `start_index`
+    ///   rather than `self.next_receive_index`, so stale high cursors cannot cause callers to
+    ///   skip unused earlier addresses.
+    /// - Any skipped already-used HD keys are retained in `self.keys` (sorted by HD index).
+    /// - Advances `self.next_receive_index` monotonically to at least `found_index + 2`.
+    /// - For legacy non-HD wallets, falls back to [`Self::try_next_unused_receive_address`].
+    /// - On error (odd `start_index`, overflow, or cap exceeded), wallet state is rolled back.
+    pub fn try_next_unused_receive_address_from<F>(
+        &mut self,
+        start_index: u32,
+        mut is_used: F,
+    ) -> Result<(KeyRecord, bool), WalletError>
+    where
+        F: FnMut(&Hash32) -> bool,
+    {
+        if !self.is_hd() {
+            let rec = self.try_next_unused_receive_address(is_used)?;
+            return Ok((rec, true));
+        }
+        if !start_index.is_multiple_of(2) {
+            return Err(WalletError::Msg("HD receive index must be even".into()));
+        }
+
+        let orig_recv = self.next_receive_index;
+        let orig_next = self.next_index;
+        let orig_keys_len = self.keys.len();
+
+        let mut idx = start_index;
+        let mut derived_any = false;
+        for _ in 0..=MAX_UNUSED_SKIP {
+            let already_had = self.keys.iter().any(|k| k.index == Some(idx));
+            let rec = match self.derive_or_get_hd_key(idx) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.next_receive_index = orig_recv;
+                    self.next_index = orig_next;
+                    self.keys.truncate(orig_keys_len);
+                    return Err(e);
+                }
+            };
+            if !already_had {
+                derived_any = true;
+            }
+            let hash = match rec.addr_hash() {
+                Ok(h) => h,
+                Err(e) => {
+                    self.next_receive_index = orig_recv;
+                    self.next_index = orig_next;
+                    self.keys.truncate(orig_keys_len);
+                    return Err(e);
+                }
+            };
+            let next_after = match idx.checked_add(2) {
+                Some(n) => n,
+                None => {
+                    self.next_receive_index = orig_recv;
+                    self.next_index = orig_next;
+                    self.keys.truncate(orig_keys_len);
+                    return Err(WalletError::Msg("HD derivation index overflow".into()));
+                }
+            };
+            if !is_used(&hash) {
+                if derived_any {
+                    self.keys.sort_by_key(|k| (k.index.is_none(), k.index));
+                }
+                let mut cursor_advanced = false;
+                if next_after > self.next_receive_index {
+                    self.next_receive_index = next_after;
+                    self.sync_next_index();
+                    cursor_advanced = true;
+                }
+                return Ok((rec, derived_any || cursor_advanced));
+            }
+            idx = next_after;
+        }
+
+        self.next_receive_index = orig_recv;
+        self.next_index = orig_next;
+        self.keys.truncate(orig_keys_len);
+        Err(WalletError::Msg(format!(
+            "exceeded MAX_UNUSED_SKIP ({MAX_UNUSED_SKIP}) already-used HD receive addresses without finding an unused address"
+        )))
+    }
+
     /// Derive the next unused internal change address (odd HD indices `1, 3, 5, ...`),
     /// automatically skipping any candidate address for which `is_used(&addr_hash)` returns `true`
     /// (capped at [`MAX_UNUSED_SKIP`] skipped addresses).
@@ -10943,5 +11034,57 @@ mod tests {
         assert!(wallet
             .merge_discovered_hd_keys(vec![], None, Some(2))
             .is_err());
+    }
+
+    #[test]
+    fn try_next_unused_receive_address_from_steps_cleanly_and_rolls_back_on_error() {
+        let (mut wallet, _phrase) = Wallet::create_new();
+        // Simulate a stale high cursor (e.g. from legacy `from_mnemonic(_, 20)`).
+        wallet.next_receive_index = 40;
+        wallet.next_index = 40;
+
+        let h2 = wallet.derive_key_at(2).unwrap().addr_hash().unwrap();
+        let mut used = HashSet::new();
+        used.insert(h2);
+
+        // Starting from 2 skips already-used #2 (retaining it) and derives #4 without jumping to #40.
+        let (rec4, mutated) = wallet
+            .try_next_unused_receive_address_from(2, |h| used.contains(h))
+            .unwrap();
+        assert_eq!(rec4.index, Some(4));
+        assert!(mutated);
+        assert_eq!(wallet.next_receive_index, 40, "cursor remains monotonic");
+        let indices: Vec<Option<u32>> = wallet.keys.iter().map(|k| k.index).collect();
+        assert_eq!(indices, vec![Some(0), Some(2), Some(4)]);
+
+        // Re-requesting starting at 4 reuses already-present #4 with `mutated == false`.
+        let (rec4_again, mutated_again) = wallet
+            .try_next_unused_receive_address_from(4, |h| used.contains(h))
+            .unwrap();
+        assert_eq!(rec4_again.index, Some(4));
+        assert!(!mutated_again);
+
+        // Starting at 40 advances cursor monotonically to 42.
+        let (rec40, mutated40) = wallet
+            .try_next_unused_receive_address_from(40, |_| false)
+            .unwrap();
+        assert_eq!(rec40.index, Some(40));
+        assert!(mutated40);
+        assert_eq!(wallet.next_receive_index, 42);
+
+        // Odd start index and overflow (both direct and after skipping multiple keys) reject
+        // cleanly without mutating keys or cursors.
+        let keys_before = wallet.keys.len();
+        assert!(wallet
+            .try_next_unused_receive_address_from(3, |_| false)
+            .is_err());
+        assert!(wallet
+            .try_next_unused_receive_address_from(u32::MAX - 1, |_| false)
+            .is_err());
+        assert!(wallet
+            .try_next_unused_receive_address_from(u32::MAX - 5, |_| true)
+            .is_err());
+        assert_eq!(wallet.keys.len(), keys_before);
+        assert_eq!(wallet.next_receive_index, 42);
     }
 }

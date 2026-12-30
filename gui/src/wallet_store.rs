@@ -337,10 +337,129 @@ where
         return Ok((rec, false));
     }
 
-    let rec = wallet
-        .try_next_unused_receive_address(is_used)
+    let start_idx = match highest_used_hd {
+        Some(hi) => hi
+            .checked_add(2)
+            .ok_or_else(|| "HD derivation index overflow".to_string())?,
+        None => 0,
+    };
+    let (rec, mutated) = wallet
+        .try_next_unused_receive_address_from(start_idx, is_used)
         .map_err(|e| e.to_string())?;
-    Ok((rec, true))
+    Ok((rec, mutated))
+}
+
+/// Resolve the next unused even receive address for an eCash withdrawal to the user's own
+/// Saving wallet without jumping to a stale high `next_receive_index` or clobbering custom
+/// user labels:
+///
+/// 1. Reuses the lowest unused even receive key strictly above `highest_used_hd` that is not
+///    `avoid_hash` (e.g. an active solo-mining payout target) and either has no label or already
+///    carries the `"eCash withdrawal"` label (so failed withdrawal retries do not burn keys).
+/// 2. Otherwise derives the lowest unused even receive address starting at `highest_used_hd + 2`
+///    (or `0` if none used), skipping any address that is used, matches `avoid_hash`, or carries
+///    a custom user label.
+pub fn resolve_unused_withdrawal_address<F>(
+    wallet: &mut Wallet,
+    avoid_hash: Option<Hash32>,
+    mut is_used: F,
+) -> Result<(KeyRecord, bool), String>
+where
+    F: FnMut(&Hash32) -> bool,
+{
+    const WITHDRAWAL_LABEL: &str = "eCash withdrawal";
+
+    let mut receive_keys: Vec<(Option<u32>, Hash32, KeyRecord)> = Vec::new();
+    for k in &wallet.keys {
+        if k.is_change() {
+            continue;
+        }
+        if let Ok(h) = k.addr_hash() {
+            receive_keys.push((k.index, h, k.clone()));
+        }
+    }
+    receive_keys.sort_by_key(|(idx, _, _)| match idx {
+        Some(i) => (0u8, *i),
+        None => (1u8, u32::MAX),
+    });
+
+    let mut highest_used_hd: Option<u32> = None;
+    let mut statuses: Vec<(Option<u32>, Hash32, KeyRecord, bool)> =
+        Vec::with_capacity(receive_keys.len());
+    for (idx, h, rec) in receive_keys {
+        let used = is_used(&h);
+        if used {
+            if let Some(i) = idx {
+                highest_used_hd = Some(highest_used_hd.map_or(i, |prev| prev.max(i)));
+            }
+        }
+        statuses.push((idx, h, rec, used));
+    }
+
+    let has_custom_label = |addr: &str, h: &Hash32| -> bool {
+        let check = |key: &str| {
+            matches!(
+                wallet.labels.get(key),
+                Some(lbl) if !lbl.trim().is_empty() && lbl != WITHDRAWAL_LABEL
+            )
+        };
+        if check(addr) || check(&addr.trim().to_ascii_lowercase()) {
+            return true;
+        }
+        let legacy = scruple::crypto::format_address(scruple::params::ADDR_VERSION_SQISIGN_L1, h);
+        if check(&legacy) {
+            return true;
+        }
+        for net in [
+            scruple::params::Network::Mainnet,
+            scruple::params::Network::Testnet,
+            scruple::params::Network::Devnet,
+        ] {
+            let b32 = scruple::crypto::format_address_bech32m(
+                net,
+                scruple::params::ADDR_VERSION_SQISIGN_L1,
+                h,
+            );
+            if check(&b32) {
+                return true;
+            }
+        }
+        false
+    };
+
+    for (idx, h, rec, used) in &statuses {
+        if *used || avoid_hash == Some(*h) {
+            continue;
+        }
+        if let Some(i) = *idx {
+            if highest_used_hd.is_some_and(|hi| i <= hi) {
+                continue;
+            }
+        }
+        if has_custom_label(&rec.address, h) {
+            continue;
+        }
+        return Ok((rec.clone(), false));
+    }
+
+    let custom_labeled_hashes: std::collections::HashSet<Hash32> = statuses
+        .iter()
+        .filter(|(_, h, rec, _)| has_custom_label(&rec.address, h))
+        .map(|(_, h, _, _)| *h)
+        .collect();
+
+    let start_idx = match highest_used_hd {
+        Some(hi) => hi
+            .checked_add(2)
+            .ok_or_else(|| "HD derivation index overflow".to_string())?,
+        None => 0,
+    };
+    let (rec, mutated) = wallet
+        .try_next_unused_receive_address_from(start_idx, |h| {
+            avoid_hash == Some(*h) || custom_labeled_hashes.contains(h) || is_used(h)
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((rec, mutated))
 }
 
 /// Called immediately after a mined block is accepted into `ChainState`:
@@ -547,5 +666,44 @@ mod tests {
             "wallet deletion must also remove .ecash/ sidecar directory"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withdrawal_and_mining_address_resolution_do_not_jump_to_stale_cursor() {
+        let (mut wallet, _) = Wallet::create_new();
+        let hash0 = wallet.keys[0].addr_hash().unwrap();
+        // Simulate a stale cursor from an old recovery (`next_receive_index = 40`).
+        wallet.next_receive_index = 40;
+        wallet.next_index = 40;
+
+        let mut used = HashSet::new();
+        used.insert(hash0);
+
+        // Mining derives #2 (not #40!).
+        let (m2, m_mut) = resolve_unused_mining_address(&mut wallet, |h| used.contains(h)).unwrap();
+        assert_eq!(m2.index, Some(2));
+        assert!(m_mut);
+
+        // Withdrawal skips an active mining target (#2), deriving #4 (not #40!).
+        let hash2 = m2.addr_hash().unwrap();
+        let (w4, w_mut) =
+            resolve_unused_withdrawal_address(&mut wallet, Some(hash2), |h| used.contains(h))
+                .unwrap();
+        assert_eq!(w4.index, Some(4));
+        assert!(w_mut);
+        wallet.set_label(w4.address.clone(), "eCash withdrawal");
+
+        // Retrying a failed withdrawal reuses unused #4 labeled "eCash withdrawal" instead of burning #6.
+        let (w4_retry, retry_mut) =
+            resolve_unused_withdrawal_address(&mut wallet, Some(hash2), |h| used.contains(h))
+                .unwrap();
+        assert_eq!(w4_retry.index, Some(4));
+        assert!(!retry_mut);
+
+        // Custom user labels are never clobbered: label #2 "Client Invoice" and clear avoid_hash -> picks #4!
+        wallet.set_label(m2.address.clone(), "Client Invoice");
+        let (w_skip_custom, _) =
+            resolve_unused_withdrawal_address(&mut wallet, None, |h| used.contains(h)).unwrap();
+        assert_eq!(w_skip_custom.index, Some(4));
     }
 }
