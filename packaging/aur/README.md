@@ -63,7 +63,7 @@ updpkgsums
 | `/usr/share/icons/hicolor/*/apps/money.scruple.wallet.*` | rendered from `assets/scruple-icon.svg` |
 
 The `.desktop` and `.metainfo.xml` files are taken from the `packaging/flatpak/`
-directory shipped in the `v0.1.1` release tarball, so they track upstream
+directory shipped in the `v0.1.2` release tarball, so they track upstream
 instead of drifting from a vendored copy. The only change is the
 Flatpak-specific `flatpak run --command=scruple money.scruple.wallet` hint in
 the AppStream metadata, which `prepare()` rewords to the native `scruple`
