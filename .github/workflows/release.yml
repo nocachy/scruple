@@ -632,10 +632,186 @@ jobs:
         with:
           name: release-windows-x86_64
           path: dist/*
+  build-android:
+    name: Build Android arm64-v8a Pool Miner (.apk)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android
+
+      - name: Patch randomx-rs for Android arm64-v8a
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+
+          # Resolve the exact manifest path of randomx-rs deterministically without wildcards
+          RANDOMX_MANIFEST=$(cargo metadata --format-version 1 --locked | python3 -c '
+          import json, sys
+          meta = json.load(sys.stdin)
+          pkg = next(p for p in meta["packages"] if p["name"] == "randomx-rs")
+          print(pkg["manifest_path"])
+          ')
+          RANDOMX_SRC_DIR=$(dirname "$RANDOMX_MANIFEST")
+
+          rm -rf /tmp/randomx-rs-android
+          cp -r "$RANDOMX_SRC_DIR" /tmp/randomx-rs-android
+
+          cat << 'PATCH' > /tmp/randomx-rs-android/build.rs
+          use std::env;
+          fn main() {
+              let target = env::var("TARGET").unwrap_or_default();
+              let mut cfg = cmake::Config::new("RandomX");
+              if target.contains("android") {
+                  cfg.define("ANDROID_ABI", "arm64-v8a")
+                     .define("ANDROID_PLATFORM", "android-28")
+                     .define("ANDROID_STL", "c++_static")
+                     .define("ARCH", "armv8-a+crypto");
+              } else {
+                  cfg.define("ARCH", "native");
+              }
+              let dst = cfg.build();
+              println!("cargo:rustc-link-search=native={}/lib", dst.display());
+              println!("cargo:rustc-link-search=native={}/lib64", dst.display());
+              println!("cargo:rustc-link-lib=static=randomx");
+              if target.contains("android") {
+                  println!("cargo:rustc-link-lib=c++_static");
+                  println!("cargo:rustc-link-lib=c++abi");
+              } else if !target.contains("msvc") {
+                  println!("cargo:rustc-link-lib=stdc++");
+              }
+          }
+          PATCH
+
+      - name: Cross-compile scruple CLI for Android arm64-v8a
+        run: |
+          set -euo pipefail
+          export TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
+          export CC_aarch64_linux_android=$TOOLCHAIN/bin/aarch64-linux-android28-clang
+          export CXX_aarch64_linux_android=$TOOLCHAIN/bin/aarch64-linux-android28-clang++
+          export AR_aarch64_linux_android=$TOOLCHAIN/bin/llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
+          export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake
+          export CMAKE_GENERATOR_aarch64_linux_android=Ninja
+          CLANG_RT_DIR=$(dirname $($CC_aarch64_linux_android --print-libgcc-file-name))
+          RUSTFLAGS="-L native=$CLANG_RT_DIR -l static=clang_rt.builtins-aarch64-android -C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo build \
+              --offline \
+              --release \
+              --bin scruple \
+              --target aarch64-linux-android \
+              --config 'patch.crates-io.randomx-rs.path="/tmp/randomx-rs-android"'
+
+      - name: Package & sign Android APK
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          
+          # Dynamically resolve latest installed Android build-tools and platform
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          PLATFORM_DIR=$(find "$ANDROID_HOME/platforms" -mindepth 1 -maxdepth 1 -type d -name "android-*" | sort -V | tail -n 1)
+          PLATFORM_JAR="$PLATFORM_DIR/android.jar"
+
+          # Derive versionName and monotonic versionCode from TAG (e.g. v1.2.3 -> 10203)
+          VERSION_NAME="${TAG#v}"
+          VERSION_CODE=$(python3 -c '
+          import os, re
+          tag = os.environ["TAG"].lstrip("v")
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)", tag)
+          if m:
+              major, minor, patch = map(int, m.groups())
+              print(max(1, major * 10000 + minor * 100 + patch))
+          else:
+              print(1)
+          ')
+
+          mkdir -p dist android/assets android/lib/arm64-v8a android/build/gen android/build/classes android/build/dex
+
+          cp target/aarch64-linux-android/release/scruple android/lib/arm64-v8a/libscruple.so
+          cp /etc/ssl/certs/ca-certificates.crt android/assets/cacert.pem
+
+          "$BUILD_TOOLS/aapt2" link -o android/build/unaligned.apk \
+            --manifest android/AndroidManifest.xml \
+            --version-code "$VERSION_CODE" \
+            --version-name "$VERSION_NAME" \
+            -I "$PLATFORM_JAR" \
+            --java android/build/gen \
+            -A android/assets
+
+          javac -source 11 -target 11 -classpath "$PLATFORM_JAR" -d android/build/classes \
+            android/src/money/scruple/miner/LogReceiver.java \
+            android/src/money/scruple/miner/MinerService.java \
+            android/src/money/scruple/miner/MainActivity.java
+
+          "$BUILD_TOOLS/d8" --min-api 28 --lib "$PLATFORM_JAR" --output android/build/dex android/build/classes/money/scruple/miner/*.class
+
+          python3 -c '
+          import zipfile
+          with zipfile.ZipFile("android/build/unaligned.apk", "a") as z:
+              z.write("android/build/dex/classes.dex", "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
+              z.write("android/lib/arm64-v8a/libscruple.so", "lib/arm64-v8a/libscruple.so", compress_type=zipfile.ZIP_STORED)
+          '
+
+          "$BUILD_TOOLS/zipalign" -f -P 16 4 android/build/unaligned.apk android/build/aligned.apk
+
+          # Sign with persistent release keystore on upstream repo when configured; fallback for forks
+          if [ "${{ github.repository }}" = "scruple-money/scruple" ] && [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/release.keystore
+            KEYSTORE_PATH="android/release.keystore"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASSWORD"
+          else
+            keytool -genkeypair -noprompt -keystore android/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Scruple,O=Android,C=US"
+            KEYSTORE_PATH="android/debug.keystore"
+            KS_PASS="android"
+            KEY_ALIAS="androiddebugkey"
+            KEY_PASS="android"
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE_PATH" \
+            --ks-pass "pass:$KS_PASS" --ks-key-alias "$KEY_ALIAS" --key-pass "pass:$KEY_PASS" \
+            --out "dist/Scruple-Pool-Miner-${TAG}-android-arm64.apk" android/build/aligned.apk
+
+          rm -f android/release.keystore android/debug.keystore
+
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android-arm64
+          path: dist/*
   publish-draft:
     name: Create Draft GitHub Release
-    needs: [build-linux, build-flatpak, orchard-upload, build-macos, build-windows]
+    needs: [build-linux, build-flatpak, orchard-upload, build-macos, build-windows, build-android]
     if: >-
       always() &&
       needs.build-linux.result == 'success' &&

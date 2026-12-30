@@ -45,3 +45,9 @@ packaging/flatpak/cargo-sources.json
 packaging/orchard/tree/
 orchard-dist/
 orchard-tree-*.tgz
+
+# Android
+android/build/
+android/assets/
+android/lib/
+android/*.keystore

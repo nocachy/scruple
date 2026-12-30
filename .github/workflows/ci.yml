@@ -132,3 +132,84 @@ jobs:
         run: |
           cargo test --release --lib --locked -- --skip full_memory_dataset_matches_light_mode_and_mines_parallel
           cargo test --release -p scruple-gui --locked
+
+  android:
+    name: Android arm64-v8a Check & Clippy
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: android-arm64
+
+      - name: Patch randomx-rs for Android arm64-v8a
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+
+          RANDOMX_MANIFEST=$(cargo metadata --format-version 1 --locked | python3 -c '
+          import json, sys
+          meta = json.load(sys.stdin)
+          pkg = next(p for p in meta["packages"] if p["name"] == "randomx-rs")
+          print(pkg["manifest_path"])
+          ')
+          RANDOMX_SRC_DIR=$(dirname "$RANDOMX_MANIFEST")
+
+          rm -rf /tmp/randomx-rs-android
+          cp -r "$RANDOMX_SRC_DIR" /tmp/randomx-rs-android
+
+          cat << 'PATCH' > /tmp/randomx-rs-android/build.rs
+          use std::env;
+          fn main() {
+              let target = env::var("TARGET").unwrap_or_default();
+              let mut cfg = cmake::Config::new("RandomX");
+              if target.contains("android") {
+                  cfg.define("ANDROID_ABI", "arm64-v8a")
+                     .define("ANDROID_PLATFORM", "android-28")
+                     .define("ANDROID_STL", "c++_static")
+                     .define("ARCH", "armv8-a+crypto");
+              } else {
+                  cfg.define("ARCH", "native");
+              }
+              let dst = cfg.build();
+              println!("cargo:rustc-link-search=native={}/lib", dst.display());
+              println!("cargo:rustc-link-search=native={}/lib64", dst.display());
+              println!("cargo:rustc-link-lib=static=randomx");
+              if target.contains("android") {
+                  println!("cargo:rustc-link-lib=c++_static");
+                  println!("cargo:rustc-link-lib=c++abi");
+              } else if !target.contains("msvc") {
+                  println!("cargo:rustc-link-lib=stdc++");
+              }
+          }
+          PATCH
+
+      - name: Check & Clippy scruple CLI for Android arm64-v8a
+        run: |
+          set -euo pipefail
+          export TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
+          export CC_aarch64_linux_android=$TOOLCHAIN/bin/aarch64-linux-android28-clang
+          export CXX_aarch64_linux_android=$TOOLCHAIN/bin/aarch64-linux-android28-clang++
+          export AR_aarch64_linux_android=$TOOLCHAIN/bin/llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
+          export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake
+          export CMAKE_GENERATOR_aarch64_linux_android=Ninja
+          CLANG_RT_DIR=$(dirname $($CC_aarch64_linux_android --print-libgcc-file-name))
+          RUSTFLAGS="-L native=$CLANG_RT_DIR -l static=clang_rt.builtins-aarch64-android -C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo clippy \
+              --offline \
+              --bin scruple \
+              --target aarch64-linux-android \
+              --config 'patch.crates-io.randomx-rs.path="/tmp/randomx-rs-android"' \
+              -- -D warnings
