@@ -7,12 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-29
+
+Major feature and security hardening release introducing automatic background HD wallet rescans, decentralization-first mining pool directory integration, unified QR code and camera scanning across on-chain and eCash flows, Bech32m-standardized GUI address display, SIP-0003 deterministic sub-seed wallets, deterministic eCash sent-token recovery, Lightning-compatible SHA-256 HTLC eCash locks, and 31 security audit remediations (no L1 consensus changes; fully backward-compatible with existing nodes and eCash mints).
+
 ### Added
-- **Bech32m Receive Address Display with Format Selector (`gui/src/{main,views}.rs`):**
-  - Added an `Address format: Bech32m | Legacy` selector to the desktop GUI **Receive** tab. Bech32m is the default; the selection is applied consistently to the next-unused receive preview and every **Recent Addresses** row (displayed text, clipboard copy, QR code payload, and explorer link), for both receive and change addresses on mainnet, testnet, and devnet.
-  - The wallet continues to store addresses and key labels by their original representation; only the presented text changes. Mining payout display and the Addresses tab keep their previous behavior.
-- **Address Labels on Coin Rows (`gui/src/views.rs`):**
+- **Automatic Background HD Wallet Rescan & Rescan UI (`src/wallet.rs`, `gui/src/{rescan,main,views,dialogs,snapshot,wallet_store}.rs`, #71):**
+  - Extracted shared `HdGapScanner` / `HdGapBatch`, zeroized `HdRescanSeed`, and atomic `Wallet::merge_discovered_hd_keys` so multi-PC wallets sharing a 24-word seed or SIP-0003 sub-seed automatically discover newly received, mined, or change addresses without blocking the UI or holding nested locks.
+  - Added a dedicated parallel `RescanWorker` running on wallet open/unlock/switch/import, incrementally during IBD catch-up, upon IBD completion, on new synced tips and reorgs, and on mempool updates, with error backoff, durable disk-save retries, and clean cancellation on close/rekey/exit.
+  - Surfaced visible **Rescan** / **Rescanning…** controls across Portfolio → Saving, Coins (UTXOs), Address Book, Activity (Saving), Node → Advanced / Recovery, and Active Wallet → Manage, plus live `Syncing H/HH` and `Rescanning…` header indicators.
+- **Decentralization-First Pool Directory & Recommendations (`src/pool.rs`, `gui/src/{pool_directory,pool_view,explorer,main,miner,views,icons}.rs`, #70):**
+  - Integrated `https://pools.scruple.money/api/v1/pools` (`--pool-directory-url`, Mainnet default) to prepopulate first-launch Mainnet `pools.json` files with healthy, online, synced, TLS (`wss://`) pools under `<25%` network share using inverse-share-weighted default selection.
+  - Added the **Recommended** pool directory sub-tab with live decentralization KPIs (risk level, HHI, solo/unknown share), region and `<25%` filters, **Pick Decentralized Pool**, **Sync Recommended to Saved**, 1-click **Use Pool** / **Save**, and conditional decentralization advisories in **Overview & Workers** whenever the selected pool is `≥25%` share, offline, lagging, or plaintext `ws://`.
+- **Unified QR Code Display & Live Camera Scanning (`gui/src/{qr_uri,webcam_qr,ui_kit,dialogs,views,ecash,ecash_view,multisig,multisig_view,inspector,main}.rs`, #67):**
+  - Added canonical payment-link URI encoding and parsing (`scruple:<addr>?amount=<xsl>`, `scruple-ecash:`) and a reusable `QrScannerSession` inline camera scanner with mirrored live preview, cross-type scan guidance / one-click pocket switching, and transparent animated `xslms1:c:` multi-frame QR reassembly across Send/Receive (Saving & Spending), Move Money, Mints, Shared Vaults, and Address Inspector.
+  - Added adaptive animated QR playback (`adaptive_qr_card`) and enlarged QR modals (`Dialog::Qr`, zeroized `Dialog::EcashTokenQr`) for dense eCash tokens and payment links.
+- **SIP-0003 Deterministic Sub-Seed Derivation (`src/crypto.rs`, `src/wallet.rs`, `src/main.rs`, `src/ecash/`, `gui/src/{dialogs,ecash,ecash_view,main}.rs`, #68):**
+  - Implemented `scruple-subseed-v1` one-way BLAKE3 XOF child sub-seed derivation (hard-rejecting index `0`) and strict 105-character checksummed `xslsubA...` envelopes (`SubSeedV1`, `encode_sub_seed_token`, `decode_sub_seed_token`) verified against all SIP-0003 §3.6 golden vectors.
+  - Added `scruple wallet derive-subseed` and `scruple wallet import-subseed` CLI commands, `Wallet::from_sub_seed` / `derive_sub_seed_token` (flat hierarchy without persisting master mnemonics), and full `EcashSession`, CLI, and GUI eCash support for sub-seed wallets.
+- **Lightning-Compatible eCash SHA-256 HTLC Locks (`src/ecash/`, `src/cli_ecash.rs`, `gui/src/{ecash,ecash_view,main}.rs`, #66):**
+  - Added `LockDescriptor::HtlcSha256` (wire tag `0x03`, `"htlc_sha256"`) and federation `supported_lock_tags` capability discovery and quorum-digest verification, updating `scruple-cash-core` / `scruple-cash-wallet` pins.
+  - Added `EcashSession` HTLC create/claim/refund methods, CLI HTLC subcommands and `ecash decode` / `mints info` / `pending` lock reporting, and pre-auto-join bearer-claim guards for `0x02`/`0x03` HTLC tokens in CLI and GUI.
+- **Deterministic eCash Outgoing Sent-Token Recovery & Canonical SDK Outbox (`src/ecash/`, `src/cli_ecash.rs`, `gui/src/{ecash,ecash_view,views,dialogs,main}.rs`, #65):**
+  - Consolidated outgoing eCash tokens onto the SDK's canonical encrypted `WalletData::sent_tokens` with deterministic `scruple-ecash-send-secret-v1` recovery hints, zero-loss migration of legacy `outgoing.enc`, `scruple ecash dismiss`, and cross-device BIP-39 restore of unclaimed outgoing tokens directly into the Outbox without auto-mixing into spendable balance.
+  - Added automatic `recover_pending()` recovery on open/sync, an Interrupted Sends recovery banner, upgraded Outbox controls (Copy, View QR/Code, Check Status, Reclaim, Dismiss), and stronger `LeaveMint` / `DeleteWallet` safety warnings.
+- **Owning-Address Labels on Coin Rows (`gui/src/views.rs`, #61):**
   - Coins & Addresses (Coins/UTXOs) rows now show the owning address's label alongside the coin, preserving the outpoint identifier and keeping identifying address prefix/suffix characters visible in narrow layouts (full text available on hover).
+
+### Changed
+- **Bech32m-Standardized GUI Address Display with Legacy Send Support (`gui/src/{views,main,dialogs,ecash_view,inspector,miner,multisig,multisig_view,pool_view,snapshot,visualizer,wallet_store}.rs`, #61, #69):**
+  - Standardized all user-facing desktop GUI address displays (Receive, Address Book, Coins, Activity, Inspectors, Dialogs, Solo/Pool Mining, Analytics, Visualizer, and Shared Vaults) on network-scoped BIP-350 Bech32m (`xsl1…` / `txsl1…` / `dxsl1…`) with responsive Receive QR card layout, while preserving full ability to send or withdraw to pasted/scanned legacy `xsl1:` / `xsl2:` addresses with unchecksummed-address warnings and canonical Bech32m equivalents.
+
+### Security
+- **v0.1.1 Security Audit Remediation — 31 Findings (`src/{p2p,chain,storage,rpc,wallet,pow,multisig_qr,main}.rs`, `src/ecash/{session,storage}.rs`, `gui/src/{dialogs,multisig,pairing}.rs`, `SPEC.md`, #63):**
+  - **P2P, Chain, Storage & PoW:** Added pre-lock `MSG_PEERS` rate limiting with O(1) per-subnet tracking and unknown-address budgets (`H-1`); moved structural tx validation, single-read-txn UTXO snapshots, and SQIsign/multisig checks into a 3-phase tip-bound off-lock pipeline with `RecentTxRejectCache` replay scoring (`H-2`); added pre-decode 85-byte header gating (`M-1`), global `128 MiB` outbound send-queue byte caps (`M-2`), `8 MiB` Dandelion stem-pool caps with offline `pending_fluff` (`M-3`), stale DSProof cleanup across all mempool removal paths (`M-4`), RAII `SessionCleanupGuard` and panic containment (`M-10`), `DnsLimiterState` (`L-10`), extended IPv6 non-routable filtering (`L-12`), read-snapshot `mark_header_invalid` (`L-13`), `MIN_PRUNE_KEEP = 288` (`L-14`), O(1) outbound ping nonce tracking (`L-15`), zero-alloc encoded-length checks (`L-16`), LRU nonstandard reject caches (`L-17`), and `SPEC.md` §5.1 `target > 0` documentation (`L-18`).
+  - **RPC:** Added lock-free `ChainReadHandle` batched address-history reads with `MAX_ADDRESS_HISTORY_OFFSET = 100k`, request deadlines, and `16 MiB` bounded response writers (`M-5`, `M-6`), strict `Content-Type` / `Origin` / `Sec-Fetch-Site` / `Host` CSRF & DNS-rebinding enforcement (`L-8`), separate pre-auth connection limits and 3s pre-auth timeouts (`L-9`), and fail-closed `0o077` cookie/token permission checks (`L-11`).
+  - **Wallet, eCash & Multisig/Pairing/GUI:** Hardened eCash RFC 3986/5952 guardian URL canonicalization and 1-vote-per-canonical-URL quorum caps (`M-7`), tightened Argon2/wallet read caps (`M-8`), enforced structural and PoP bounds before SQIsign curve validation (`M-9`, `MAX_WALLET_KEYS = 4_096`, `MAX_VAULT_TOTAL_PUBKEYS = 36_000`), added crash-recoverable `RekeyJournal` for coordinated wallet + eCash rekeying (`L-2`), bound cosigner metadata into v2/v3 PoP with safe legacy fallback (`L-3`), added per-IP pairing rate limiting (`L-4`), `ChunkedQrAssembler` bounds (`L-5`), bounded eCash DNS lookup tracking (`L-6`), LAN handoff hardening (`L-7`), symlink-safe lock/atomic-write canonicalization (`L-1`), and zeroized wallet reads with parent-dir `fsync` (`L-19`).
 
 ## [0.1.1] - 2026-12-22
 
@@ -257,7 +287,8 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/scruple-money/scruple/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/scruple-money/scruple/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/scruple-money/scruple/compare/v0.0.7...v0.1.0
 [0.0.7]: https://github.com/scruple-money/scruple/compare/v0.0.6...v0.0.7

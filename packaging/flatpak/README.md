@@ -65,5 +65,5 @@ flatpak override --user --device=all money.scruple.wallet
 Install a downloaded bundle with:
 
 ```bash
-flatpak install --user Scruple-v0.1.1-x86_64.flatpak
+flatpak install --user Scruple-v0.1.2-x86_64.flatpak
 ```

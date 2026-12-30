@@ -47,6 +47,11 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.1.2" date="2026-12-29">
+      <description>
+        <p>Major wallet, eCash, mining, and security release: automatic background HD wallet rescan with discoverable Rescan UI, decentralization-first pool directory and recommendations, unified QR code and camera scanning across chain and eCash flows, Bech32m-standardized GUI address display, SIP-0003 deterministic sub-seed wallets, deterministic eCash sent-token recovery and SHA-256 HTLC locks, and 31 security audit remediations across P2P, chain, RPC, wallet, eCash, and multisig.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-22">
       <description>
         <p>Security patch release remediating multisig change spoofing, P2P/mempool RandomX and SQIsign DoS vectors, IBD staller spoofing, eCash auto-join SSRF/DNS-rebinding and wallet deletion hygiene, pool miner liveness, and fips204 RUSTSEC-2026-0707.</p>
