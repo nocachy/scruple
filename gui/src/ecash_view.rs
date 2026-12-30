@@ -4787,8 +4787,10 @@ impl ScrupleApp {
 
     // ------------------------------------------------------------ In-place L1 payment helpers
 
-    /// Derive a brand-new unused HD receive address, label it `"eCash withdrawal"`,
-    /// persist the wallet to disk, and return its network-scoped Bech32m representation.
+    /// Select or derive the next unused HD receive address (reusing an existing unlabeled or
+    /// prior-unpaid `"eCash withdrawal"` address above `highest_used` instead of jumping to a
+    /// stale cursor), label it `"eCash withdrawal"`, persist if changed, and return its
+    /// network-scoped Bech32m representation.
     ///
     /// Strictly respects lock ordering: acquires `active_wallet` BEFORE `ctx.chain.try_lock()`,
     /// and drops `ctx.chain` BEFORE calling `aw.save_locked()`.
@@ -4798,48 +4800,63 @@ impl ScrupleApp {
     ) -> Result<String, String> {
         let net = self.network;
         let known_used = &l1_snap.used_addr_hashes;
+        let active_mining_hash = self
+            .miner
+            .active_payout()
+            .and_then(|p| parse_address_for_network(&p.address, net).ok())
+            .map(|(_, h, _)| h);
         let derived_res = {
             let mut guard = self.active_wallet.lock().unwrap();
             let aw = guard
                 .as_mut()
                 .ok_or_else(|| "Open or unlock a wallet first.".to_string())?;
-            let rec = match self.ctx.chain.try_lock() {
+            let (rec, mutated) = match self.ctx.chain.try_lock() {
                 Ok(chain) => {
                     let mp_hashes: HashSet<Hash32> = chain
                         .mempool_txs()
                         .into_iter()
                         .flat_map(|tx| tx.outputs.into_iter().map(|o| o.addr_hash))
                         .collect();
-                    let r = aw
-                        .wallet
-                        .try_next_unused_receive_address(|hash: &Hash32| {
+                    let r = crate::wallet_store::resolve_unused_withdrawal_address(
+                        &mut aw.wallet,
+                        active_mining_hash,
+                        |hash: &Hash32| {
                             known_used.contains(hash)
                                 || mp_hashes.contains(hash)
                                 || !chain.utxos_for_addresses(&[*hash]).is_empty()
                                 || !chain.seen_addresses(&[*hash]).is_empty()
-                        })
-                        .map_err(|e| format!("Failed to derive withdrawal address: {e}"));
+                        },
+                    )
+                    .map_err(|e| format!("Failed to derive withdrawal address: {e}"));
                     drop(chain);
                     r?
                 }
-                Err(_) => aw
-                    .wallet
-                    .try_next_unused_receive_address(|hash: &Hash32| known_used.contains(hash))
-                    .map_err(|e| format!("Failed to derive withdrawal address: {e}"))?,
+                Err(_) => crate::wallet_store::resolve_unused_withdrawal_address(
+                    &mut aw.wallet,
+                    active_mining_hash,
+                    |hash: &Hash32| known_used.contains(hash),
+                )
+                .map_err(|e| format!("Failed to derive withdrawal address: {e}"))?,
             };
             let hash = rec
                 .addr_hash()
                 .map_err(|e| format!("Invalid derived address hash: {e}"))?;
             let bech32m = format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &hash);
-            aw.wallet.set_label(rec.address.clone(), "eCash withdrawal");
-            aw.save_locked()
-                .map_err(|e| format!("Failed to save derived withdrawal address to wallet: {e}"))?;
-            Ok::<String, String>(bech32m)
+            let label_changed = aw.wallet.get_label(&rec.address) != Some("eCash withdrawal");
+            if label_changed {
+                aw.wallet.set_label(rec.address.clone(), "eCash withdrawal");
+            }
+            if mutated || label_changed {
+                aw.save_locked().map_err(|e| {
+                    format!("Failed to save derived withdrawal address to wallet: {e}")
+                })?;
+            }
+            Ok::<(String, bool), String>((bech32m, mutated || label_changed))
         };
-        if derived_res.is_ok() {
+        if let Ok((_, true)) = derived_res {
             self.mark_wallet_dirty();
         }
-        derived_res
+        derived_res.map(|(addr, _)| addr)
     }
 
     /// Check whether an L1 payment has already been broadcast to `target_address` across:

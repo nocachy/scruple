@@ -24,9 +24,9 @@ use scruple::chain::ChainState;
 use scruple::crypto::Hash32;
 use scruple::p2p::NodeContext;
 use scruple::types::{OutPoint, Utxo};
-use scruple::wallet::{HdGapScanner, HdRescanSeed, KeyRecord, MAX_WALLET_KEYS};
+use scruple::wallet::{HdGapScanner, HdRescanSeed, KeyRecord, Wallet, MAX_WALLET_KEYS};
 
-use crate::wallet_store::ActiveWallet;
+use crate::wallet_store::{has_any_address_label, ActiveWallet};
 
 /// Minimum new blocks during IBD / catch-up sync before running an incremental background HD rescan.
 pub const IBD_RESCAN_BLOCK_STRIDE: u64 = 64;
@@ -107,6 +107,8 @@ pub struct RescanWorker {
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     #[cfg(test)]
     pass_attempts: Arc<AtomicUsize>,
+    #[cfg(test)]
+    cached_lookahead_indices: Arc<Mutex<HashSet<u32>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -175,6 +177,8 @@ impl RescanWorker {
         let completions = Arc::new(Mutex::new(VecDeque::new()));
         let repaint_ctx = Arc::new(Mutex::new(None));
         let pass_attempts = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let cached_lookahead_indices = Arc::new(Mutex::new(HashSet::new()));
 
         let worker_stop = Arc::clone(&stop);
         let worker_shared_stop = Arc::clone(&shared_stop);
@@ -185,6 +189,8 @@ impl RescanWorker {
         let worker_completions = Arc::clone(&completions);
         let worker_repaint = Arc::clone(&repaint_ctx);
         let worker_attempts = Arc::clone(&pass_attempts);
+        #[cfg(test)]
+        let worker_cached_indices = Arc::clone(&cached_lookahead_indices);
 
         let handle = thread::spawn(move || {
             worker_loop(
@@ -201,6 +207,8 @@ impl RescanWorker {
                 worker_completions,
                 worker_repaint,
                 worker_attempts,
+                #[cfg(test)]
+                worker_cached_indices,
                 gap_limit.max(1),
                 error_backoff,
             );
@@ -216,6 +224,8 @@ impl RescanWorker {
             repaint_ctx,
             #[cfg(test)]
             pass_attempts,
+            #[cfg(test)]
+            cached_lookahead_indices,
             handle: Some(handle),
         }
     }
@@ -223,6 +233,11 @@ impl RescanWorker {
     #[cfg(test)]
     fn pass_attempts(&self) -> usize {
         self.pass_attempts.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn cached_lookahead_indices(&self) -> HashSet<u32> {
+        self.cached_lookahead_indices.lock().unwrap().clone()
     }
 
     pub fn set_repaint_ctx(&self, ctx: egui::Context) {
@@ -313,6 +328,100 @@ struct WalletSnapshotInput {
     existing_by_idx: HashMap<u32, Hash32>,
     existing_all_hashes: Vec<Hash32>,
     existing_keys_len: usize,
+}
+
+/// In-memory BIP-44 lookahead cache for the active HD wallet generation.
+///
+/// Holds SQIsign keypairs derived ahead of `wallet.keys` so subsequent block/mempool passes
+/// query `ctx.chain` in O(1) without re-deriving keys OR persisting unused lookahead addresses
+/// into `wallet.keys` on disk. Every `KeyRecord` implements `ZeroizeOnDrop`, and the cache is
+/// cleared on wallet switch/close/rekey and dropped on worker shutdown.
+#[derive(Default)]
+struct LookaheadCache {
+    keys: HashMap<u32, (Hash32, KeyRecord)>,
+}
+
+impl LookaheadCache {
+    fn clear(&mut self) {
+        self.keys.clear();
+    }
+}
+
+/// Move unlabeled, never-used HD lookahead keys sitting strictly above the wallet's explicit
+/// derivation cursors (`next_receive_index` / `next_change_index`) and above the single next
+/// ready receive address out of `wallet.keys` and into `lookahead_cache`.
+///
+/// Only called once the node is fully synced at the exact tip queried by this pass, so keys used
+/// in unsynced blocks are never moved prematurely. User-derived keys (`idx < next_*`), labeled
+/// keys, used keys, legacy non-HD keys, and the single next unused receive address are always
+/// preserved.
+///
+/// Note: Wallets previously created via legacy `from_mnemonic(_, 20)` already have
+/// `next_receive_index >= 40`, which is indistinguishable on disk from explicit user derivation
+/// of `#0..#38`; those keys are intentionally preserved on disk (never silently discarded), while
+/// the Receive tab UI hides unrequested future unused keys and new GUI imports pre-derive only `#0`.
+fn prune_legacy_lookahead_keys(
+    wallet: &mut Wallet,
+    used_hashes: &HashSet<Hash32>,
+    next_ready_even: Option<u32>,
+    lookahead_cache: &mut LookaheadCache,
+) -> usize {
+    if !wallet.is_hd() {
+        return 0;
+    }
+    let next_recv = wallet.next_receive_index;
+    let next_chg = wallet.next_change_index;
+    let old_keys = std::mem::take(&mut wallet.keys);
+    let mut kept = Vec::with_capacity(old_keys.len());
+    let mut pruned_even: Vec<(u32, Hash32, KeyRecord)> = Vec::new();
+    let mut pruned_count = 0usize;
+
+    for k in old_keys {
+        let Some(idx) = k.index else {
+            kept.push(k);
+            continue;
+        };
+        let Ok(hash) = k.addr_hash() else {
+            kept.push(k);
+            continue;
+        };
+        if used_hashes.contains(&hash) || has_any_address_label(&wallet.labels, &k.address) {
+            kept.push(k);
+            continue;
+        }
+        let is_unrequested_lookahead = if idx % 2 == 0 {
+            idx >= next_recv && next_ready_even.is_some_and(|n| idx > n)
+        } else {
+            idx >= next_chg
+        };
+        if is_unrequested_lookahead {
+            if idx % 2 == 0 {
+                pruned_even.push((idx, hash, k));
+            } else {
+                lookahead_cache.keys.insert(idx, (hash, k));
+            }
+            pruned_count += 1;
+        } else {
+            kept.push(k);
+        }
+    }
+
+    // Never leave an HD wallet with zero receive keys.
+    if kept.iter().all(|k| k.is_change()) && !pruned_even.is_empty() {
+        pruned_even.sort_by_key(|(idx, _, _)| *idx);
+        let (_, _, first_even) = pruned_even.remove(0);
+        kept.push(first_even);
+        pruned_count = pruned_count.saturating_sub(1);
+    }
+    for (idx, hash, k) in pruned_even {
+        lookahead_cache.keys.insert(idx, (hash, k));
+    }
+
+    if pruned_count > 0 {
+        kept.sort_by_key(|k| (k.index.is_none(), k.index));
+    }
+    wallet.keys = kept;
+    pruned_count
 }
 
 enum PassOutcome {
@@ -485,6 +594,7 @@ fn run_rescan_pass(
     shared_stop: &AtomicBool,
     status: &Mutex<RescanStatus>,
     repaint_ctx: &Mutex<Option<egui::Context>>,
+    lookahead_cache: &mut LookaheadCache,
 ) -> PassOutcome {
     let cancelled = || {
         stop.load(Ordering::Acquire)
@@ -576,6 +686,7 @@ fn run_rescan_pass(
         status,
         repaint_ctx,
         input,
+        lookahead_cache,
     );
 
     if let Ok(mut st) = status.lock() {
@@ -602,15 +713,34 @@ fn run_rescan_pass_inner<F>(
     cancelled: &F,
     status: &Mutex<RescanStatus>,
     repaint_ctx: &Mutex<Option<egui::Context>>,
-    mut input: WalletSnapshotInput,
+    input: WalletSnapshotInput,
+    lookahead_cache: &mut LookaheadCache,
 ) -> PassOutcome
 where
     F: Fn() -> bool + Sync,
 {
     let mut needs_disk_save = prior_unsaved;
 
-    // Phase 2: Query existing keys once under a brief `ctx.chain` lock.
-    let batch0 = match query_chain_batch(ctx, &input.existing_all_hashes) {
+    // Drop any cached lookahead keys that are already persisted in `wallet.keys` (e.g. after an
+    // explicit user derivation, mining rotation, or send change).
+    lookahead_cache
+        .keys
+        .retain(|idx, _| !input.existing_by_idx.contains_key(idx));
+
+    // Build combined index/hash maps spanning persisted keys + in-memory lookahead cache so
+    // already-derived lookahead keys are queried in O(1) without re-deriving SQIsign keypairs.
+    let mut known_by_idx: HashMap<u32, Hash32> = input.existing_by_idx.clone();
+    let mut all_known_hashes: Vec<Hash32> = input.existing_all_hashes.clone();
+    let mut seen_known_hashes: HashSet<Hash32> = all_known_hashes.iter().copied().collect();
+    for (&idx, (hash, _)) in &lookahead_cache.keys {
+        known_by_idx.insert(idx, *hash);
+        if seen_known_hashes.insert(*hash) {
+            all_known_hashes.push(*hash);
+        }
+    }
+
+    // Phase 2: Query persisted + cached lookahead keys once under a brief `ctx.chain` lock.
+    let batch0 = match query_chain_batch(ctx, &all_known_hashes) {
         Ok(b) => b,
         Err(error) => {
             return PassOutcome::Failed {
@@ -633,24 +763,21 @@ where
 
     let mut highest_used_even: Option<u32> = None;
     let mut highest_used_odd: Option<u32> = None;
-    let mut pending_merge: Vec<KeyRecord> = Vec::new();
-    let mut total_derived: usize = 0;
     let mut total_merged: usize = 0;
     let derived_counter = AtomicUsize::new(0);
 
     if input.is_hd {
         if let Some(ref seed) = input.hd_seed {
-            let mut scanner =
-                match HdGapScanner::new(gap_limit, &input.existing_by_idx, &used_hashes) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return PassOutcome::Failed {
-                            latest: Some(latest),
-                            error: e.to_string(),
-                            pending_disk_save: needs_disk_save,
-                        };
-                    }
-                };
+            let mut scanner = match HdGapScanner::new(gap_limit, &known_by_idx, &used_hashes) {
+                Ok(s) => s,
+                Err(e) => {
+                    return PassOutcome::Failed {
+                        latest: Some(latest),
+                        error: e.to_string(),
+                        pending_disk_save: needs_disk_save,
+                    };
+                }
+            };
             highest_used_even = scanner.highest_used_even();
             highest_used_odd = scanner.highest_used_odd();
 
@@ -659,7 +786,7 @@ where
                     return PassOutcome::Cancelled;
                 }
 
-                let batch = match scanner.next_batch(&input.existing_by_idx) {
+                let batch = match scanner.next_batch(&known_by_idx) {
                     Ok(Some(b)) => b,
                     Ok(None) => break,
                     Err(e) => {
@@ -673,7 +800,7 @@ where
 
                 if input
                     .existing_keys_len
-                    .saturating_add(total_derived)
+                    .saturating_add(lookahead_cache.keys.len())
                     .saturating_add(batch.missing_indices.len())
                     > MAX_WALLET_KEYS
                 {
@@ -686,7 +813,8 @@ where
                     };
                 }
 
-                // Derive missing SQIsign keys in parallel with ZERO locks held.
+                // Derive missing SQIsign keys in parallel with ZERO locks held and store them in
+                // the in-memory lookahead cache rather than polluting `wallet.keys` on disk.
                 let Some(derived_batch) = derive_indices_parallel(
                     seed,
                     &batch.missing_indices,
@@ -711,12 +839,15 @@ where
                         }
                     };
                     if let Some(idx) = rec.index {
-                        input.existing_by_idx.insert(idx, hash);
+                        known_by_idx.insert(idx, hash);
+                        if !input.existing_by_idx.contains_key(&idx) {
+                            lookahead_cache.keys.insert(idx, (hash, rec));
+                        }
                     }
                     query_hashes.push(hash);
-                    input.existing_all_hashes.push(hash);
-                    pending_merge.push(rec);
-                    total_derived += 1;
+                    if seen_known_hashes.insert(hash) {
+                        all_known_hashes.push(hash);
+                    }
                 }
 
                 let mut batch_found_utxos = 0usize;
@@ -743,56 +874,70 @@ where
                     used_hashes.extend(batch_res.seen);
                 }
 
-                scanner.apply_batch(&batch, &input.existing_by_idx, &used_hashes);
+                scanner.apply_batch(&batch, &known_by_idx, &used_hashes);
                 highest_used_even = scanner.highest_used_even();
                 highest_used_odd = scanner.highest_used_odd();
 
                 // If more batches remain and we already found live coins, progressively merge
-                // keys into memory so the user sees their balance climbing live during long
-                // catch-up rescans while deferring disk encryption/write to a single save at end.
-                if !scanner.is_done() && batch_found_utxos > 0 && !pending_merge.is_empty() {
-                    let to_merge = std::mem::take(&mut pending_merge);
-                    let mut guard = match active_wallet.lock() {
-                        Ok(g) => g,
-                        Err(_) => {
-                            return PassOutcome::Failed {
-                                latest: Some(latest),
-                                error: "active wallet lock poisoned".into(),
-                                pending_disk_save: needs_disk_save,
-                            };
+                // ONLY actually-used keys into memory so the user sees their balance climbing
+                // live during long catch-up rescans without persisting unused lookahead keys.
+                if !scanner.is_done() && batch_found_utxos > 0 {
+                    let mut used_indices: Vec<u32> = lookahead_cache
+                        .keys
+                        .iter()
+                        .filter_map(|(&idx, (h, _))| used_hashes.contains(h).then_some(idx))
+                        .collect();
+                    if !used_indices.is_empty() {
+                        used_indices.sort_unstable();
+                        let to_merge: Vec<KeyRecord> = used_indices
+                            .iter()
+                            .filter_map(|idx| lookahead_cache.keys.get(idx).map(|(_, r)| r.clone()))
+                            .collect();
+                        let mut guard = match active_wallet.lock() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                return PassOutcome::Failed {
+                                    latest: Some(latest),
+                                    error: "active wallet lock poisoned".into(),
+                                    pending_disk_save: needs_disk_save,
+                                };
+                            }
+                        };
+                        if wallet_gen.load(Ordering::Acquire) != expected_gen {
+                            return PassOutcome::Cancelled;
                         }
-                    };
-                    if wallet_gen.load(Ordering::Acquire) != expected_gen {
-                        return PassOutcome::Cancelled;
-                    }
-                    let Some(aw) = guard.as_mut() else {
-                        return PassOutcome::Cancelled;
-                    };
-                    if aw.path != input.path {
-                        return PassOutcome::Cancelled;
-                    }
-                    match aw.wallet.merge_discovered_hd_keys(
-                        to_merge,
-                        highest_used_even,
-                        highest_used_odd,
-                    ) {
-                        Ok(m) => {
-                            total_merged += m.merged_keys;
-                            if m.merged_keys > 0 || m.indices_advanced {
-                                needs_disk_save = true;
-                                wallet_dirty.store(true, Ordering::Release);
+                        let Some(aw) = guard.as_mut() else {
+                            return PassOutcome::Cancelled;
+                        };
+                        if aw.path != input.path {
+                            return PassOutcome::Cancelled;
+                        }
+                        match aw.wallet.merge_discovered_hd_keys(
+                            to_merge,
+                            highest_used_even,
+                            highest_used_odd,
+                        ) {
+                            Ok(m) => {
+                                for idx in used_indices {
+                                    lookahead_cache.keys.remove(&idx);
+                                }
+                                total_merged += m.merged_keys;
+                                if m.merged_keys > 0 || m.indices_advanced {
+                                    needs_disk_save = true;
+                                    wallet_dirty.store(true, Ordering::Release);
+                                }
+                            }
+                            Err(e) => {
+                                return PassOutcome::Failed {
+                                    latest: Some(latest),
+                                    error: e.to_string(),
+                                    pending_disk_save: needs_disk_save,
+                                };
                             }
                         }
-                        Err(e) => {
-                            return PassOutcome::Failed {
-                                latest: Some(latest),
-                                error: e.to_string(),
-                                pending_disk_save: needs_disk_save,
-                            };
-                        }
+                        drop(guard);
+                        request_repaint(repaint_ctx);
                     }
-                    drop(guard);
-                    request_repaint(repaint_ctx);
                 }
             }
         }
@@ -805,16 +950,29 @@ where
     // If the chain tip advanced mid-pass on a manual rescan, refresh UTXO summary counts at the
     // latest tip so the completion toast matches the exact current chain state.
     if trigger == RescanTrigger::Manual && latest.tip != pass_start.tip {
-        if let Ok(final_q) = query_chain_batch(ctx, &input.existing_all_hashes) {
+        if let Ok(final_q) = query_chain_batch(ctx, &all_known_hashes) {
             latest = final_q.probe;
             all_found.clear();
             for (op, u) in final_q.utxos {
+                used_hashes.insert(u.output.addr_hash);
                 all_found.insert(op, u);
+            }
+            used_hashes.extend(final_q.seen);
+            for (&idx, &hash) in &known_by_idx {
+                if used_hashes.contains(&hash) {
+                    if idx % 2 == 0 {
+                        highest_used_even =
+                            Some(highest_used_even.map_or(idx, |prev| prev.max(idx)));
+                    } else {
+                        highest_used_odd = Some(highest_used_odd.map_or(idx, |prev| prev.max(idx)));
+                    }
+                }
             }
         }
     }
 
-    // Phase 3: Final atomic merge and single disk persistence under `active_wallet` lock.
+    // Phase 3: Final atomic merge of ONLY actually-used keys + at most 1 next ready unused receive
+    // address, plus safe cleanup of any pre-existing unrequested lookahead tail, then persist once.
     {
         let mut guard = match active_wallet.lock() {
             Ok(g) => g,
@@ -837,12 +995,72 @@ where
         }
 
         if input.is_hd {
-            match aw.wallet.merge_discovered_hd_keys(
-                pending_merge,
-                highest_used_even,
-                highest_used_odd,
-            ) {
+            let next_ready_even = match highest_used_even {
+                Some(h) => h.checked_add(2),
+                None => Some(0),
+            };
+
+            let mut wallet_existing: HashSet<u32> = HashSet::with_capacity(aw.wallet.keys.len());
+            let mut has_ready_unused_receive = false;
+            for k in &aw.wallet.keys {
+                if let Some(idx) = k.index {
+                    wallet_existing.insert(idx);
+                    if idx % 2 == 0
+                        && next_ready_even == Some(idx)
+                        && k.addr_hash()
+                            .ok()
+                            .is_some_and(|h| !used_hashes.contains(&h))
+                    {
+                        has_ready_unused_receive = true;
+                    }
+                }
+            }
+
+            // Promote every cached key that has actually been seen on-chain or in mempool.
+            let mut promote_indices: Vec<u32> = lookahead_cache
+                .keys
+                .iter()
+                .filter_map(|(&idx, (h, _))| {
+                    (!wallet_existing.contains(&idx) && used_hashes.contains(h)).then_some(idx)
+                })
+                .collect();
+
+            // Also ensure exactly 1 ready unused receive address exists above `highest_used_even`
+            // (unless the wallet already has one, e.g. from prior use or explicit user derivation).
+            let mut to_merge: Vec<KeyRecord> = Vec::with_capacity(promote_indices.len() + 1);
+            let mut fallback_next_rec: Option<KeyRecord> = None;
+            if !has_ready_unused_receive {
+                if let Some(next_even) = next_ready_even {
+                    if !wallet_existing.contains(&next_even)
+                        && !promote_indices.contains(&next_even)
+                    {
+                        if lookahead_cache.keys.contains_key(&next_even) {
+                            promote_indices.push(next_even);
+                        } else if let Some(ref seed) = input.hd_seed {
+                            fallback_next_rec = Some(seed.derive_key_at(next_even));
+                        }
+                    }
+                }
+            }
+
+            promote_indices.sort_unstable();
+            for &idx in &promote_indices {
+                if let Some((_, rec)) = lookahead_cache.keys.get(&idx) {
+                    to_merge.push(rec.clone());
+                }
+            }
+            if let Some(rec) = fallback_next_rec {
+                to_merge.push(rec);
+            }
+
+            match aw
+                .wallet
+                .merge_discovered_hd_keys(to_merge, highest_used_even, highest_used_odd)
+            {
                 Ok(merge) => {
+                    for idx in promote_indices {
+                        lookahead_cache.keys.remove(&idx);
+                    }
                     total_merged += merge.merged_keys;
                     if merge.merged_keys > 0 || merge.indices_advanced {
                         needs_disk_save = true;
@@ -851,6 +1069,25 @@ where
                         // must be retried on a subsequent pass.
                         wallet_dirty.store(true, Ordering::Release);
                     }
+
+                    // Once synced at the exact tip queried by this pass, safely move any
+                    // pre-existing unrequested lookahead tail keys back into the in-memory cache.
+                    if latest.height > 0
+                        && latest.height >= latest.header_height
+                        && latest.tip == pass_start.tip
+                    {
+                        let pruned = prune_legacy_lookahead_keys(
+                            &mut aw.wallet,
+                            &used_hashes,
+                            next_ready_even,
+                            lookahead_cache,
+                        );
+                        if pruned > 0 {
+                            needs_disk_save = true;
+                            wallet_dirty.store(true, Ordering::Release);
+                        }
+                    }
+
                     if needs_disk_save {
                         if let Err(e) = aw.save_locked() {
                             return PassOutcome::Failed {
@@ -907,6 +1144,7 @@ fn worker_loop(
     completions: Arc<Mutex<VecDeque<RescanCompletion>>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     pass_attempts: Arc<AtomicUsize>,
+    #[cfg(test)] cached_lookahead_indices: Arc<Mutex<HashSet<u32>>>,
     gap_limit: u32,
     error_backoff: Duration,
 ) {
@@ -919,6 +1157,7 @@ fn worker_loop(
     let mut last_error_at: Option<Instant> = None;
     let mut pending_disk_save = false;
     let mut blocked_since: Option<Instant> = None;
+    let mut lookahead_cache = LookaheadCache::default();
 
     let should_stop = || stop.load(Ordering::Acquire) || shared_stop.load(Ordering::Acquire);
 
@@ -941,6 +1180,9 @@ fn worker_loop(
             last_error_at = None;
             pending_disk_save = false;
             blocked_since = None;
+            lookahead_cache.clear();
+            #[cfg(test)]
+            cached_lookahead_indices.lock().unwrap().clear();
             manual_requested.store(false, Ordering::Release);
             {
                 let mut st = status.lock().unwrap();
@@ -956,8 +1198,8 @@ fn worker_loop(
             continue;
         };
 
-        // Reset per-wallet watermarks once when a new wallet generation is first observed
-        // (preserving `blocked_since` across repeated `WouldBlock` probes during IBD).
+        // Reset per-wallet watermarks and zeroize in-memory lookahead cache once when a new wallet
+        // generation is first observed (preserving `blocked_since` across `WouldBlock` probes).
         if watermarks_gen != Some(current_gen) {
             watermarks_gen = Some(current_gen);
             last_scanned_tip = None;
@@ -967,6 +1209,9 @@ fn worker_loop(
             last_error_at = None;
             pending_disk_save = false;
             blocked_since = None;
+            lookahead_cache.clear();
+            #[cfg(test)]
+            cached_lookahead_indices.lock().unwrap().clear();
         }
         let wallet_changed = tracked_wallet_gen != Some(current_gen);
 
@@ -1055,7 +1300,7 @@ fn worker_loop(
         };
 
         pass_attempts.fetch_add(1, Ordering::AcqRel);
-        match run_rescan_pass(
+        let outcome = run_rescan_pass(
             &ctx,
             &active_wallet,
             &wallet_dirty,
@@ -1069,7 +1314,14 @@ fn worker_loop(
             &shared_stop,
             &status,
             &repaint_ctx,
-        ) {
+            &mut lookahead_cache,
+        );
+        #[cfg(test)]
+        {
+            let mut snapshot = cached_lookahead_indices.lock().unwrap();
+            *snapshot = lookahead_cache.keys.keys().copied().collect();
+        }
+        match outcome {
             PassOutcome::Cancelled => {
                 // Loop immediately so any newly opened wallet or stop signal is handled promptly.
                 continue;
@@ -1617,11 +1869,27 @@ mod tests {
             wait_until(Duration::from_secs(15), || {
                 let guard = active_wallet.lock().unwrap();
                 let w = &guard.as_ref().unwrap().wallet;
-                // Because index 12 is seen in mempool, gap_limit = 2 must top up to index 16!
-                w.keys.iter().any(|k| k.index == Some(16))
+                // Because index 12 is seen in mempool, `w.keys` must promote index 12 and the
+                // single next ready receive address (14), while keeping extra lookahead index 16
+                // strictly in the in-memory cache!
+                w.keys.iter().any(|k| k.index == Some(12))
+                    && w.keys.iter().any(|k| k.index == Some(14))
+                    && worker.cached_lookahead_indices().contains(&16)
             }),
-            "mempool tx to index 12 must trigger lookahead top-up to index 16"
+            "mempool tx to index 12 must promote 12+14 and cache lookahead index 16 in memory"
         );
+        {
+            let guard = active_wallet.lock().unwrap();
+            let w = &guard.as_ref().unwrap().wallet;
+            assert!(
+                !w.keys.iter().any(|k| k.index == Some(16)),
+                "unused lookahead index 16 must stay in memory, not persist in wallet.keys"
+            );
+            assert!(
+                !w.keys.iter().any(|k| k.is_change()),
+                "unused odd change lookahead keys must not persist in wallet.keys"
+            );
+        }
 
         worker.shutdown();
         ctx.shutdown();
@@ -1878,6 +2146,402 @@ mod tests {
         assert_eq!(completions[0].matched_utxos, 2);
         assert_eq!(completions[0].total_balance, 2 * BLOCK_REWARD);
         assert!(!completions[0].is_syncing());
+        {
+            let guard = active_wallet.lock().unwrap();
+            let indices: Vec<Option<u32>> = guard
+                .as_ref()
+                .unwrap()
+                .wallet
+                .keys
+                .iter()
+                .map(|k| k.index)
+                .collect();
+            assert_eq!(
+                indices,
+                vec![
+                    Some(0),
+                    Some(2),
+                    Some(4),
+                    Some(6),
+                    Some(8),
+                    Some(10),
+                    Some(12),
+                    Some(14)
+                ],
+                "wallet.keys must contain only used addresses + 1 next ready receive address (14)"
+            );
+        }
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn background_rescan_keeps_lookahead_in_memory_and_promotes_only_used_plus_one_next_receive() {
+        let mut params = NetworkParams::for_network(Network::Devnet);
+        params.coinbase_maturity = 1;
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (mut pc1, phrase) = Wallet::create_new();
+        let burn_addr = [0xDD; 32];
+        // Advance chain to height 1 with an unrelated block so background rescan runs on startup.
+        chain.mine_one_block(burn_addr, &mut pow).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_mem_only_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wallet_path = tmp.join("clean.json");
+        let w = Wallet::from_mnemonic(&phrase, 1).unwrap();
+        w.save(&wallet_path).unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "clean".into(),
+            path: wallet_path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet: w,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut worker = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            4,
+            1,
+        );
+
+        // 1) Startup rescan on an unused wallet caches lookahead in memory without bloating
+        //    `wallet.keys` or emitting a spurious "discovered +N keys" toast.
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(1) && !st.in_progress
+            }),
+            "startup rescan did not complete: {:?}",
+            worker.status()
+        );
+        assert!(
+            worker.drain_completions().is_empty(),
+            "unused wallet must not emit spurious auto-discovery notifications"
+        );
+        {
+            let guard = active_wallet.lock().unwrap();
+            let indices: Vec<Option<u32>> = guard
+                .as_ref()
+                .unwrap()
+                .wallet
+                .keys
+                .iter()
+                .map(|k| k.index)
+                .collect();
+            assert_eq!(indices, vec![Some(0)]);
+        }
+        let cached = worker.cached_lookahead_indices();
+        assert!(cached.contains(&2) && cached.contains(&6));
+        assert!(cached.contains(&1) && cached.contains(&7));
+
+        // 2) Another device receives on index 6 (skipping unused 2 and 4!) and creates change on
+        //    odd index 1 -> worker must promote ONLY 6, 1, and single next ready receive 8!
+        let h6 = pc1.derive_key_at(6).unwrap().addr_hash().unwrap();
+        let k6 = pc1.derive_key_at(6).unwrap();
+        pc1.keys.push(k6);
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.mine_one_block(h6, &mut pow).unwrap();
+            c.mine_one_block(burn_addr, &mut pow).unwrap();
+            let utxos6 = c.utxos_for_addresses(&[h6]);
+            let spend_tx = pc1
+                .build_and_sign_tx(&utxos6, burn_addr, 30_000_000, 100_000)
+                .unwrap();
+            c.add_to_mempool(spend_tx).unwrap();
+            c.mine_one_block(burn_addr, &mut pow).unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(4) && !st.in_progress
+            }),
+            "rescan after sparse receive + change did not complete: {:?}",
+            worker.status()
+        );
+        {
+            let guard = active_wallet.lock().unwrap();
+            let w = &guard.as_ref().unwrap().wallet;
+            let indices: Vec<Option<u32>> = w.keys.iter().map(|k| k.index).collect();
+            assert_eq!(
+                indices,
+                vec![Some(0), Some(1), Some(6), Some(8)],
+                "must NOT persist unused interior gaps (2, 4), trailing lookahead (10..14), or unused change (3..9)"
+            );
+            assert_eq!(w.next_receive_index, 8);
+            assert_eq!(w.next_change_index, 3);
+        }
+
+        // 3) Later, someone pays the skipped interior gap address #2 -> still watched in memory
+        //    and promoted immediately without losing funds!
+        let h2 = pc1.derive_key_at(2).unwrap().addr_hash().unwrap();
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.mine_one_block(h2, &mut pow).unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(5) && !st.in_progress
+            }),
+            "rescan after interior gap payment did not complete: {:?}",
+            worker.status()
+        );
+        {
+            let guard = active_wallet.lock().unwrap();
+            let indices: Vec<Option<u32>> = guard
+                .as_ref()
+                .unwrap()
+                .wallet
+                .keys
+                .iter()
+                .map(|k| k.index)
+                .collect();
+            assert_eq!(indices, vec![Some(0), Some(1), Some(2), Some(6), Some(8)]);
+        }
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn background_rescan_prunes_legacy_persisted_lookahead_tail_preserving_user_and_labeled_keys() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (orig, phrase) = Wallet::create_new();
+        let h0 = orig.keys[0].addr_hash().unwrap();
+        chain.mine_one_block(h0, &mut pow).unwrap();
+
+        // Simulate a legacy PR #71 wallet where:
+        // - #0 is used, #2 is ready, #4 was explicitly user-derived (`next_receive_index = 6`)
+        // - #6, #8, #10, #12, #14 (even) and #1, #3, #5, #7 (odd) were dumped by old rescan
+        // - #10 has a user label ("Reserved for Alice") and MUST be preserved!
+        let mut polluted = Wallet::from_mnemonic(&phrase, 1).unwrap();
+        let mut extra = Vec::new();
+        for idx in [1u32, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14] {
+            extra.push(orig.derive_key_at(idx).unwrap());
+        }
+        let addr10 = orig.derive_key_at(10).unwrap().address.clone();
+        polluted.set_label(addr10, "Reserved for Alice");
+        polluted.next_receive_index = 6; // #0, #2, #4 are explicitly < next_receive_index
+        polluted.next_change_index = 1; // all odd keys >= 1 are unrequested lookahead
+        polluted
+            .merge_discovered_hd_keys(extra, Some(0), None)
+            .unwrap();
+        assert_eq!(polluted.keys.len(), 12);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_prune_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wallet_path = tmp.join("polluted.json");
+        polluted.save(&wallet_path).unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "polluted".into(),
+            path: wallet_path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet: polluted,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut worker = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            3,
+            1,
+        );
+
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(1) && !st.in_progress
+            }),
+            "cleanup rescan did not complete: {:?}",
+            worker.status()
+        );
+
+        // Disk wallet must now contain ONLY #0 (used), #2 (next ready), #4 (explicitly < next_recv),
+        // and #10 (labeled) — all unrequested trailing even (#6, #8, #12, #14) & odd (#1, #3, #5, #7)
+        // keys were moved into the in-memory lookahead cache!
+        let reloaded = Wallet::load(&wallet_path, None).unwrap();
+        let indices: Vec<Option<u32>> = reloaded.keys.iter().map(|k| k.index).collect();
+        assert_eq!(indices, vec![Some(0), Some(2), Some(4), Some(10)]);
+        assert_eq!(reloaded.next_receive_index, 6);
+        assert_eq!(reloaded.next_change_index, 1);
+
+        // Paying one of the pruned keys (#8) later MUST still be detected from the in-memory cache!
+        let h8 = orig.derive_key_at(8).unwrap().addr_hash().unwrap();
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.mine_one_block(h8, &mut pow).unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(2) && !st.in_progress
+            }),
+            "rescan after paying pruned key #8 did not complete: {:?}",
+            worker.status()
+        );
+        let reloaded2 = Wallet::load(&wallet_path, None).unwrap();
+        let indices2: Vec<Option<u32>> = reloaded2.keys.iter().map(|k| k.index).collect();
+        // #8 (now used) + #10 (already present, labeled & unused above #8 -> satisfies next ready!)
+        assert_eq!(indices2, vec![Some(0), Some(2), Some(4), Some(8), Some(10)]);
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rescan_promotes_exact_next_ready_receive_even_when_higher_labeled_key_exists() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (orig, phrase) = Wallet::create_new();
+        let h0 = orig.keys[0].addr_hash().unwrap();
+        let h2 = orig.derive_key_at(2).unwrap().addr_hash().unwrap();
+        chain.mine_one_block(h0, &mut pow).unwrap();
+
+        // Repro: wallet has #0 used, #2 ready, old lookahead #4..#14, #10 labeled "Reserved for Alice",
+        // and `next_receive_index = 2`.
+        let mut polluted = Wallet::from_mnemonic(&phrase, 1).unwrap();
+        let extra: Vec<KeyRecord> = [2u32, 4, 6, 8, 10, 12, 14]
+            .into_iter()
+            .map(|idx| orig.derive_key_at(idx).unwrap())
+            .collect();
+        let addr10 = orig.derive_key_at(10).unwrap().address.clone();
+        polluted.set_label(addr10, "Reserved for Alice");
+        polluted.next_receive_index = 2;
+        polluted.next_change_index = 1;
+        polluted
+            .merge_discovered_hd_keys(extra, Some(0), None)
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_exact_next_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wallet_path = tmp.join("exact_next.json");
+        polluted.save(&wallet_path).unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "exact_next".into(),
+            path: wallet_path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet: polluted,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut worker = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            3,
+            1,
+        );
+
+        // 1) Initial synced rescan prunes #4, #6, #8, #12, #14 into LookaheadCache while keeping
+        //    #0 (used), #2 (next_ready_even), and #10 (labeled).
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(1) && !st.in_progress
+            }),
+            "initial prune rescan did not complete: {:?}",
+            worker.status()
+        );
+        {
+            let guard = active_wallet.lock().unwrap();
+            let indices: Vec<Option<u32>> = guard
+                .as_ref()
+                .unwrap()
+                .wallet
+                .keys
+                .iter()
+                .map(|k| k.index)
+                .collect();
+            assert_eq!(indices, vec![Some(0), Some(2), Some(10)]);
+        }
+        assert!(worker.cached_lookahead_indices().contains(&4));
+
+        // 2) Now #2 gets paid -> highest_used_even = 2, next_ready_even = 4.
+        //    Preserved labeled #10 MUST NOT suppress promotion of exact next index #4!
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.mine_one_block(h2, &mut pow).unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(2) && !st.in_progress
+            }),
+            "post-payment rescan did not complete: {:?}",
+            worker.status()
+        );
+        let reloaded = Wallet::load(&wallet_path, None).unwrap();
+        let indices_after: Vec<Option<u32>> = reloaded.keys.iter().map(|k| k.index).collect();
+        assert_eq!(
+            indices_after,
+            vec![Some(0), Some(2), Some(4), Some(10)],
+            "higher labeled key #10 must not prevent promoting exact next_ready_even (#4)"
+        );
 
         worker.shutdown();
         ctx.shutdown();
