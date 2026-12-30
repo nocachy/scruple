@@ -21,13 +21,12 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use scruple::chain::ChainState;
-use scruple::crypto::{format_address, format_address_bech32m, parse_address, Hash32};
+use scruple::crypto::Hash32;
 use scruple::p2p::NodeContext;
-use scruple::params::Network;
 use scruple::types::{OutPoint, Utxo};
 use scruple::wallet::{HdGapScanner, HdRescanSeed, KeyRecord, Wallet, MAX_WALLET_KEYS};
 
-use crate::wallet_store::ActiveWallet;
+use crate::wallet_store::{has_any_address_label, ActiveWallet};
 
 /// Minimum new blocks during IBD / catch-up sync before running an incremental background HD rescan.
 pub const IBD_RESCAN_BLOCK_STRIDE: u64 = 64;
@@ -178,6 +177,7 @@ impl RescanWorker {
         let completions = Arc::new(Mutex::new(VecDeque::new()));
         let repaint_ctx = Arc::new(Mutex::new(None));
         let pass_attempts = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
         let cached_lookahead_indices = Arc::new(Mutex::new(HashSet::new()));
 
         let worker_stop = Arc::clone(&stop);
@@ -189,6 +189,7 @@ impl RescanWorker {
         let worker_completions = Arc::clone(&completions);
         let worker_repaint = Arc::clone(&repaint_ctx);
         let worker_attempts = Arc::clone(&pass_attempts);
+        #[cfg(test)]
         let worker_cached_indices = Arc::clone(&cached_lookahead_indices);
 
         let handle = thread::spawn(move || {
@@ -206,6 +207,7 @@ impl RescanWorker {
                 worker_completions,
                 worker_repaint,
                 worker_attempts,
+                #[cfg(test)]
                 worker_cached_indices,
                 gap_limit.max(1),
                 error_backoff,
@@ -345,30 +347,6 @@ impl LookaheadCache {
     }
 }
 
-fn key_has_any_label(labels: &HashMap<String, String>, address: &str) -> bool {
-    if labels.is_empty() {
-        return false;
-    }
-    if labels.contains_key(address) {
-        return true;
-    }
-    let lower = address.trim().to_ascii_lowercase();
-    if labels.contains_key(&lower) {
-        return true;
-    }
-    if let Ok((ver, hash)) = parse_address(address) {
-        if labels.contains_key(&format_address(ver, &hash)) {
-            return true;
-        }
-        for net in [Network::Mainnet, Network::Testnet, Network::Devnet] {
-            if labels.contains_key(&format_address_bech32m(net, ver, &hash)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Move unlabeled, never-used HD lookahead keys sitting strictly above the wallet's explicit
 /// derivation cursors (`next_receive_index` / `next_change_index`) and above the single next
 /// ready receive address out of `wallet.keys` and into `lookahead_cache`.
@@ -377,6 +355,11 @@ fn key_has_any_label(labels: &HashMap<String, String>, address: &str) -> bool {
 /// in unsynced blocks are never moved prematurely. User-derived keys (`idx < next_*`), labeled
 /// keys, used keys, legacy non-HD keys, and the single next unused receive address are always
 /// preserved.
+///
+/// Note: Wallets previously created via legacy `from_mnemonic(_, 20)` already have
+/// `next_receive_index >= 40`, which is indistinguishable on disk from explicit user derivation
+/// of `#0..#38`; those keys are intentionally preserved on disk (never silently discarded), while
+/// the Receive tab UI hides unrequested future unused keys and new GUI imports pre-derive only `#0`.
 fn prune_legacy_lookahead_keys(
     wallet: &mut Wallet,
     used_hashes: &HashSet<Hash32>,
@@ -402,7 +385,7 @@ fn prune_legacy_lookahead_keys(
             kept.push(k);
             continue;
         };
-        if used_hashes.contains(&hash) || key_has_any_label(&wallet.labels, &k.address) {
+        if used_hashes.contains(&hash) || has_any_address_label(&wallet.labels, &k.address) {
             kept.push(k);
             continue;
         }
@@ -1023,7 +1006,7 @@ where
                 if let Some(idx) = k.index {
                     wallet_existing.insert(idx);
                     if idx % 2 == 0
-                        && next_ready_even.is_some_and(|n| idx >= n)
+                        && next_ready_even == Some(idx)
                         && k.addr_hash()
                             .ok()
                             .is_some_and(|h| !used_hashes.contains(&h))
@@ -1161,7 +1144,7 @@ fn worker_loop(
     completions: Arc<Mutex<VecDeque<RescanCompletion>>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     pass_attempts: Arc<AtomicUsize>,
-    cached_lookahead_indices: Arc<Mutex<HashSet<u32>>>,
+    #[cfg(test)] cached_lookahead_indices: Arc<Mutex<HashSet<u32>>>,
     gap_limit: u32,
     error_backoff: Duration,
 ) {
@@ -1198,6 +1181,7 @@ fn worker_loop(
             pending_disk_save = false;
             blocked_since = None;
             lookahead_cache.clear();
+            #[cfg(test)]
             cached_lookahead_indices.lock().unwrap().clear();
             manual_requested.store(false, Ordering::Release);
             {
@@ -1226,6 +1210,7 @@ fn worker_loop(
             pending_disk_save = false;
             blocked_since = None;
             lookahead_cache.clear();
+            #[cfg(test)]
             cached_lookahead_indices.lock().unwrap().clear();
         }
         let wallet_changed = tracked_wallet_gen != Some(current_gen);
@@ -1331,6 +1316,7 @@ fn worker_loop(
             &repaint_ctx,
             &mut lookahead_cache,
         );
+        #[cfg(test)]
         {
             let mut snapshot = cached_lookahead_indices.lock().unwrap();
             *snapshot = lookahead_cache.keys.keys().copied().collect();
@@ -2442,6 +2428,120 @@ mod tests {
         let indices2: Vec<Option<u32>> = reloaded2.keys.iter().map(|k| k.index).collect();
         // #8 (now used) + #10 (already present, labeled & unused above #8 -> satisfies next ready!)
         assert_eq!(indices2, vec![Some(0), Some(2), Some(4), Some(8), Some(10)]);
+
+        worker.shutdown();
+        ctx.shutdown();
+        *active_wallet.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rescan_promotes_exact_next_ready_receive_even_when_higher_labeled_key_exists() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (orig, phrase) = Wallet::create_new();
+        let h0 = orig.keys[0].addr_hash().unwrap();
+        let h2 = orig.derive_key_at(2).unwrap().addr_hash().unwrap();
+        chain.mine_one_block(h0, &mut pow).unwrap();
+
+        // Repro: wallet has #0 used, #2 ready, old lookahead #4..#14, #10 labeled "Reserved for Alice",
+        // and `next_receive_index = 2`.
+        let mut polluted = Wallet::from_mnemonic(&phrase, 1).unwrap();
+        let extra: Vec<KeyRecord> = [2u32, 4, 6, 8, 10, 12, 14]
+            .into_iter()
+            .map(|idx| orig.derive_key_at(idx).unwrap())
+            .collect();
+        let addr10 = orig.derive_key_at(10).unwrap().address.clone();
+        polluted.set_label(addr10, "Reserved for Alice");
+        polluted.next_receive_index = 2;
+        polluted.next_change_index = 1;
+        polluted
+            .merge_discovered_hd_keys(extra, Some(0), None)
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "scruple_rescan_exact_next_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wallet_path = tmp.join("exact_next.json");
+        polluted.save(&wallet_path).unwrap();
+        let lock = WalletFileLock::acquire(&wallet_path).unwrap();
+
+        let active_wallet = Arc::new(Mutex::new(Some(ActiveWallet {
+            name: "exact_next".into(),
+            path: wallet_path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet: polluted,
+            _lock: lock,
+        })));
+        let ctx = test_ctx(chain);
+        let wallet_dirty = Arc::new(AtomicBool::new(false));
+        let force_history = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut worker = RescanWorker::spawn(
+            Arc::clone(&ctx),
+            Arc::clone(&active_wallet),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&force_history),
+            Arc::clone(&stop),
+            3,
+            1,
+        );
+
+        // 1) Initial synced rescan prunes #4, #6, #8, #12, #14 into LookaheadCache while keeping
+        //    #0 (used), #2 (next_ready_even), and #10 (labeled).
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(1) && !st.in_progress
+            }),
+            "initial prune rescan did not complete: {:?}",
+            worker.status()
+        );
+        {
+            let guard = active_wallet.lock().unwrap();
+            let indices: Vec<Option<u32>> = guard
+                .as_ref()
+                .unwrap()
+                .wallet
+                .keys
+                .iter()
+                .map(|k| k.index)
+                .collect();
+            assert_eq!(indices, vec![Some(0), Some(2), Some(10)]);
+        }
+        assert!(worker.cached_lookahead_indices().contains(&4));
+
+        // 2) Now #2 gets paid -> highest_used_even = 2, next_ready_even = 4.
+        //    Preserved labeled #10 MUST NOT suppress promotion of exact next index #4!
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.mine_one_block(h2, &mut pow).unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                let st = worker.status();
+                st.last_completed_height == Some(2) && !st.in_progress
+            }),
+            "post-payment rescan did not complete: {:?}",
+            worker.status()
+        );
+        let reloaded = Wallet::load(&wallet_path, None).unwrap();
+        let indices_after: Vec<Option<u32>> = reloaded.keys.iter().map(|k| k.index).collect();
+        assert_eq!(
+            indices_after,
+            vec![Some(0), Some(2), Some(4), Some(10)],
+            "higher labeled key #10 must not prevent promoting exact next_ready_even (#4)"
+        );
 
         worker.shutdown();
         ctx.shutdown();

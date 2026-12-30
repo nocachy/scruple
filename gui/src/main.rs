@@ -376,24 +376,7 @@ pub(crate) fn lookup_address_label<'a>(
     network: Network,
     address: &str,
 ) -> Option<&'a str> {
-    if let Some(v) = labels.get(address) {
-        return Some(v.as_str());
-    }
-    let lower = address.trim().to_ascii_lowercase();
-    if let Some(v) = labels.get(&lower) {
-        return Some(v.as_str());
-    }
-    if let Ok((ver, hash, _)) = scruple::crypto::parse_address_for_network(address, network) {
-        let bech32m = format_address_bech32m(network, ver, &hash);
-        if let Some(v) = labels.get(&bech32m) {
-            return Some(v.as_str());
-        }
-        let legacy = scruple::crypto::format_address(ver, &hash);
-        if let Some(v) = labels.get(&legacy) {
-            return Some(v.as_str());
-        }
-    }
-    None
+    wallet_store::lookup_address_label_for_network(labels, network, address)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

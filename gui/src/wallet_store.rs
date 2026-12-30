@@ -1,9 +1,13 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use zeroize::{Zeroize, Zeroizing};
 
-use scruple::crypto::{parse_address, Hash32};
+use scruple::crypto::{
+    format_address, format_address_bech32m, parse_address, parse_address_for_network, Hash32,
+};
+use scruple::params::Network;
 use scruple::wallet::{KeyRecord, Wallet, WalletFileLock};
 
 #[derive(Debug, Clone)]
@@ -284,91 +288,105 @@ pub fn delete_wallet_files(path: &Path) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Per-block rotating mining payout address logic
+// Canonical address label lookups & automated receive-candidate resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve the active fresh unused even receive address for mining WITHOUT burning new
-/// addresses on restarts or template refreshes when no block has been found yet.
-///
-/// Returns `(key_record, derived_new)` where `derived_new == true` indicates that a fresh key
-/// was appended to `wallet` and should be persisted to disk.
-pub fn resolve_unused_mining_address<F>(
-    wallet: &mut Wallet,
-    mut is_used: F,
-) -> Result<(KeyRecord, bool), String>
-where
-    F: FnMut(&Hash32) -> bool,
-{
-    let mut receive_keys: Vec<(Option<u32>, Hash32, KeyRecord)> = Vec::new();
-    for k in &wallet.keys {
-        if k.is_change() {
-            continue;
+/// Look up an address label for a specific `network` across raw, lowercased, canonical Bech32m,
+/// and legacy `xsl1:` key variants.
+pub fn lookup_address_label_for_network<'a>(
+    labels: &'a HashMap<String, String>,
+    network: Network,
+    address: &str,
+) -> Option<&'a str> {
+    if labels.is_empty() {
+        return None;
+    }
+    if let Some(v) = labels.get(address) {
+        return Some(v.as_str());
+    }
+    let lower = address.trim().to_ascii_lowercase();
+    if let Some(v) = labels.get(&lower) {
+        return Some(v.as_str());
+    }
+    if let Ok((ver, hash, _)) = parse_address_for_network(address, network) {
+        let bech32m = format_address_bech32m(network, ver, &hash);
+        if let Some(v) = labels.get(&bech32m) {
+            return Some(v.as_str());
         }
-        if let Ok(h) = k.addr_hash() {
-            receive_keys.push((k.index, h, k.clone()));
+        let legacy = format_address(ver, &hash);
+        if let Some(v) = labels.get(&legacy) {
+            return Some(v.as_str());
         }
     }
-    receive_keys.sort_by_key(|(idx, _, _)| match idx {
-        Some(i) => (0u8, *i),
-        None => (1u8, u32::MAX),
-    });
-
-    let mut highest_used_hd: Option<u32> = None;
-    let mut statuses: Vec<(Option<u32>, KeyRecord, bool)> = Vec::with_capacity(receive_keys.len());
-    for (idx, h, rec) in receive_keys {
-        let used = is_used(&h);
-        if used {
-            if let Some(i) = idx {
-                highest_used_hd = Some(highest_used_hd.map_or(i, |prev| prev.max(i)));
-            }
-        }
-        statuses.push((idx, rec, used));
-    }
-
-    for (idx, rec, used) in statuses {
-        if used {
-            continue;
-        }
-        if let Some(i) = idx {
-            if highest_used_hd.is_some_and(|hi| i <= hi) {
-                continue;
-            }
-        }
-        return Ok((rec, false));
-    }
-
-    let start_idx = match highest_used_hd {
-        Some(hi) => hi
-            .checked_add(2)
-            .ok_or_else(|| "HD derivation index overflow".to_string())?,
-        None => 0,
-    };
-    let (rec, mutated) = wallet
-        .try_next_unused_receive_address_from(start_idx, is_used)
-        .map_err(|e| e.to_string())?;
-    Ok((rec, mutated))
+    None
 }
 
-/// Resolve the next unused even receive address for an eCash withdrawal to the user's own
-/// Saving wallet without jumping to a stale high `next_receive_index` or clobbering custom
-/// user labels:
+/// Look up an address label regardless of network (raw, lowercased, legacy `xsl1:`, and Bech32m
+/// across Mainnet/Testnet/Devnet).
+pub fn lookup_address_label_any_network<'a>(
+    labels: &'a HashMap<String, String>,
+    address: &str,
+) -> Option<&'a str> {
+    if labels.is_empty() {
+        return None;
+    }
+    if let Some(v) = labels.get(address) {
+        return Some(v.as_str());
+    }
+    let lower = address.trim().to_ascii_lowercase();
+    if let Some(v) = labels.get(&lower) {
+        return Some(v.as_str());
+    }
+    if let Ok((ver, hash)) = parse_address(address) {
+        let legacy = format_address(ver, &hash);
+        if let Some(v) = labels.get(&legacy) {
+            return Some(v.as_str());
+        }
+        for net in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+            let bech32m = format_address_bech32m(net, ver, &hash);
+            if let Some(v) = labels.get(&bech32m) {
+                return Some(v.as_str());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if `address` has any non-empty label stored under any legacy or Bech32m variant.
+pub fn has_any_address_label(labels: &HashMap<String, String>, address: &str) -> bool {
+    lookup_address_label_any_network(labels, address).is_some_and(|lbl| !lbl.trim().is_empty())
+}
+
+/// Collect canonical address hashes for every non-empty label entry whose value matches
+/// `include_label`.
+fn labeled_address_hashes<F>(labels: &HashMap<String, String>, include_label: F) -> HashSet<Hash32>
+where
+    F: Fn(&str) -> bool,
+{
+    labels
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty() && include_label(v.as_str()))
+        .filter_map(|(k, _)| parse_address(k.trim()).ok().map(|(_, h)| h))
+        .collect()
+}
+
+/// Shared candidate selector for automated unused receive address assignment (solo mining
+/// payouts and eCash-to-Saving withdrawals):
 ///
-/// 1. Reuses the lowest unused even receive key strictly above `highest_used_hd` that is not
-///    `avoid_hash` (e.g. an active solo-mining payout target) and either has no label or already
-///    carries the `"eCash withdrawal"` label (so failed withdrawal retries do not burn keys).
-/// 2. Otherwise derives the lowest unused even receive address starting at `highest_used_hd + 2`
-///    (or `0` if none used), skipping any address that is used, matches `avoid_hash`, or carries
-///    a custom user label.
-pub fn resolve_unused_withdrawal_address<F>(
+/// 1. Scans existing receive keys (`!k.is_change()`) sorted by HD index to determine
+///    `highest_used_hd`.
+/// 2. Reuses the lowest unused receive key strictly above `highest_used_hd` whose hash is not
+///    in `excluded_hashes`.
+/// 3. Otherwise derives the lowest unused even receive address starting at `highest_used_hd + 2`
+///    (or `0` if none used), skipping any address that is used or in `excluded_hashes`.
+fn resolve_unused_receive_candidate<F>(
     wallet: &mut Wallet,
-    avoid_hash: Option<Hash32>,
+    excluded_hashes: &HashSet<Hash32>,
     mut is_used: F,
 ) -> Result<(KeyRecord, bool), String>
 where
     F: FnMut(&Hash32) -> bool,
 {
-    const WITHDRAWAL_LABEL: &str = "eCash withdrawal";
-
     let mut receive_keys: Vec<(Option<u32>, Hash32, KeyRecord)> = Vec::new();
     for k in &wallet.keys {
         if k.is_change() {
@@ -396,57 +414,17 @@ where
         statuses.push((idx, h, rec, used));
     }
 
-    let has_custom_label = |addr: &str, h: &Hash32| -> bool {
-        let check = |key: &str| {
-            matches!(
-                wallet.labels.get(key),
-                Some(lbl) if !lbl.trim().is_empty() && lbl != WITHDRAWAL_LABEL
-            )
-        };
-        if check(addr) || check(&addr.trim().to_ascii_lowercase()) {
-            return true;
-        }
-        let legacy = scruple::crypto::format_address(scruple::params::ADDR_VERSION_SQISIGN_L1, h);
-        if check(&legacy) {
-            return true;
-        }
-        for net in [
-            scruple::params::Network::Mainnet,
-            scruple::params::Network::Testnet,
-            scruple::params::Network::Devnet,
-        ] {
-            let b32 = scruple::crypto::format_address_bech32m(
-                net,
-                scruple::params::ADDR_VERSION_SQISIGN_L1,
-                h,
-            );
-            if check(&b32) {
-                return true;
-            }
-        }
-        false
-    };
-
-    for (idx, h, rec, used) in &statuses {
-        if *used || avoid_hash == Some(*h) {
+    for (idx, h, rec, used) in statuses {
+        if used || excluded_hashes.contains(&h) {
             continue;
         }
-        if let Some(i) = *idx {
+        if let Some(i) = idx {
             if highest_used_hd.is_some_and(|hi| i <= hi) {
                 continue;
             }
         }
-        if has_custom_label(&rec.address, h) {
-            continue;
-        }
-        return Ok((rec.clone(), false));
+        return Ok((rec, false));
     }
-
-    let custom_labeled_hashes: std::collections::HashSet<Hash32> = statuses
-        .iter()
-        .filter(|(_, h, rec, _)| has_custom_label(&rec.address, h))
-        .map(|(_, h, _, _)| *h)
-        .collect();
 
     let start_idx = match highest_used_hd {
         Some(hi) => hi
@@ -456,10 +434,56 @@ where
     };
     let (rec, mutated) = wallet
         .try_next_unused_receive_address_from(start_idx, |h| {
-            avoid_hash == Some(*h) || custom_labeled_hashes.contains(h) || is_used(h)
+            excluded_hashes.contains(h) || is_used(h)
         })
         .map_err(|e| e.to_string())?;
     Ok((rec, mutated))
+}
+
+/// Resolve the active fresh unused even receive address for mining WITHOUT burning new
+/// addresses on restarts or template refreshes when no block has been found yet.
+///
+/// Skips any already-labeled unused address (such as a pending `"eCash withdrawal"` or custom
+/// user invoice label) so mining never collides with reserved addresses.
+///
+/// Returns `(key_record, derived_new)` where `derived_new == true` indicates that the wallet
+/// was mutated and should be persisted to disk.
+pub fn resolve_unused_mining_address<F>(
+    wallet: &mut Wallet,
+    is_used: F,
+) -> Result<(KeyRecord, bool), String>
+where
+    F: FnMut(&Hash32) -> bool,
+{
+    let excluded = labeled_address_hashes(&wallet.labels, |_| true);
+    resolve_unused_receive_candidate(wallet, &excluded, is_used)
+}
+
+/// Resolve the next unused even receive address for an eCash withdrawal to the user's own
+/// Saving wallet without jumping to a stale high `next_receive_index` or clobbering custom
+/// user labels:
+///
+/// 1. Reuses the lowest unused even receive key strictly above `highest_used_hd` that is not
+///    `avoid_hash` (e.g. an active solo-mining payout target) and either has no label or already
+///    carries the `"eCash withdrawal"` label (so failed withdrawal retries do not burn keys).
+/// 2. Otherwise derives the lowest unused even receive address starting at `highest_used_hd + 2`
+///    (or `0` if none used), skipping any address that is used, matches `avoid_hash`, or carries
+///    a custom user label.
+pub fn resolve_unused_withdrawal_address<F>(
+    wallet: &mut Wallet,
+    avoid_hash: Option<Hash32>,
+    is_used: F,
+) -> Result<(KeyRecord, bool), String>
+where
+    F: FnMut(&Hash32) -> bool,
+{
+    const WITHDRAWAL_LABEL: &str = "eCash withdrawal";
+
+    let mut excluded = labeled_address_hashes(&wallet.labels, |lbl| lbl != WITHDRAWAL_LABEL);
+    if let Some(h) = avoid_hash {
+        excluded.insert(h);
+    }
+    resolve_unused_receive_candidate(wallet, &excluded, is_used)
 }
 
 /// Called immediately after a mined block is accepted into `ChainState`:
@@ -705,5 +729,12 @@ mod tests {
         let (w_skip_custom, _) =
             resolve_unused_withdrawal_address(&mut wallet, None, |h| used.contains(h)).unwrap();
         assert_eq!(w_skip_custom.index, Some(4));
+
+        // Mining also skips BOTH custom-labeled (#2) and pending "eCash withdrawal" (#4) keys,
+        // deriving #6 instead of colliding with reserved addresses!
+        let (m_skip_labels, m6_mut) =
+            resolve_unused_mining_address(&mut wallet, |h| used.contains(h)).unwrap();
+        assert_eq!(m_skip_labels.index, Some(6));
+        assert!(m6_mut);
     }
 }
